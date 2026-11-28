@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -2070,6 +2071,16 @@ func (a *Vane) checkChallengerEvidenceLocked(plan vaneReconnectPlan, caps map[va
 
 func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 	host := normalizeVaneTarget(target)
+	// IP targets carry no domain, so every family match below would run on an
+	// empty host and yield an empty scope. Fill DstIP when the target parses
+	// as one: GEOIP family rules (and IP-CIDR rules inside providers) then
+	// see the address, giving IP-only services like Telegram MTProto the same
+	// family memory domain flows get.
+	var ip C.Metadata
+	if addr, err := netip.ParseAddr(target); err == nil {
+		ip.DstIP = addr
+	}
+	metadata := &C.Metadata{Host: host, DstIP: ip.DstIP}
 	for _, domain := range a.flow.domains {
 		if host == domain || strings.HasSuffix(host, "."+domain) {
 			return vaneFlowKey{target: domain, port: port}
@@ -2084,7 +2095,7 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 		if !ok {
 			continue
 		}
-		if provider.Match(&C.Metadata{Host: host}, C.RuleMatchHelper{}) {
+		if provider.Match(metadata, C.RuleMatchHelper{}) {
 			return vaneFlowKey{target: name, port: port}
 		}
 	}
@@ -2109,7 +2120,7 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 	// precedence, so existing configs behave exactly as before. Rules without
 	// a target identity (NETWORK, DST-PORT, ...) yield no scope and fall
 	// through to the empty key below.
-	if rule, ok := matchVaneFamilyRule(&C.Metadata{Host: host}, a.rules); ok && rule.scope() != "" {
+	if rule, ok := matchVaneFamilyRule(metadata, a.rules); ok && rule.scope() != "" {
 		if scope := rule.scope(); scope != "" {
 			return vaneFlowKey{target: scope, port: port}
 		}

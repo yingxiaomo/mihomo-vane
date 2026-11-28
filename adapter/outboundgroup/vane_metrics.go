@@ -50,6 +50,7 @@ const (
 	vaneRuleDSCP
 	vaneRuleRuleSet
 	vaneRuleGeoSite
+	vaneRuleGeoIP
 )
 
 type vaneUintRange struct {
@@ -172,6 +173,15 @@ func parseVaneRulePayload(typeText, payloadText string) (vaneFamilyRule, error) 
 		// are the geodata loader's own syntax, parsed there — not here.
 		rule.kind = vaneRuleGeoSite
 		rule.value = payload
+	case "GEOIP":
+		// AUDIT-2026-11-28 follow-up: Telegram MTProto dials hardcoded IPs
+		// with no SNI, so domain-only families left every IP flow without
+		// family memory. GEOIP scopes by the geoip category and matches
+		// metadata.DstIP; the category is stored verbatim and resolved
+		// lazily at match time (missing database = "no match", never an
+		// error), like every geodata path.
+		rule.kind = vaneRuleGeoIP
+		rule.value = payload
 	case "DST-PORT":
 		rule.kind = vaneRuleDstPort
 		ranges, err := parseVaneUintRanges(payload, math.MaxUint16)
@@ -269,12 +279,12 @@ func matchVaneFamilyRule(metadata *C.Metadata, rules []vaneFamilyRule) (vaneFami
 
 // scope returns the gate scope this rule carries: the domain for DOMAIN /
 // DOMAIN-SUFFIX, the provider name for
-// RULE-SET, the category name for GEOSITE. Rules that match on something other
-// than a target identity (NETWORK, DST-PORT, IN-NAME, IN-USER, PROCESS,
-// PROCESS-PATH, DSCP) carry no scope and return "".
+// RULE-SET, the category name for GEOSITE / GEOIP. Rules that match on
+// something other than a target identity (NETWORK, DST-PORT, IN-NAME,
+// IN-USER, PROCESS, PROCESS-PATH, DSCP) carry no scope and return "".
 func (r vaneFamilyRule) scope() string {
 	switch r.kind {
-	case vaneRuleDomain, vaneRuleDomainSuffix, vaneRuleRuleSet, vaneRuleGeoSite:
+	case vaneRuleDomain, vaneRuleDomainSuffix, vaneRuleRuleSet, vaneRuleGeoSite, vaneRuleGeoIP:
 		return r.value
 	default:
 		return ""
@@ -287,6 +297,15 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 	}
 
 	switch r.kind {
+	case vaneRuleGeoIP:
+		if !metadata.DstIP.IsValid() {
+			return false
+		}
+		matcher, err := geodata.LoadGeoIPMatcher(r.value)
+		if err != nil {
+			return false
+		}
+		return matcher.Match(metadata.DstIP)
 	case vaneRuleDomain:
 		host, valid := normalizeVaneDomain(metadata.RuleHost())
 		return valid && host == r.value

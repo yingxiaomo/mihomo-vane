@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -172,4 +173,37 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 	decision = group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
 	require.Equal(t, alpha.Name(), decision.proxy.Name(),
 		"a cap-hit probe proves a floor and must not cap the learning estimate")
+}
+
+// TEST-FAMILY-GEOIP-01 (2026-11-28): GEOIP family rules give IP-only services
+// (Telegram MTProto dials hardcoded IPs with no SNI) a family scope, so the
+// ledger, hints and target memory apply to them too. Matching needs
+// geoip.dat, which the sandbox lacks — fail-closed is pinned here; the real
+// match is verified on the router like the GEOSITE round was.
+func TestVaneFamilyGEOIPParseScopeAndFailClosed(t *testing.T) {
+	rules, err := parseVaneFamilyRules([]string{"GEOIP,telegram"})
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	require.Equal(t, "telegram", rules[0].scope(), "the category is the scope, shared with GEOSITE,telegram")
+
+	oldHome := C.Path.HomeDir()
+	C.SetHomeDir(t.TempDir())
+	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+
+	_, ok := matchVaneFamilyRule(&C.Metadata{DstIP: netip.MustParseAddr("91.108.56.145")}, rules)
+	require.False(t, ok, "missing geoip database is no match, never an error")
+}
+
+func TestVaneIPTargetKeepsPerIPScopeWithoutGeoIP(t *testing.T) {
+	oldHome := C.Path.HomeDir()
+	C.SetHomeDir(t.TempDir())
+	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+
+	group, _, _, _, _ := newTargetGroupForTest(t)
+	configureVaneFlowForTest(t, group, "GEOIP,telegram")
+
+	key := group.targetScopeKey("91.108.56.145", 443)
+	require.Empty(t, key.target, "without geoip data the IP target has no scope")
+	stateKey := group.flowStateKeyForTarget("91.108.56.145", 443)
+	require.Equal(t, "91.108.56.145", stateKey.targetScope, "the per-IP fallback lease is unchanged")
 }
