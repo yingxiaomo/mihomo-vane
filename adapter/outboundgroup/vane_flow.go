@@ -1194,13 +1194,10 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		f.aborted = true
 		f.mu.Unlock()
 		log.Infoln("Vane: reconnect target=%s:%d bucket=%s from=%s to=%s bps=%.0f low-windows=%d", f.target, f.port, f.targetKey.target, f.candidate, plan.challenger, sample.BitsPerSecond, lowWindows)
-		// FANOUT: the switch must cancel every sibling flow on the same target
-		// that is still pinned to the node we just left. A player streams a
-		// video over several concurrent connections; closing only the flow
-		// that happened to trip the watchdog leaves the others stalled on the
-		// same slow node, which is exactly what "switched but still stuck"
-		// looked like in the field. Siblings are closed, never committed: the
-		// budget, cooldown and hint are already written by this commit.
+		// FANOUT: also close degraded siblings on the node we just left, so
+		// parallel streams do not stay stalled after a switch. Each sibling
+		// rechecks its own evidence; healthy or unmeasured flows stay open.
+		// Do not commit again: this commit wrote the budget, cooldown and hint.
 		for _, sibling := range f.group.siblingFlows(plan.targetKey, f.candidate, f) {
 			sibling.submitPolicyAction(sibling.siblingCloseAction(plan, sample), true)
 		}
@@ -1235,7 +1232,7 @@ func (a *Vane) siblingFlows(targetKey vaneFlowKey, candidate string, exclude *va
 func (f *vaneFlow) siblingCloseAction(plan vaneReconnectPlan, sample vaneThroughputObservation) vanePolicyAction {
 	return func() bool {
 		f.mu.Lock()
-		if f.aborted || f.closed {
+		if f.aborted || f.closed || !f.needsSiblingCloseLocked(f.group.clock.Now()) {
 			f.mu.Unlock()
 			return false
 		}
@@ -1245,6 +1242,41 @@ func (f *vaneFlow) siblingCloseAction(plan vaneReconnectPlan, sample vaneThrough
 		log.Infoln("Vane: reconnect sibling target=%s:%d bucket=%s from=%s to=%s bps=%.0f low-windows=%d", target, port, plan.targetKey.target, from, plan.challenger, sample.BitsPerSecond, low)
 		return true
 	}
+}
+
+// needsSiblingCloseLocked requires this flow's own recent, trusted degradation
+// evidence; a sibling's slow sample must not close a healthy or unmeasured flow.
+func (f *vaneFlow) needsSiblingCloseLocked(now time.Time) bool {
+	if !f.hasSample || f.lastSample.synthetic || f.lastSample.untrusted ||
+		f.lastSampleAt.IsZero() || now.Before(f.lastSampleAt) || now.Sub(f.lastSampleAt) > vaneEvidenceMaxAge ||
+		f.lowWindows < f.group.flow.lowWindows || f.lastSample.Age < f.group.flow.minAge {
+		return false
+	}
+	if !f.backloggedAt.IsZero() && now.Sub(f.backloggedAt) < vaneBacklogGrace {
+		return false
+	}
+	if !f.lastNonLowAt.IsZero() && now.Sub(f.lastNonLowAt) < vaneFastGrace {
+		return false
+	}
+
+	sample := f.lastSample
+	low := sample.BitsPerSecond < f.group.flow.lowThroughputBPS ||
+		sample.LossSupported && sample.LossRate > vaneDefaultHighLossRate ||
+		sample.LatencySupported && sample.Delivered && sample.Latency > vaneDefaultHighLatency
+	if !low {
+		return false
+	}
+
+	minBytes := f.group.flow.minBytes
+	if !f.targetScoped && minBytes < vaneSwitchMinBytes {
+		minBytes = vaneSwitchMinBytes
+	}
+	if sample.TotalBytes < minBytes {
+		return false
+	}
+	creditBits := float64(sample.TotalBytes)*8 - f.group.flow.demandBPS*sample.Age.Seconds()
+	guardBits := f.group.flow.demandBPS * f.group.flow.bufferGuard.Seconds()
+	return creditBits >= guardBits || f.lowWindows >= f.group.flow.maxLowWindows
 }
 
 func (f *vaneFlow) policyAborted() bool {

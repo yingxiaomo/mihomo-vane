@@ -1201,8 +1201,10 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			if capLease.name != proxy.Name() || capLease.identity != identity || capRec.capHit {
 				continue
 			}
-			if !snapshot.throughput.valid || capRec.bps < snapshot.throughput.value {
-				snapshot.throughput = vaneMetricEstimate{value: capRec.bps, evidence: 1, confidence: 1, valid: true}
+			// Throughput estimates use the same log(bit/s) scale as learned metrics.
+			logBPS := vaneLogClamp(capRec.bps, 8_192, 1_000_000_000)
+			if !snapshot.throughput.valid || logBPS < snapshot.throughput.value {
+				snapshot.throughput = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
 			}
 			break
 		}

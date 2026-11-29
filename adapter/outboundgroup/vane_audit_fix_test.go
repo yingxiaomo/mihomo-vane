@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -149,30 +150,103 @@ func TestVaneNativeReleaseDeadlineContinuesReload(t *testing.T) {
 // the candidate's throughput estimate; a cap-hit record is a floor and never
 // demotes.
 func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
-	group, clock, alpha, beta, metadata := newTargetGroupForTest(t)
-	now := clock.Now()
-	group.observeThroughputEpochIdentity(alpha.Name(), alpha.identity, 1, vaneTransportTCP, now, 20_000_000)
-	group.observeThroughputEpochIdentity(alpha.Name(), alpha.identity, 1, vaneTransportTCP, now.Add(time.Second), 20_000_000)
+	tests := []struct {
+		name       string
+		learnedBPS float64
+		probeBPS   float64
+		probeBytes int64
+		wantCap    bool
+	}{
+		{
+			name:       "slow probe caps learned throughput",
+			learnedBPS: 20_000_000,
+			probeBPS:   150_000,
+			probeBytes: 4096,
+			wantCap:    true,
+		},
+		{
+			name:       "probe without history has proportional cost",
+			probeBPS:   5_000_000,
+			probeBytes: 4096,
+			wantCap:    true,
+		},
+		{
+			name:       "cap hit keeps learned throughput",
+			learnedBPS: 20_000_000,
+			probeBPS:   150_000,
+			probeBytes: 4 << 20,
+		},
+		{
+			name:       "faster probe never upgrades learned throughput",
+			learnedBPS: 2_000_000,
+			probeBPS:   17_800_000,
+			probeBytes: 4096,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			clock := newVaneConnTestClock()
+			alpha := newVaneTestProxy("alpha", true, true)
+			group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha)
+			t.Cleanup(func() {
+				group.Close()
+				dropVaneRecordedEvents(group)
+			})
+			now := clock.Now()
+			if test.learnedBPS > 0 {
+				group.observeThroughputIdentity(alpha.Name(), alpha.identity, vaneTransportTCP, now, test.learnedBPS)
+				group.observeThroughputIdentity(alpha.Name(), alpha.identity, vaneTransportTCP, now, test.learnedBPS)
+			}
+			group.mu.Lock()
+			group.learning.mu.Lock()
+			learned := group.ensureProxyNodeLocked(alpha, now).snapshot(vaneTransportTCP, now)
+			group.learning.mu.Unlock()
+			group.mu.Unlock()
+			if test.learnedBPS > 0 {
+				require.True(t, learned.throughput.valid)
+				require.InDelta(t, math.Log(test.learnedBPS), learned.throughput.value, 1e-12)
+			} else {
+				require.False(t, learned.throughput.valid)
+			}
 
-	lease := func(name, identity string) vaneMemberLease { return vaneMemberLease{name: name, identity: identity} }
-	group.racingRuntime.mu.Lock()
-	group.racingRuntime.capabilities[lease(alpha.Name(), alpha.identity)] = vaneCapabilityRecord{lowerBoundBPS: 150_000, bytes: 4096, observedAt: now}
-	group.racingRuntime.capabilities[lease(beta.Name(), beta.identity)] = vaneCapabilityRecord{lowerBoundBPS: 17_800_000, bytes: 1000, observedAt: now}
-	group.racingRuntime.mu.Unlock()
+			group.racingRuntime.mu.Lock()
+			group.racingRuntime.capabilities[vaneMemberLease{name: alpha.Name(), identity: alpha.identity}] = vaneCapabilityRecord{
+				lowerBoundBPS: test.probeBPS, bytes: test.probeBytes, observedAt: now,
+			}
+			group.racingRuntime.mu.Unlock()
 
-	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
-	require.Equal(t, beta.Name(), decision.proxy.Name(),
-		"alpha's 20M learning score must be capped by its fresh 0.15M probe")
+			// A single candidate exposes its actual pick score without a second
+			// raw probe accidentally winning the old test's name-only assertion.
+			var scored []vaneDiagnosticRecord
+			group.diagnostics.sink = func(record vaneDiagnosticRecord) {
+				if record.kind == "pick-scored" {
+					scored = append(scored, record)
+				}
+			}
+			metadata := &C.Metadata{Host: "probe.example", DstPort: 443, NetWork: C.TCP}
+			decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+			require.Equal(t, alpha.Name(), decision.proxy.Name())
+			require.Len(t, scored, 1)
 
-	// Cap-hit records are floors: the same numbers with bytes at the cap must
-	// not demote anyone, so alpha's learning estimate stands.
-	group.racingRuntime.mu.Lock()
-	group.racingRuntime.capabilities[lease(alpha.Name(), alpha.identity)] = vaneCapabilityRecord{lowerBoundBPS: 150_000, bytes: 4 << 20, observedAt: now}
-	group.racingRuntime.capabilities[lease(beta.Name(), beta.identity)] = vaneCapabilityRecord{lowerBoundBPS: 17_800_000, bytes: 4 << 20, observedAt: now}
-	group.racingRuntime.mu.Unlock()
-	decision = group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
-	require.Equal(t, alpha.Name(), decision.proxy.Name(),
-		"a cap-hit probe proves a floor and must not cap the learning estimate")
+			expected := learned
+			if test.wantCap {
+				expected.throughput = vaneMetricEstimate{value: math.Log(test.probeBPS), evidence: 1, confidence: 1, valid: true}
+			}
+			parts := scoreVaneMetricsPartsWith(vaneScoringFlat(), expected)
+			require.Equal(t, parts.total, scored[0].scoreMicros, "the pick must score throughput in log(bit/s), not raw bit/s")
+			require.Equal(t, parts.explain(), scored[0].scoreParts)
+			if test.wantCap {
+				require.Greater(t, parts.throughput, 0.0, "a sub-20M probe must not receive the maximum-throughput score")
+			}
+
+			group.mu.Lock()
+			group.learning.mu.Lock()
+			after := group.nodes[alpha.Name()].snapshot(vaneTransportTCP, now)
+			group.learning.mu.Unlock()
+			group.mu.Unlock()
+			require.Equal(t, learned.throughput, after.throughput, "the probe cap is pick-local and must not rewrite learning")
+		})
+	}
 }
 
 // TEST-FAMILY-GEOIP-01 (2026-11-28): GEOIP family rules give IP-only services

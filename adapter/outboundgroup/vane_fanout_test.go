@@ -8,24 +8,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// FANOUT-01: closing one flow on a slow node must close its siblings on the
-// same (target, node) too, while leaving flows on other nodes alone.
+// FANOUT-01: close degraded siblings on the same (target, node), not healthy
+// or unmeasured flows, and leave flows on other nodes alone.
 func TestVaneFlowSiblingFlowsCloseTogether(t *testing.T) {
 	group, _, alpha, beta, metadata := newTargetGroupForTest(t)
+	t.Cleanup(func() {
+		group.Close()
+		dropVaneRecordedEvents(group)
+	})
 	configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
 	key := group.targetScopeKey(metadata.Host, metadata.DstPort)
 
 	f1 := newVaneFlow(group, alpha.Name(), metadata, nil)
 	f2 := newVaneFlow(group, alpha.Name(), metadata, nil)
 	f3 := newVaneFlow(group, alpha.Name(), metadata, nil)
+	f4 := newVaneFlow(group, alpha.Name(), metadata, nil)
 	require.NotNil(t, f1)
 	require.NotNil(t, f2)
 	require.NotNil(t, f3)
+	require.NotNil(t, f4)
 	t.Cleanup(func() {
 		f1.releaseActiveFlowCount()
 		f2.releaseActiveFlowCount()
 		f3.releaseActiveFlowCount()
+		f4.releaseActiveFlowCount()
 	})
+	// One sibling has its own recent slow evidence; another has recovered
+	// despite an old low-window streak, and one has not produced evidence.
+	now := group.clock.Now()
+	f2.mu.Lock()
+	f2.lowWindows = group.flow.lowWindows
+	f2.hasSample = true
+	f2.lastSample = vaneThroughputObservation{BitsPerSecond: 1_000_000, TotalBytes: 8 * 1024 * 1024, Age: 20 * time.Second}
+	f2.lastSampleAt = now
+	f2.backloggedAt = now
+	f2.mu.Unlock()
+	f3.mu.Lock()
+	f3.lowWindows = group.flow.lowWindows
+	f3.hasSample = true
+	f3.lastSample = vaneThroughputObservation{BitsPerSecond: 6_000_000, TotalBytes: 8 * 1024 * 1024, Age: 20 * time.Second}
+	f3.lastSampleAt = now
+	f3.lastNonLowAt = now.Add(-vaneFastGrace - time.Second)
+	f3.mu.Unlock()
+	f4.mu.Lock()
+	f4.lowWindows = group.flow.lowWindows
+	f4.mu.Unlock()
 
 	// Same target, different node: must never be treated as a sibling.
 	fb := newVaneFlow(group, beta.Name(), metadata, nil)
@@ -33,7 +60,7 @@ func TestVaneFlowSiblingFlowsCloseTogether(t *testing.T) {
 	t.Cleanup(func() { fb.releaseActiveFlowCount() })
 
 	siblings := group.siblingFlows(key, alpha.Name(), f1)
-	require.Len(t, siblings, 2)
+	require.Len(t, siblings, 3)
 	for _, sib := range siblings {
 		require.NotSame(t, f1, sib, "the tripping flow must be excluded")
 		require.NotSame(t, fb, sib, "a flow on another node must be excluded")
@@ -41,9 +68,18 @@ func TestVaneFlowSiblingFlowsCloseTogether(t *testing.T) {
 
 	plan := vaneReconnectPlan{targetKey: key, current: alpha.Name(), challenger: beta.Name()}
 	sample := vaneThroughputObservation{BitsPerSecond: 1_000_000}
+	require.False(t, f2.siblingCloseAction(plan, sample)(), "local read backlog must protect a slow sibling")
+	require.False(t, f2.policyAborted())
+	f2.mu.Lock()
+	f2.backloggedAt = time.Time{}
+	f2.mu.Unlock()
 	require.True(t, f2.siblingCloseAction(plan, sample)())
-	require.True(t, f2.policyAborted())
+	require.True(t, f2.policyAborted(), "a sibling with a recent low streak must close")
 	require.False(t, f2.siblingCloseAction(plan, sample)(), "sibling close must be idempotent")
+	require.False(t, f3.siblingCloseAction(plan, sample)(), "a recovered sibling must remain open")
+	require.False(t, f3.policyAborted())
+	require.False(t, f4.siblingCloseAction(plan, sample)(), "a streak without this flow's own sample must not close it")
+	require.False(t, f4.policyAborted())
 }
 
 // NODE-COOLDOWN-01: a switch cools the node it left, not the target, so the
