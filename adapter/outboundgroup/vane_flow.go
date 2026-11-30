@@ -2168,7 +2168,7 @@ func normalizeVaneTarget(target string) string {
 	return normalized
 }
 
-func (a *Vane) takeHintLocked(target string, port uint16, proxies []C.Proxy, now time.Time, claimHandoff bool) (C.Proxy, *vaneHandoffToken) {
+func (a *Vane) takeHintLocked(target string, port uint16, candidates []vaneRankedProxy, allowCapped bool, now time.Time, claimHandoff bool) (C.Proxy, *vaneHandoffToken) {
 	key := a.targetScopeKey(target, port)
 	if key.target == "" {
 		return nil, nil
@@ -2181,28 +2181,24 @@ func (a *Vane) takeHintLocked(target string, port uint16, proxies []C.Proxy, now
 		delete(a.hints, key)
 		return nil, nil
 	}
-	for _, proxy := range proxies {
-		if proxy.Name() != hint.candidate ||
-			(hint.identity != "" && vaneProxyPersistentIdentity(proxy) != hint.identity) ||
-			!proxy.AliveForTestUrl(a.testURL) {
+	for i := range candidates {
+		candidate := &candidates[i]
+		if candidate.name != hint.candidate ||
+			(hint.identity != "" && candidate.identity != hint.identity) {
 			continue
 		}
-		dialKey := vaneCooldownKey{transport: vaneTransportTCP, target: target, port: port, candidate: proxy.Name(), identity: vaneProxyPersistentIdentity(proxy)}
-		if a.cooldownUntilLocked(dialKey, now, false).After(now) {
-			return nil, nil
-		}
-		if a.nodeCoolingLocked(proxy.Name(), now) {
+		if !a.selectionCandidateUsableLocked(candidate, vaneTransportTCP, target, port, now, allowCapped, true) {
 			return nil, nil
 		}
 		var handoff *vaneHandoffToken
 		if claimHandoff && hint.handoff != nil &&
 			hint.handoff.target == normalizeVaneTarget(target) &&
-			hint.handoff.port == port && hint.handoff.to == proxy.Name() {
+			hint.handoff.port == port && hint.handoff.to == candidate.name {
 			handoff = hint.handoff
 			hint.handoff = nil
 			a.hints[key] = hint
 		}
-		return proxy, handoff
+		return candidate.proxy, handoff
 	}
 	return nil, nil
 }

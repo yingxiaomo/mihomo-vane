@@ -231,7 +231,10 @@ func TestVaneTargetSelectionSkipsUnusableAndKeepsTransientlyBlocked(t *testing.T
 			if testCase.keep {
 				later := clock.Now().Add(2 * time.Minute)
 				group.mu.Lock()
-				selected, _, source := group.takeTargetSelectionLocked(key, []C.Proxy{beta}, later, true)
+				candidates := []vaneRankedProxy{{
+					proxy: beta, vaneCandidateScore: vaneCandidateScore{name: beta.Name()}, identity: beta.identity, healthy: true,
+				}}
+				selected, _, source := group.takeTargetSelectionLocked(key, metadata.Host, candidates, false, later, true)
 				group.mu.Unlock()
 				require.NotNil(t, selected, "the preference works again once the block expires")
 				require.Equal(t, "preference", source)
@@ -248,7 +251,7 @@ func TestVaneTargetSelectionSkipsUnusableAndKeepsTransientlyBlocked(t *testing.T
 		group.mu.Unlock()
 		group.nodeIdentities[beta.Name()] = beta.identity
 		group.mu.Lock()
-		selected, _, source := group.takeTargetSelectionLocked(key, []C.Proxy{}, clock.Now(), true)
+		selected, _, source := group.takeTargetSelectionLocked(key, metadata.Host, nil, false, clock.Now(), true)
 		group.mu.Unlock()
 		require.Nil(t, selected)
 		require.Empty(t, source)

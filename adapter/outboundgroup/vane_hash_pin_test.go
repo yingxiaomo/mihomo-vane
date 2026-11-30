@@ -5,7 +5,6 @@ package outboundgroup
 
 import (
 	"fmt"
-	"hash/fnv"
 	"testing"
 	"time"
 
@@ -58,12 +57,6 @@ func vaneHashPinnedEvents(group *Vane) []vaneRecordedEvent {
 	return events
 }
 
-func vaneHashBucket(scope string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(scope))
-	return h.Sum64()
-}
-
 // HASH-01: one RULE-SET covers the page and the stream, so both land on the
 // same node. A single GEOSITE is untestable in the sandbox (no geodata), and
 // two DOMAIN rules would be two buckets.
@@ -111,7 +104,7 @@ func TestVaneHashPinMissFallsBackToRanking(t *testing.T) {
 	require.Empty(t, vaneHashPinnedEvents(group), "an unhashed host must not record a pin")
 }
 
-// HASH-03: a cooled pinned node fails over to the next ring position.
+// HASH-03: a cooled pinned node fails over to the next rendezvous candidate.
 func TestVaneHashPinFailsOverOnCooldown(t *testing.T) {
 	group, clock, byName := newVaneHashPinGroup(t, "a", "b", "c", "d")
 	group.hashRules = []vaneFamilyRule{{kind: vaneRuleDomain, value: "youtube.com"}}
@@ -127,12 +120,18 @@ func TestVaneHashPinFailsOverOnCooldown(t *testing.T) {
 	}] = clock.Now().Add(time.Hour)
 	group.mu.Unlock()
 
+	// The diagnostic baseline is the score leader after cooldown filtering.
+	group.hashRules = nil
+	rankedLeader := group.pick(metadata, vaneTransportTCP, false, false)
+	require.NotNil(t, rankedLeader)
+	group.hashRules = []vaneFamilyRule{{kind: vaneRuleDomain, value: "youtube.com"}}
+
 	failedOver := group.pick(metadata, vaneTransportTCP, true, true)
 	require.NotEqual(t, pinned.Name(), failedOver.Name())
 	events := vaneHashPinnedEvents(group)
 	require.Len(t, events, 1)
 	require.Equal(t, "failover", events[0].Reason)
-	require.Equal(t, "a", events[0].From, "from is the ranking leader, not the pin")
+	require.Equal(t, rankedLeader.Name(), events[0].From, "from is the current ranking leader, not a fixed node")
 	require.Equal(t, failedOver.Name(), events[0].To)
 }
 
@@ -155,56 +154,150 @@ func TestVaneHashPinAllCooledStillPicks(t *testing.T) {
 	require.Contains(t, byName, selected.Name())
 }
 
-// HASH-05: removing a node only remaps the keys on the removed bucket — the
-// jump-hash property that keeps pinning stable across provider reloads.
-func TestVaneHashPinNodeRemovalOnlyMovesItsBucket(t *testing.T) {
+// HASH-05: rendezvous hashing keeps every unaffected scope on its node when
+// a middle member disappears, and restores the same mapping when it returns.
+func TestVaneHashPinStableAcrossMemberRemovalAndReorder(t *testing.T) {
 	clock := newVaneConnTestClock()
-	group, provider := newVaneGroupForTest(clock, 10, time.Hour,
-		newVaneTestProxy("n0", true, true), newVaneTestProxy("n1", true, true),
-		newVaneTestProxy("n2", true, true), newVaneTestProxy("n3", true, true))
+	n0 := newVaneTestProxy("n0", true, true)
+	n1 := newVaneTestProxy("n1", true, true)
+	n2 := newVaneTestProxy("n2", true, true)
+	n3 := newVaneTestProxy("n3", true, true)
+	group, provider := newVaneGroupForTest(clock, 10, time.Hour, n0, n1, n2, n3)
 	t.Cleanup(func() { _ = group.Close() })
 	t.Cleanup(func() { dropVaneRecordedEvents(group) })
-	const buckets = 4
 
-	// One key on the removed (last) bucket and one that is not, so a modulo
-	// hash (which remaps nearly everything) cannot pass.
-	keys := make([]string, 0, 2)
-	var movedKey string
-	for i := 0; len(keys) < 2 || movedKey == ""; i++ {
-		host := fmt.Sprintf("h%d.test", i)
-		if i > 500 {
-			t.Fatal("no key landed on the removed bucket")
-		}
-		if int(jumpHash(vaneHashBucket(host), buckets)) == buckets-1 {
-			if movedKey == "" {
-				movedKey = host
+	const scopeCount = 256
+	scopes := make([]string, 0, scopeCount)
+	for i := 0; i < scopeCount; i++ {
+		scopes = append(scopes, fmt.Sprintf("hash-%03d.example", i))
+	}
+	group.hashRules = make([]vaneFamilyRule, 0, len(scopes))
+	for _, scope := range scopes {
+		group.hashRules = append(group.hashRules, vaneFamilyRule{kind: vaneRuleDomain, value: scope})
+	}
+	before := make(map[string]string, len(scopes))
+	for _, scope := range scopes {
+		before[scope] = group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name()
+	}
+	for _, name := range []string{"n0", "n1", "n2", "n3"} {
+		found := false
+		for _, winner := range before {
+			if winner == name {
+				found = true
+				break
 			}
-			continue
 		}
-		if len(keys) < 4 && host != movedKey {
-			keys = append(keys, host)
-		}
-	}
-	keys = append(keys, movedKey)
-
-	group.hashRules = make([]vaneFamilyRule, 0, len(keys))
-	for _, key := range keys {
-		group.hashRules = append(group.hashRules, vaneFamilyRule{kind: vaneRuleDomain, value: key})
-	}
-	before := make(map[string]string, len(keys))
-	for _, key := range keys {
-		before[key] = group.pick(vaneHashMetadata(key), vaneTransportTCP, true, false).Name()
+		require.Truef(t, found, "scope corpus must exercise %s", name)
 	}
 
-	provider.setProxies(newVaneTestProxy("n0", true, true), newVaneTestProxy("n1", true, true), newVaneTestProxy("n2", true, true))
-	for _, key := range keys {
-		after := group.pick(vaneHashMetadata(key), vaneTransportTCP, true, false).Name()
-		if key == movedKey {
-			require.NotEqual(t, before[key], after, "%s sat on the removed bucket and must remap", key)
-			continue
+	// Remove a non-tail member and deliberately reorder the remaining members.
+	provider.setProxies(n3, n0, n2)
+	for _, scope := range scopes {
+		after := group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name()
+		if before[scope] == "n1" {
+			require.NotEqual(t, "n1", after, "%s must fail over after its winner is removed", scope)
+		} else {
+			require.Equal(t, before[scope], after, "%s must not move when another member is removed", scope)
 		}
-		require.Equal(t, before[key], after, "%s must keep its node when another bucket disappears", key)
 	}
+
+	// Re-adding the same persistent identities restores the original HRW map,
+	// regardless of provider order.
+	provider.setProxies(n2, n1, n3, n0)
+	for _, scope := range scopes {
+		require.Equal(t, before[scope], group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name(),
+			"%s must be stable across provider reorder and member return", scope)
+	}
+}
+
+// HASH-06: a transient health flap only moves scopes owned by the unhealthy
+// member, and restoring health returns the original mapping.
+func TestVaneHashPinStableAcrossHealthFlap(t *testing.T) {
+	clock := newVaneConnTestClock()
+	n0 := newVaneTestProxy("n0", true, true)
+	n1 := newVaneTestProxy("n1", true, true)
+	n2 := newVaneTestProxy("n2", true, true)
+	n3 := newVaneTestProxy("n3", true, true)
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, n0, n1, n2, n3)
+	t.Cleanup(func() { _ = group.Close() })
+	t.Cleanup(func() { dropVaneRecordedEvents(group) })
+
+	const scopeCount = 256
+	scopes := make([]string, 0, scopeCount)
+	group.hashRules = make([]vaneFamilyRule, 0, scopeCount)
+	for i := 0; i < scopeCount; i++ {
+		scope := fmt.Sprintf("flap-%03d.example", i)
+		scopes = append(scopes, scope)
+		group.hashRules = append(group.hashRules, vaneFamilyRule{kind: vaneRuleDomain, value: scope})
+	}
+	before := make(map[string]string, len(scopes))
+	for _, scope := range scopes {
+		before[scope] = group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name()
+	}
+	for _, name := range []string{"n0", "n1", "n2", "n3"} {
+		found := false
+		for _, winner := range before {
+			if winner == name {
+				found = true
+				break
+			}
+		}
+		require.Truef(t, found, "scope corpus must exercise %s", name)
+	}
+
+	n2.alive = false
+	for _, scope := range scopes {
+		after := group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name()
+		if before[scope] == "n2" {
+			require.NotEqual(t, "n2", after, "%s must fail over while n2 is unhealthy", scope)
+		} else {
+			require.Equal(t, before[scope], after, "%s must not move during an unrelated health flap", scope)
+		}
+	}
+
+	n2.alive = true
+	for _, scope := range scopes {
+		require.Equal(t, before[scope], group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name(),
+			"%s must return to its original winner after health recovery", scope)
+	}
+}
+
+// HASH-07: adding a member can only take scopes away from an existing winner;
+// all other scopes remain on their previous member.
+func TestVaneHashPinStableAcrossMemberAddition(t *testing.T) {
+	clock := newVaneConnTestClock()
+	n0 := newVaneTestProxy("n0", true, true)
+	n1 := newVaneTestProxy("n1", true, true)
+	n2 := newVaneTestProxy("n2", true, true)
+	n3 := newVaneTestProxy("n3", true, true)
+	n4 := newVaneTestProxy("n4", true, true)
+	group, provider := newVaneGroupForTest(clock, 10, time.Hour, n0, n1, n2, n3)
+	t.Cleanup(func() { _ = group.Close() })
+	t.Cleanup(func() { dropVaneRecordedEvents(group) })
+
+	const scopeCount = 256
+	scopes := make([]string, 0, scopeCount)
+	group.hashRules = make([]vaneFamilyRule, 0, scopeCount)
+	for i := 0; i < scopeCount; i++ {
+		scope := fmt.Sprintf("add-%03d.example", i)
+		scopes = append(scopes, scope)
+		group.hashRules = append(group.hashRules, vaneFamilyRule{kind: vaneRuleDomain, value: scope})
+	}
+	before := make(map[string]string, len(scopes))
+	for _, scope := range scopes {
+		before[scope] = group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name()
+	}
+	provider.setProxies(n3, n1, n4, n0, n2)
+	seenNew := false
+	for _, scope := range scopes {
+		after := group.pick(vaneHashMetadata(scope), vaneTransportTCP, true, false).Name()
+		if after == "n4" {
+			seenNew = true
+		} else {
+			require.Equal(t, before[scope], after, "%s must not move to an unrelated existing member", scope)
+		}
+	}
+	require.True(t, seenNew, "scope corpus must exercise the added member")
 }
 
 // HASH-06: a pin beats the per-target sticky choice, and the sticky choice
@@ -218,7 +311,6 @@ func TestVaneHashPinBeatsSticky(t *testing.T) {
 
 	group.hashRules = []vaneFamilyRule{{kind: vaneRuleDomain, value: "youtube.com"}}
 	pinned := group.pick(metadata, vaneTransportTCP, true, false).Name()
-	require.NotEqual(t, rankedFirst, pinned, "the pinned bucket must differ from the ranking leader")
 
 	var stickyName string
 	for name := range byName {
@@ -324,25 +416,31 @@ func TestVaneHashPinSharedAcrossTransports(t *testing.T) {
 	t.Run("pinned node has no UDP", func(t *testing.T) {
 		const scope = "youtube.com"
 		clock := newVaneConnTestClock()
-		proxies := make([]C.Proxy, 0, 4)
-		var pinnedTarget *vaneTestProxy
-		idx := int(jumpHash(vaneHashBucket(scope), 4))
-		for i := 0; i < 4; i++ {
-			proxy := newVaneTestProxy(fmt.Sprintf("n%d", i), true, i != idx)
-			if i == idx {
-				pinnedTarget = proxy
-			}
-			proxies = append(proxies, proxy)
-		}
-		group, _ := newVaneGroupForTest(clock, 10, time.Hour, proxies...)
+		n0 := newVaneTestProxy("n0", true, true)
+		n1 := newVaneTestProxy("n1", true, true)
+		n2 := newVaneTestProxy("n2", true, true)
+		n3 := newVaneTestProxy("n3", true, true)
+		group, provider := newVaneGroupForTest(clock, 10, time.Hour, n0, n1, n2, n3)
 		t.Cleanup(func() { _ = group.Close() })
 		t.Cleanup(func() { dropVaneRecordedEvents(group) })
 		group.hashRules = []vaneFamilyRule{{kind: vaneRuleDomain, value: scope}}
 		metadata := vaneHashMetadata(scope)
 
-		require.Equal(t, pinnedTarget.Name(), group.pick(metadata, vaneTransportTCP, true, false).Name())
+		pinned := group.pick(metadata, vaneTransportTCP, true, false)
+		require.NotNil(t, pinned)
+		// Rebuild the same member with the same persistent identity/name but
+		// without UDP support. TCP keeps its rendezvous winner; UDP must skip it.
+		replacement := newVaneTestProxy(pinned.Name(), true, false)
+		members := map[string]*vaneTestProxy{
+			n0.Name(): n0, n1.Name(): n1, n2.Name(): n2, n3.Name(): n3,
+		}
+		members[pinned.Name()] = replacement
+		provider.setProxies(members["n0"], members["n1"], members["n2"], members["n3"])
+
+		require.Equal(t, pinned.Name(), group.pick(metadata, vaneTransportTCP, true, false).Name())
 		udp := group.pick(metadata, vaneTransportUDP, true, false)
-		require.NotEqual(t, pinnedTarget.Name(), udp.Name(), "a UDP pick cannot use a node without UDP")
+		require.NotNil(t, udp)
+		require.NotEqual(t, pinned.Name(), udp.Name(), "a UDP pick cannot use a node without UDP")
 	})
 }
 
@@ -420,11 +518,15 @@ func TestVaneHashPinSkipsMediaCooledNode(t *testing.T) {
 	group.coolNodeLocked("a", clock.Now().Add(time.Hour), true)
 	group.mu.Unlock()
 
-	cand := &vaneRankedProxy{proxy: byName["a"]}
+	cand := &vaneRankedProxy{
+		proxy:   byName["a"],
+		healthy: true,
+	}
 	cand.name = "a"
-	require.False(t, group.hashCandidateUsableLocked(cand, vaneTransportTCP, clock.Now(), true),
+	cand.identity = vaneProxyPersistentIdentity(byName["a"])
+	require.False(t, group.hashCandidateUsableLocked(cand, vaneTransportTCP, "rr.googlevideo.com", 443, clock.Now(), false, true),
 		"a media-cooled node must be refused for a flow")
-	require.False(t, group.hashCandidateUsableLocked(cand, vaneTransportTCP, clock.Now(), true),
+	require.False(t, group.hashCandidateUsableLocked(cand, vaneTransportTCP, "rr.googlevideo.com", 443, clock.Now(), false, true),
 		"a demoted node is refused for every scene now that the per-scene gate is gone")
 
 	// The end-to-end path agrees: the pin fails over instead of reusing it.

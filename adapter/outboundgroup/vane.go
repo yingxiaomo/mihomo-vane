@@ -2,10 +2,11 @@ package outboundgroup
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math"
 	"net"
@@ -308,10 +309,12 @@ type vaneCooldownKey struct {
 type vaneRankedProxy struct {
 	proxy C.Proxy
 	vaneCandidateScore
+	identity               string
 	cooldownUntil          time.Time
 	evidenceCoverageMicros int64
 	parts                  vaneScoreParts
 	hardCapped             bool
+	healthy                bool
 }
 
 type vanePickDecision struct {
@@ -1130,23 +1133,25 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	if transport == vaneTransportUDP && a.disableUDP {
 		return vanePickDecision{proxy: a.EmptyFallback()}
 	}
-	compatible := make([]C.Proxy, 0, len(proxies))
-	for _, proxy := range proxies {
-		compatible = append(compatible, proxy)
-	}
+	compatible := append([]C.Proxy(nil), proxies...)
 	if len(compatible) == 0 {
 		return vanePickDecision{proxy: a.EmptyFallback()}
 	}
+	allProxies := compatible
 
-	alive := make([]C.Proxy, 0, len(compatible))
-	for _, proxy := range compatible {
-		if proxy.AliveForTestUrl(a.testURL) {
-			alive = append(alive, proxy)
-		}
+	alive := make([]bool, len(allProxies))
+	hasAlive := false
+	for i, proxy := range allProxies {
+		alive[i] = proxy.AliveForTestUrl(a.testURL)
+		hasAlive = hasAlive || alive[i]
 	}
-	hasAlive := len(alive) > 0
 	if hasAlive {
-		compatible = alive
+		compatible = make([]C.Proxy, 0, len(allProxies))
+		for i, proxy := range allProxies {
+			if alive[i] {
+				compatible = append(compatible, proxy)
+			}
+		}
 	}
 
 	now := a.clock.Now()
@@ -1158,15 +1163,10 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	a.mu.Lock()
 	a.learning.mu.Lock()
 	ranked := make([]vaneRankedProxy, 0, len(compatible))
+	allCandidates := make([]vaneRankedProxy, 0, len(allProxies))
 	var capped []vaneRankedProxy
-	// The hash pool is only built when it can be used, and it is deliberately
-	// independent of scoring, per-target cooldown and transport: those make
-	// `ranked` drift, which would move a pinned rule-set to another node.
-	var poolAll []vaneRankedProxy
-	if len(a.hashRules) > 0 {
-		poolAll = make([]vaneRankedProxy, 0, len(compatible))
-	}
-	for _, proxy := range compatible {
+	capFallback := false
+	for i, proxy := range allProxies {
 		snapshot := vaneMetricsSnapshot{}
 		identity := vaneProxyPersistentIdentity(proxy)
 		state := a.nodes[proxy.Name()]
@@ -1227,13 +1227,16 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				scoreMicros: parts.total,
 				switchAway:  a.switchAwayOfLocked(proxy.Name()),
 			},
+			identity:               identity,
 			parts:                  parts,
 			cooldownUntil:          until,
 			evidenceCoverageMicros: vaneEvidenceCoverageMicros(snapshot, transport),
 			hardCapped:             hardCapped,
+			healthy:                !hasAlive || alive[i],
 		}
-		if len(a.hashRules) > 0 {
-			poolAll = append(poolAll, candidate)
+		allCandidates = append(allCandidates, candidate)
+		if hasAlive && !alive[i] {
+			continue
 		}
 		if transport == vaneTransportUDP && !proxy.SupportUDP() {
 			continue
@@ -1245,9 +1248,12 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		ranked = append(ranked, candidate)
 	}
 
-	// The hard cap never empties the ranking: a slow node beats no node at all.
+	// The hard cap is fail-open only when every healthy, transport-compatible
+	// candidate is capped. Keep this explicit: ranked/capped lengths are changed
+	// by cooldown ordering and must not be used to infer the fallback state.
 	if len(ranked) == 0 {
 		ranked = capped
+		capFallback = len(ranked) > 0
 	}
 	// Without the UDP filter above, every candidate can be skipped (UDP pick,
 	// no UDP-capable node), leaving both queues empty. Degrade instead of
@@ -1288,20 +1294,16 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	}
 	ranked = vanePreferAvailable(ranked)
 
-	// Deterministic per-rule-set pin. The pool is sorted by name (not score) so
-	// jumpHash's minimal remapping applies to node changes, and it walks the
-	// ring on failure instead of re-hashing per attempt.
+	// Rendezvous priorities depend only on the scope and each member's stable
+	// identity. Filtering or removing another member cannot renumber a bucket.
 	var pinned *vaneRankedProxy
 	pinnedReason := ""
 	if len(a.hashRules) > 0 {
 		if rule, ok := matchVaneFamilyRule(metadata, a.hashRules); ok && rule.scope() != "" {
-			sort.Slice(poolAll, func(i, j int) bool { return poolAll[i].name < poolAll[j].name })
-			h := fnv.New64a()
-			_, _ = h.Write([]byte(rule.scope()))
-			idx := int(jumpHash(h.Sum64(), int32(len(poolAll))))
-			for i := 0; i < len(poolAll); i++ {
-				candidate := &poolAll[(idx+i)%len(poolAll)]
-				if a.hashCandidateUsableLocked(candidate, transport, now, commit) {
+			pool := vaneHashCandidates(rule.scope(), allCandidates)
+			for i := range pool {
+				candidate := &pool[i]
+				if a.hashCandidateUsableLocked(candidate, transport, target, port, now, capFallback, commit) {
 					pinned = candidate
 					pinnedReason = "direct"
 					if i > 0 {
@@ -1331,7 +1333,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// override the pin on every reconnect inside the pinned rule set.
 	if pinned == nil && commit && transport == vaneTransportTCP {
 		if targetKey := a.flowStateKeyForTarget(target, port); targetKey.targetScope != "" {
-			if selected, handoff, source := a.takeTargetSelectionLocked(targetKey, compatible, now, claimHandoff); selected != nil {
+			if selected, handoff, source := a.takeTargetSelectionLocked(targetKey, target, allCandidates, capFallback, now, claimHandoff); selected != nil {
 				state := a.ensureProxyNodeLocked(selected, now)
 				a.pruneLocked(now, proxies)
 				a.learning.markDirtyLocked(now)
@@ -1359,7 +1361,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				return decision
 			}
 		}
-		if hinted, handoff := a.takeHintLocked(target, port, compatible, now, claimHandoff); hinted != nil {
+		if hinted, handoff := a.takeHintLocked(target, port, allCandidates, capFallback, now, claimHandoff); hinted != nil {
 			state := a.ensureProxyNodeLocked(hinted, now)
 			a.pruneLocked(now, proxies)
 			a.learning.markDirtyLocked(now)
@@ -1517,25 +1519,76 @@ func (a *Vane) cooldownUntilLocked(key vaneCooldownKey, now time.Time, cleanup b
 	return until
 }
 
-// hashCandidateUsableLocked reports whether the pinned node may serve this
-// connection. Cooldowns do not change the pool or its order, so honouring them
-// here cannot move anyone else's bucket.
-func (a *Vane) hashCandidateUsableLocked(cand *vaneRankedProxy, transport vaneTransport, now time.Time, commit bool) bool {
-	if cand.hardCapped {
-		return false
+// vaneHashCandidates orders candidates by rendezvous hash. The score depends
+// only on the rule scope and a member's stable identity, not pool length,
+// provider order, health, or transport filters.
+func vaneHashCandidates(scope string, candidates []vaneRankedProxy) []vaneRankedProxy {
+	type rankedCandidate struct {
+		candidate vaneRankedProxy
+		digest    [sha256.Size]byte
 	}
-	if transport == vaneTransportUDP && !cand.proxy.SupportUDP() {
-		return false
-	}
-	if cand.cooldownUntil.After(now) {
-		return false
-	}
-	if transport == vaneTransportTCP {
-		if a.candidateCoolingLockedWithCleanup(cand.name, vaneProxyPersistentIdentity(cand.proxy), now, commit) {
-			return false
+
+	ranked := make([]rankedCandidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		hashInput := make([]byte, 0, len(scope)+len(candidate.name)+len(candidate.identity)+24)
+		appendPart := func(part string) {
+			var length [8]byte
+			binary.BigEndian.PutUint64(length[:], uint64(len(part)))
+			hashInput = append(hashInput, length[:]...)
+			hashInput = append(hashInput, part...)
 		}
+		appendPart(scope)
+		appendPart(candidate.name)
+		appendPart(candidate.identity)
+		ranked = append(ranked, rankedCandidate{candidate: candidate, digest: sha256.Sum256(hashInput)})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].digest != ranked[j].digest {
+			return string(ranked[i].digest[:]) > string(ranked[j].digest[:])
+		}
+		if ranked[i].candidate.name != ranked[j].candidate.name {
+			return ranked[i].candidate.name < ranked[j].candidate.name
+		}
+		return ranked[i].candidate.identity < ranked[j].candidate.identity
+	})
+	ordered := make([]vaneRankedProxy, len(ranked))
+	for i := range ranked {
+		ordered[i] = ranked[i].candidate
+	}
+	return ordered
+}
+
+// selectionCandidateUsableLocked is the common guard for hash pins, target
+// memory, and flow hints. Special selections must not bypass the ordinary
+// target dial cooldown or the RTT cap's fail-open rule.
+func (a *Vane) selectionCandidateUsableLocked(candidate *vaneRankedProxy, transport vaneTransport, target string, port uint16, now time.Time, allowCapped, commit bool) bool {
+	if candidate == nil || candidate.proxy == nil || !candidate.healthy || (candidate.hardCapped && !allowCapped) {
+		return false
+	}
+	if transport == vaneTransportUDP && !candidate.proxy.SupportUDP() {
+		return false
+	}
+	if candidate.cooldownUntil.After(now) {
+		return false
+	}
+	dialKey := vaneCooldownKey{
+		transport: transport,
+		target:    target,
+		port:      port,
+		candidate: candidate.name,
+		identity:  candidate.identity,
+	}
+	if a.cooldownUntilLocked(dialKey, now, commit).After(now) {
+		return false
+	}
+	if transport == vaneTransportTCP && a.candidateCoolingLockedWithCleanup(candidate.name, candidate.identity, now, commit) {
+		return false
 	}
 	return true
+}
+
+func (a *Vane) hashCandidateUsableLocked(candidate *vaneRankedProxy, transport vaneTransport, target string, port uint16, now time.Time, allowCapped, commit bool) bool {
+	return a.selectionCandidateUsableLocked(candidate, transport, target, port, now, allowCapped, commit)
 }
 
 func (a *Vane) candidateCoolingLocked(transport vaneTransport, candidate, identity string, now time.Time, cleanup bool) bool {

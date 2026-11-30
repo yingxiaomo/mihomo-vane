@@ -20,15 +20,11 @@ import (
 )
 
 const (
-	// RACE-TARGET: probe a Google CDN large file, not Cloudflare. Free nodes
-	// measured 30Mbps to Cloudflare but only 5-20Mbps to Google, so a
-	// Cloudflare probe picked nodes that cannot actually feed YouTube.
+	// The default measures Cloudflare throughput; service-specific paths may differ.
 	vaneDefaultRacingURL          = "https://speed.cloudflare.com/__down?bytes=4194304"
 	vaneDefaultRacingBudgetMBHour = int64(64)
 	vaneRacingProbeByteCap        = int64(4 * 1024 * 1024)
-	// RACE-TIMEOUT: 4s was too tight once the probe left Cloudflare - a
-	// dl.google.com fetch spends 1-2s on dial+TLS, so a 10Mbps node timed out
-	// mid-body and its real speed was discarded. 8s lets the 4MiB cap finish.
+	// Allow dial/TLS setup and the bounded download to finish within one probe.
 	vaneRacingProbeTimeout       = 8 * time.Second
 	vaneRacingMaxChallengers     = 2
 	vaneRacingCapabilityTTL      = 10 * time.Minute

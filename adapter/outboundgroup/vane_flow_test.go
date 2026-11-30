@@ -398,7 +398,11 @@ func TestVaneFlowHintRejectsSameNameChallengerReplacement(t *testing.T) {
 	newBeta.identity = "beta-new"
 	provider.setProxies(newAlpha, newBeta)
 	group.mu.Lock()
-	hinted, handoff := group.takeHintLocked(metadata.Host, metadata.DstPort, []C.Proxy{newAlpha, newBeta}, clock.Now(), true)
+	candidates := []vaneRankedProxy{
+		{proxy: newAlpha, vaneCandidateScore: vaneCandidateScore{name: newAlpha.Name()}, identity: newAlpha.identity, healthy: true},
+		{proxy: newBeta, vaneCandidateScore: vaneCandidateScore{name: newBeta.Name()}, identity: newBeta.identity, healthy: true},
+	}
+	hinted, handoff := group.takeHintLocked(metadata.Host, metadata.DstPort, candidates, false, clock.Now(), true)
 	newAlphaCooldown := group.cooldownUntilLockedWithCleanup(metadata.Host, metadata.DstPort, "alpha", newAlpha.identity, clock.Now(), false)
 	group.mu.Unlock()
 	require.Nil(t, hinted)

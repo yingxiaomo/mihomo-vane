@@ -159,7 +159,6 @@ const vaneStickyTTL = 60 * time.Second
 // this the map grew with every distinct host ever dialed.
 const vaneStickySweepInterval = time.Minute
 
-
 // vaneStickyKeyFor builds the per-host stickiness key. Unlike targetScopeForKey
 // it does not require a family rule: every TCP host gets its own 60s slot, which
 // is the whole point of replacing the per-scene anchor.
@@ -506,29 +505,28 @@ func (a *Vane) targetCapabilityLocked(key vaneTargetKey, member vaneMemberLease,
 	return record.capBPS, true
 }
 
-func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, proxies []C.Proxy, now time.Time, claimHandoff bool) (C.Proxy, *vaneHandoffToken, string) {
+func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candidates []vaneRankedProxy, allowCapped bool, now time.Time, claimHandoff bool) (C.Proxy, *vaneHandoffToken, string) {
 	if a.switchMode != vaneSwitchLive {
 		return nil, nil, ""
 	}
-	// find reports whether the miss is transient (target block or node
-	// cooldown — both expire) or permanent (lease stale, node gone). Only a
-	// permanent miss or an expired record drops the target memory: a 30s
-	// node cooldown must not erase a 10-minute preference or a 15s handoff.
+	// Keep target memory across temporary health, RTT and cooldown exclusions.
+	// The complete candidate snapshot distinguishes those from removed members.
 	find := func(member vaneMemberLease) (C.Proxy, bool) {
 		if !a.memberLeaseCurrentLocked(member) {
 			return nil, false
 		}
-		if _, blocked := a.targetMemberBlockedLocked(key, member, now); blocked {
-			return nil, true
-		}
-		for _, proxy := range proxies {
-			if proxy.Name() != member.name || vaneProxyPersistentIdentity(proxy) != member.identity {
+		for i := range candidates {
+			candidate := &candidates[i]
+			if candidate.name != member.name || candidate.identity != member.identity {
 				continue
 			}
-			if a.nodeCoolingLocked(member.name, now) {
+			if _, blocked := a.targetMemberBlockedLocked(key, member, now); blocked {
 				return nil, true
 			}
-			return proxy, false
+			if !a.selectionCandidateUsableLocked(candidate, vaneTransportTCP, target, key.port, now, allowCapped, true) {
+				return nil, true
+			}
+			return candidate.proxy, false
 		}
 		return nil, false
 	}

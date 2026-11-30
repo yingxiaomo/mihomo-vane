@@ -58,7 +58,7 @@ func TestVaneRacingConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, vaneSwitchLive, group.switchMode)
 	require.Equal(t, "unknown", vaneSwitchMode(255).String())
-	require.Equal(t, vaneDefaultRacingURL, group.racing.url.String())
+	require.Equal(t, "https://speed.cloudflare.com/__down?bytes=4194304", group.racing.url.String())
 	require.Equal(t, int64(64*1024*1024), group.racing.budgetBytesHour)
 
 	for _, enabled := range []bool{false, true} {
