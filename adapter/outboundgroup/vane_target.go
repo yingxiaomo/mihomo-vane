@@ -80,9 +80,11 @@ type vaneTargetFailureState struct {
 	streak        uint8
 	blockUntil    time.Time
 	lastFailureAt time.Time
-	// observation fields (round5 item 2): passive loss telemetry that never
-	// participates in selection. A record holding only these fields keeps its
-	// zero streak/blockUntil/lastFailureAt, so it can never act as a failure.
+	// observation fields (round5 item 2): passive loss telemetry. It never
+	// enters pick scoring or the blocked state: a record holding only these
+	// fields keeps its zero streak/blockUntil/lastFailureAt, so it can never
+	// act as a failure. Racing does read it as a challenger guard rail
+	// (lossDegraded/stallFrequent exclude a race challenger, STEP3-001/002).
 	lossEMA             float64
 	lossSamples         int64
 	attemptCount        int64
@@ -303,7 +305,9 @@ func (s *vaneTargetFailureState) feedLoss(sample float64, now time.Time) {
 // recordLoss folds one flow's cumulative loss observation into
 // the flow's target record (round5 item 2). Observation only: the failure
 // fields (streak, blockUntil, lastFailureAt) are never touched, so an
-// observation record can never block or suppress a member. Small transfers
+// observation record never blocks a member or changes its pick score. The
+// racing guard rails do read the EMA (lossDegraded) to keep a lossy node out of
+// the challenger set. Small transfers
 // stay out (a few kilobytes of loss ratio is noise), unsupported reads count
 // as unsupported instead of fabricating a sample, and the recording runs
 // regardless of the racing mode — the shadow data must not stop with it.
@@ -620,12 +624,11 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	if now.Sub(plan.preparedAt) > a.flow.hintTTL {
 		return "plan-expired"
 	}
-	// §E: valve plans skip the cooldown they are re-evaluating (no valve plan
-	// reaches the target commit today, but the flag rides the shared plan).
-	if !plan.skipReconnectCooldown {
-		if reason := a.ledgerThrottleReasonLocked(plan.targetKey, plan.currentBPS < vaneStarvingBPS, now); reason != "" {
-			return reason
-		}
+	// §E: valve plans skip the observation window they are re-evaluating (no
+	// valve plan reaches the target commit today, but the flag rides the shared
+	// plan). LEDGER-BUDGET: the budget applies to every plan.
+	if reason := a.ledgerThrottleReasonLocked(plan.targetKey, plan.skipReconnectCooldown || plan.currentBPS < vaneStarvingBPS, now); reason != "" {
+		return reason
 	}
 	to := vaneMemberLease{name: plan.challenger, identity: plan.challengerIdentity, epoch: challengerState.epoch}
 	// RACE-01: the race (or the on+knownGood path) may have admitted this
@@ -736,6 +739,18 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 	}
 	kind := "handoff-no-gain"
 	a.mu.Lock()
+	// RELOAD-FENCE: a no-gain verdict cools the node state shared with the
+	// reload successor, so settlement takes the learning lock (a.mu ->
+	// learning.mu, the pick order) and a retired group settles nothing.
+	a.learning.mu.Lock()
+	unlock := func() {
+		a.learning.mu.Unlock()
+		a.mu.Unlock()
+	}
+	if !a.sharedStateWritableLocked() {
+		unlock()
+		return
+	}
 	// §A: read the existing capability sample count before the branch — an
 	// improved verdict clears the failure record, and the count must survive.
 	capKey := vaneTargetFailureKey{target: token.targetKey, member: member}
@@ -743,14 +758,14 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 	current := a.memberLeaseCurrentLocked(member)
 	if lease, ok := a.targetHandoffs[token.targetKey]; ok && lease.id == token.id {
 		if lease.to != member || !current {
-			a.mu.Unlock()
+			unlock()
 			return
 		}
 		delete(a.targetHandoffs, token.targetKey)
 	} else if !token.baseline || !current {
 		// A target handoff must still own its lease. A baseline token has no
 		// target lease; the hint that carried it is its validation.
-		a.mu.Unlock()
+		unlock()
 		return
 	}
 	a.recordTargetEvidenceLocked(token.targetKey, member, sample.BitsPerSecond, false, now)
@@ -771,8 +786,9 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 		a.clearTargetFailureLocked(token.targetKey, member)
 		// LANDING-CLEAR: the switch landed well, so the verify marker that
 		// penalizeSlowLanding arms must be dropped. Without this the marker
-		// survived until the 60 s observe window expired, and any low window
-		// in between cooled the node we had just proven fast for ten minutes.
+		// survived until the vaneVerifyPenaltyWindow expired, and any low
+		// window in between cooled the node we had just proven fast for ten
+		// minutes.
 		a.clearLandingLocked(vaneFlowKey{target: token.targetKey.targetScope, port: token.targetKey.port}, member.name)
 		kind = "handoff-improved"
 	} else {
@@ -783,16 +799,21 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 		if preference, ok := a.targetPreferences[token.targetKey]; ok && preference.to == member {
 			delete(a.targetPreferences, token.targetKey)
 		}
-		legacyKey := vaneCandidateKey{
-			vaneFlowKey: vaneFlowKey{target: token.targetKey.targetScope, port: token.targetKey.port},
-			candidate:   member.name,
-			identity:    member.identity,
-		}
+		ledgerKey := vaneFlowKey{target: token.targetKey.targetScope, port: token.targetKey.port}
 		a.coolNodeLocked(member.name, now.Add(a.flow.slowCooldown), false)
-		// §D: the handoff did not help — clearing the ledger lets this target be
-		// re-evaluated at once instead of waiting out the throttle. The node
-		// cooldown above still keeps this same candidate out of the pool.
-		delete(a.ledger, legacyKey.vaneFlowKey)
+		// §D / NO-GAIN-BUDGET: the handoff did not help, so this target may be
+		// re-evaluated at once instead of waiting out the vaneSwitchThrottle
+		// observation window. Only that window is lifted: count and windowFrom
+		// stay, so the switch budget keeps counting (deleting the record used
+		// to hand a thrashing target a fresh budget on every no-gain). The
+		// verify marker for this member goes too - the slow cooldown above
+		// already judged the landing, and a second penalty would only extend
+		// it. The node cooldown keeps this same candidate out of the pool.
+		if ledger, ok := a.ledger[ledgerKey]; ok {
+			ledger.lastSwitch = time.Time{}
+			a.ledger[ledgerKey] = ledger
+		}
+		a.clearLandingLocked(ledgerKey, member.name)
 	}
 	// §A: fold the settlement's real-traffic sample into the (target, member)
 	// record — the per-target capability observation, record-only for now.
@@ -812,7 +833,7 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 		a.targetFailures[capKey] = state
 	}
 	a.pruneTargetStateLocked(now)
-	a.mu.Unlock()
+	unlock()
 	a.diagnostics.record(vaneDiagnosticRecord{
 		kind:        kind,
 		handoffID:   token.id,

@@ -242,7 +242,12 @@ func TestVaneNoGainReleasesReconnectCooldown(t *testing.T) {
 		BitsPerSecond: 1_500_000, TotalBytes: 8 * 1024 * 1024, Age: 30 * time.Second,
 	})
 	group.mu.Lock()
-	require.Empty(t, group.ledger[metadataKey], "no-gain must clear the ledger for this target")
+	// NO-GAIN-BUDGET: no-gain lifts only the observation window; the budget
+	// count survives so repeated no-gain landings cannot reset the budget.
+	ledger, ledgerPresent := group.ledger[metadataKey]
+	require.True(t, ledgerPresent, "no-gain keeps the ledger record for the budget")
+	require.True(t, ledger.lastSwitch.IsZero(), "no-gain must lift the observation window for this target")
+	require.Equal(t, 1, ledger.count, "no-gain must keep the switch budget count")
 	cooled := group.nodeCoolingLocked(beta.Name(), clock.Now())
 	group.mu.Unlock()
 	require.True(t, cooled, "the slow cooldown on the no-gain candidate stays")

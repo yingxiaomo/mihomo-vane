@@ -233,10 +233,17 @@ type vaneFlowKey struct {
 	port   uint16
 }
 
-type vaneCandidateKey struct {
-	vaneFlowKey
-	candidate string
-	identity  string
+// flowKeyForTarget is the per-flow rescue key: hints, the switch ledger and
+// sibling matching are all keyed by it. A configured family scope shares one
+// key across its hosts; any other host keys on itself, the same fallback
+// flowStateKeyForTarget uses for leases. HINT-KEY: the hint writer (commit) and
+// reader (takeHintLocked) must agree on this key, or a non-family host's hint
+// is written and never read.
+func (a *Vane) flowKeyForTarget(target string, port uint16) vaneFlowKey {
+	if key := a.targetScopeKey(target, port); key.target != "" {
+		return key
+	}
+	return vaneFlowKey{target: target, port: port}
 }
 
 // reconnectFloorLocked is the absolute floor a rescue candidate must clear.
@@ -257,11 +264,6 @@ type vaneHint struct {
 	identity  string
 	expiresAt time.Time
 	handoff   *vaneHandoffToken
-}
-
-type vaneBudget struct {
-	startedAt time.Time
-	count     int
 }
 
 type vaneFlow struct {
@@ -361,6 +363,7 @@ func newVaneFlow(group *Vane, candidate string, metadata *C.Metadata, handoff ..
 	}
 	// Every TCP flow has a rescue scope; configured families keep sharing theirs,
 	// while other hosts keep the separate small-flow protection below.
+	// HINT-KEY: this is flowKeyForTarget computed from the one scope match.
 	scopeKey := group.targetScopeKey(target, port)
 	targetScoped := scopeKey.target != ""
 	targetKey := scopeKey
@@ -957,10 +960,11 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		return nil
 	}
 
-	// COOLDOWN-STARVE-01: a cooldown armed by an earlier commit must not freeze
-	// a flow that is already starving past the credit guard; the reconnect
-	// budget (3/30min) still bounds thrash. Same exemption rides the plan, so
-	// the commit gates honor it too; it also skips the queued-action recovery
+	// COOLDOWN-STARVE-01: the observation window armed by an earlier commit must
+	// not freeze a flow that is already starving past the credit guard; the
+	// switch budget (vaneSwitchBudgetMax per vaneSwitchBudgetWindow) still
+	// bounds thrash and is never exempt. Same exemption rides the plan, so the
+	// commit gates honor it too; it also skips the queued-action recovery
 	// recheck, which only guards against a burst that arrives before the close.
 	starving := lowWindows >= config.maxLowWindows && creditBits < guardBits
 	plan, reason := f.group.prepareReconnectForNodeDetailedSkipCooldown(f.targetKey, f.target, f.port, f.candidate, f.identity, f.nodeEpoch, sample.BitsPerSecond, starving)
@@ -1324,11 +1328,12 @@ func (f *vaneFlow) noteEmptyWindow() {
 
 // runReconnectValve re-runs prepare for the switch that just went bad. The
 // re-run starts from the challenger we switched TO (the flow's own node) with
-// the pre-switch speed from the handoff token, skips the reconnect cooldown
-// the original commit wrote, and closes this flow early when a better-evidenced
-// candidate exists. Finding nothing does nothing — the next low window (or the
-// next valve fire after the throttle) re-evaluates again. The per-target
-// throttle keeps this to one run per window.
+// the pre-switch speed from the handoff token, skips the observation window the
+// original commit armed (the switch budget still applies), and closes this flow
+// early when a better-evidenced candidate exists. Finding nothing does nothing
+// — the next low window (or the next valve fire after the throttle)
+// re-evaluates again. The per-target valve throttle keeps this to one run per
+// vaneValveThrottle.
 func (f *vaneFlow) runReconnectValve() {
 	f.mu.Lock()
 	currentBPS := f.valveCurrentBPS
@@ -1446,10 +1451,11 @@ type vaneReconnectPlan struct {
 	totalBytes         int64
 	age                time.Duration
 	lowWindows         int
-	// §E: set on valve-triggered plans. Both the prepare reconnect-cooldown
-	// gate and the commit one honor it, and the execution-time recovery
-	// recheck (SYNC-RECHECK) skips it — a valve flow has no samples yet, so
-	// lowWindows == 0 there means "no data", not "recovered".
+	// §E: set on valve-triggered and starving plans. The prepare and commit
+	// ledger gates lift the observation window for it (never the budget), and
+	// the execution-time recovery recheck (SYNC-RECHECK) skips it — a valve
+	// flow has no samples yet, so lowWindows == 0 there means "no data", not
+	// "recovered".
 	skipReconnectCooldown bool
 }
 
@@ -1463,14 +1469,16 @@ type vaneReconnectPlan struct {
 // of the five-minute node cooldown every switch writes: a node we just left is
 // not a candidate, so A->B->A cannot happen.
 const (
-	// SWITCH-THROTTLE: one switch per target per minute.
+	// SWITCH-THROTTLE: after a switch the target observes the landing for
+	// vaneSwitchThrottle before another switch may commit.
 	// vaneStarvingBPS marks a flow as dead rather than merely slow. Only a dead
 	// flow is exempt from the observation window; a slow one still waits it out,
 	// otherwise every low window would re-open the switch and the group would
 	// thrash again.
 	vaneStarvingBPS    = float64(1_000_000)
 	vaneSwitchThrottle = 15 * time.Second
-	// SWITCH-BUDGET: four switches per target per half hour.
+	// SWITCH-BUDGET: at most vaneSwitchBudgetMax switches per target per
+	// vaneSwitchBudgetWindow; no exemption skips it.
 	vaneSwitchBudgetWindow = 30 * time.Minute
 	vaneSwitchBudgetMax    = 8
 	// SWITCH-AWAY-COOLDOWN: the node we leave sits out this long on every
@@ -1504,28 +1512,34 @@ func (a *Vane) ledgerBudgetLocked() (int, time.Duration) {
 	return a.flow.budgetMax, window
 }
 
-// ledgerThrottleReasonLocked is the target-wide half of "may we switch".
 // ledgerThrottleReasonLocked reports the target-wide brake that applies right
-// now. A starving flow is exempt from the observation window: that window exists
-// so a fresh switch is not second-guessed, but a flow the switch did not rescue
-// is evidence the switch failed, and waiting out the window leaves the player
-// stalled. The per-window budget still applies.
-func (a *Vane) ledgerThrottleReasonLocked(targetKey vaneFlowKey, starving bool, now time.Time) string {
+// now. The two brakes have different exemptions:
+//
+//   - switch-observing (vaneSwitchThrottle): skipped when skipObserve is set.
+//     That window exists so a fresh switch is not second-guessed, but a
+//     starving flow or a valve re-run is evidence the switch failed, and
+//     waiting out the window leaves the player stalled.
+//   - target-budget (vaneSwitchBudgetMax per vaneSwitchBudgetWindow): never
+//     skipped. LEDGER-BUDGET: the budget is what bounds thrash once the
+//     observation window is bypassed; letting the exemption skip it too let a
+//     starving flow commit a ninth switch inside a full window.
+//
+// The budget is read even when lastSwitch is zero: a no-gain settlement clears
+// only the observation window and keeps the count.
+func (a *Vane) ledgerThrottleReasonLocked(targetKey vaneFlowKey, skipObserve bool, now time.Time) string {
 	limit, window := a.ledgerBudgetLocked()
 	if limit <= 0 {
 		// SWITCH-BUDGET: a zero budget forbids switching at all.
 		return "target-budget"
 	}
-	ledger := a.ledger[targetKey]
-	if ledger.lastSwitch.IsZero() {
+	ledger, ok := a.ledger[targetKey]
+	if !ok {
 		return ""
 	}
-	if now.Sub(ledger.lastSwitch) < vaneSwitchThrottle {
-		if !starving {
-			return "switch-observing"
-		}
+	if !skipObserve && !ledger.lastSwitch.IsZero() && now.Sub(ledger.lastSwitch) < vaneSwitchThrottle {
+		return "switch-observing"
 	}
-	if now.Sub(ledger.windowFrom) < window && ledger.count >= limit {
+	if !ledger.windowFrom.IsZero() && now.Sub(ledger.windowFrom) < window && ledger.count >= limit {
 		return "target-budget"
 	}
 	return ""
@@ -1569,7 +1583,21 @@ func (a *Vane) nodeCoolingLocked(name string, now time.Time) bool {
 	return state != nil && state.cooldown.After(now)
 }
 
-// coolNodeLocked puts a node on cooldown across every target.
+// sharedStateWritableLocked reports whether this group may still write node
+// state it shares with its reload successor. RELOAD-FENCE: reload generations
+// share one canonical *vaneNodeState per node (cooldown, switchAway), and old
+// connections keep feeding the retired group's flows after a reload. A closed
+// group, or one whose learning generation was superseded, must not cool a node
+// or charge the ledger: its verdict would steer the successor's picks. Same
+// fence the target commit and the racing settlement already apply. Caller
+// holds a.mu and a.learning.mu.
+func (a *Vane) sharedStateWritableLocked() bool {
+	return !a.closed && a.learningGeneration == a.learning.generation
+}
+
+// coolNodeLocked puts a node on cooldown across every target. The node state
+// is shared across reload generations, so the caller holds a.mu and
+// a.learning.mu (in that order) and has checked sharedStateWritableLocked.
 func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 	if name == "" {
 		return
@@ -1610,16 +1638,27 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 // lands on the node, not on the target, because the node is what failed.
 func (a *Vane) penalizeSlowLanding(targetKey vaneFlowKey, candidate string, now time.Time, reason string, bps float64, lowWindows int) {
 	a.mu.Lock()
+	// RELOAD-FENCE: the cooldown below lands on the node state the reload
+	// successor reads, so it needs the learning lock and a live group.
+	a.learning.mu.Lock()
+	if !a.sharedStateWritableLocked() {
+		a.learning.mu.Unlock()
+		a.mu.Unlock()
+		return
+	}
 	ledger, ok := a.ledger[targetKey]
 	if !ok || ledger.verifyNode != candidate || now.Sub(ledger.verifyAt) > vaneVerifyPenaltyWindow {
+		a.learning.mu.Unlock()
 		a.mu.Unlock()
 		return
 	}
 	if a.nodeCoolingLocked(candidate, now) {
+		a.learning.mu.Unlock()
 		a.mu.Unlock()
 		return
 	}
 	a.coolNodeLocked(candidate, now.Add(vaneVerifyPenaltyCooldown), false)
+	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	a.diagnostics.record(vaneDiagnosticRecord{
 		kind:       "verify-penalty",
@@ -1700,9 +1739,10 @@ func (a *Vane) prepareReconnectForNodeDetailed(targetKey vaneFlowKey, target str
 	return a.prepareReconnectForNodeDetailedSkipCooldown(targetKey, target, port, current, identity, nodeEpoch, currentBPS, false)
 }
 
-// prepareReconnectForNodeDetailedSkipCooldown is the §E valve entry: the
-// re-run must bypass the reconnect cooldown the original commit wrote (the
-// flag rides the plan so both commit checks honor it too).
+// prepareReconnectForNodeDetailedSkipCooldown is the §E valve and starving
+// entry: the re-run must bypass the observation window the original commit
+// armed (the flag rides the plan so both commit checks honor it too). The
+// switch budget is not bypassed.
 func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey, target string, port uint16, current, identity string, nodeEpoch uint64, currentBPS float64, skipReconnectCooldown bool) (vaneReconnectPlan, string) {
 	proxies := a.GetProxies(false)
 	health := make([]vaneFlowHealth, 0, len(proxies))
@@ -1746,13 +1786,13 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		}
 	}
 	a.pruneFlowStateLocked(now)
-	// §E: the valve's re-run carries its own skip flag — the cooldown it would
-	// hit was written by the very commit being re-evaluated.
+	// §E: the valve's re-run carries its own skip flag — the observation window
+	// it would hit was armed by the very commit being re-evaluated.
 	// SWITCH-LEDGER: throttle and budget are the only target-wide gates left.
-	if !skipReconnectCooldown {
-		if reason := a.ledgerThrottleReasonLocked(targetKey, currentBPS < vaneStarvingBPS, now); reason != "" {
-			return vaneReconnectPlan{}, reason
-		}
+	// LEDGER-BUDGET: the skip flag only lifts the observation window; the
+	// budget still applies to valve and starving plans.
+	if reason := a.ledgerThrottleReasonLocked(targetKey, skipReconnectCooldown || currentBPS < vaneStarvingBPS, now); reason != "" {
+		return vaneReconnectPlan{}, reason
 	}
 
 	// BASELINE-COOLDOWN-001: the progressive target backoff gates the baseline
@@ -1815,8 +1855,19 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		// lease and its zero-epoch form, because a probe that never selected
 		// the challenger wrote its record under epoch 0.
 		// §B: target-scoped real traffic outranks both node tiers, as at commit.
+		// DEGRADED-EXCLUDE: a fresh degraded target record ("fast but bad for
+		// this target") is a veto, not a fall-through to node evidence. Every
+		// commit gate (checkChallengerEvidenceLocked, the §L branch,
+		// commitTargetHandoff) rejects it, so admitting it here re-picked the
+		// same doomed challenger each window and a qualified one never got its
+		// turn until the record aged out.
 		bestEvidence := 0.0
-		if targetBPS, fresh, degraded := a.targetEvidenceLocked(stateKey, member, now); fresh && !degraded {
+		targetBPS, targetFresh, targetDegraded := a.targetEvidenceLocked(stateKey, member, now)
+		if targetFresh && targetDegraded {
+			sawEvidenceFiltered = true
+			continue
+		}
+		if targetFresh {
 			bestEvidence = targetBPS
 		} else if freshThroughput {
 			bestEvidence = recent.bitsPerSecond
@@ -1943,6 +1994,11 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	if a.closed {
 		return "group-closed"
 	}
+	// RELOAD-FENCE: a group whose learning generation was superseded must not
+	// cool the shared node state or arm a hint for a pool it no longer owns.
+	if !a.sharedStateWritableLocked() {
+		return "stale-generation"
+	}
 	if plan.identity != "" {
 		state := a.nodes[plan.current]
 		if state == nil || state.identity != plan.identity || state.epoch != plan.nodeEpoch {
@@ -1953,10 +2009,9 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	if now.Sub(plan.preparedAt) > a.flow.hintTTL {
 		return "plan-expired"
 	}
-	if !plan.skipReconnectCooldown {
-		if reason := a.ledgerThrottleReasonLocked(plan.targetKey, plan.currentBPS < vaneStarvingBPS, now); reason != "" {
-			return reason
-		}
+	// LEDGER-BUDGET: the skip flag lifts the observation window only.
+	if reason := a.ledgerThrottleReasonLocked(plan.targetKey, plan.skipReconnectCooldown || plan.currentBPS < vaneStarvingBPS, now); reason != "" {
+		return reason
 	}
 	dialKey := vaneCooldownKey{transport: vaneTransportTCP, target: plan.target, port: plan.port, candidate: plan.challenger, identity: plan.challengerIdentity}
 	if a.cooldownUntilLocked(dialKey, now, false).After(now) {
@@ -1999,9 +2054,9 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		// §L exemption: a fresh target-tier measurement at or above the bar is
 		// the authority (target > node), and checkChallengerEvidenceLocked
 		// below would accept the plan through that tier. Vetoing here would
-		// let the node-level signal override the more specific one — once the
-		// low line follows demand, that inversion would kill exactly the
-		// plans §B admits on target evidence alone.
+		// let the node-level signal override the more specific one — with a
+		// configured low-throughput-bps above the node sample, that inversion
+		// would kill exactly the plans §B admits on target evidence alone.
 		to := vaneMemberLease{name: plan.challenger, identity: plan.challengerIdentity, epoch: plan.challengerEpoch}
 		// RESCUE: the bar is "clearly better than the current flow", not
 		// "reaches demand". demand decides whether the current flow is good
@@ -2181,10 +2236,14 @@ func normalizeVaneTarget(target string) string {
 }
 
 func (a *Vane) takeHintLocked(target string, port uint16, candidates []vaneRankedProxy, allowCapped bool, now time.Time, claimHandoff bool) (C.Proxy, *vaneHandoffToken) {
-	key := a.targetScopeKey(target, port)
-	if key.target == "" {
+	if target == "" {
 		return nil, nil
 	}
+	// HINT-KEY: read with the key the commit wrote (the flow's targetKey). The
+	// old family-only key was empty for every other host, so a baseline or
+	// valve commit there closed the flow, cooled the node and spent budget,
+	// yet the reconnect never saw the challenger or claimed its handoff.
+	key := a.flowKeyForTarget(target, port)
 	hint, ok := a.hints[key]
 	if !ok {
 		return nil, nil
@@ -2255,13 +2314,15 @@ func (a *Vane) pruneFlowStateLocked(now time.Time) {
 		}
 	}
 	// SWITCH-LEDGER: a record only matters while its budget window or its
-	// throttle is live.
+	// throttle is live. A no-gain settlement zeroes lastSwitch but keeps the
+	// budget count, so a zero lastSwitch alone is no reason to drop the record.
+	// The configured window decides budget liveness, the same one
+	// ledgerThrottleReasonLocked enforces.
+	_, budgetWindow := a.ledgerBudgetLocked()
 	for key, ledger := range a.ledger {
-		if ledger.lastSwitch.IsZero() {
-			delete(a.ledger, key)
-			continue
-		}
-		if ledger.windowFrom.Add(vaneSwitchBudgetWindow).Before(now) && now.Sub(ledger.lastSwitch) >= vaneSwitchThrottle {
+		budgetLive := !ledger.windowFrom.IsZero() && now.Sub(ledger.windowFrom) < budgetWindow
+		throttleLive := !ledger.lastSwitch.IsZero() && now.Sub(ledger.lastSwitch) < vaneSwitchThrottle
+		if !budgetLive && !throttleLive {
 			delete(a.ledger, key)
 		}
 	}
