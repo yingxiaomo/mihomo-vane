@@ -58,8 +58,6 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	if groupOption.Type == "" || groupOption.Name == "" {
 		return nil, errFormat
 	}
-	if groupOption.Type == "vane" {
-	}
 
 	if _, ok := config["routing-mark"]; ok {
 		log.Errorln("The group [%s] with routing-mark configuration was removed, please set it directly on the proxy instead", groupOption.Name)

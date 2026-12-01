@@ -573,9 +573,12 @@ func TestVaneRaceSnapshotWithoutChallengers(t *testing.T) {
 	require.Equal(t, "no-challenger", reason)
 }
 
-// RACE-ENGINE-001 + TARGET-COOLDOWN-001: blocked candidates race only when nothing else is available.
+// RACE-ENGINE-001 + TARGET-COOLDOWN-001: a challenger blocked by a target
+// backoff or a node cooldown is refused at commit, so the all-cooling fallback
+// never offers it (FIX-MISC M1); only a stall park is recovered (see
+// TestVaneStep3StallCooldown).
 func TestVaneRaceSnapshotBlockedCandidates(t *testing.T) {
-	t.Run("slow cooldown extends the block deadline", func(t *testing.T) {
+	t.Run("slow cooldown with a failure backoff is not offered", func(t *testing.T) {
 		clock := newVaneConnTestClock()
 		alpha := newVaneTestProxy("alpha", true, true)
 		beta := newVaneTestProxy("beta", true, true)
@@ -585,20 +588,16 @@ func TestVaneRaceSnapshotBlockedCandidates(t *testing.T) {
 		request := newVaneRaceRequestForTest(t, group, &C.Metadata{Host: "rr.googlevideo.com", DstPort: 443, NetWork: C.TCP})
 		group.mu.Lock()
 		lease := group.memberLeaseLocked(beta.Name(), beta.identity)
-		failure := group.recordTargetFailureLocked(request.targetKey, lease, clock.Now())
-		cooldown := clock.Now().Add(2 * time.Hour)
-		group.coolNodeLocked(beta.Name(), cooldown, true)
+		group.recordTargetFailureLocked(request.targetKey, lease, clock.Now())
+		group.coolNodeLocked(beta.Name(), clock.Now().Add(2*time.Hour), true)
 		group.mu.Unlock()
 
 		candidates, reason := group.snapshotRaceCandidates(request)
-		require.Empty(t, reason)
-		require.Len(t, candidates, 1)
-		require.Equal(t, beta.Name(), candidates[0].member.name)
-		require.Equal(t, cooldown, candidates[0].blockUntil)
-		require.True(t, candidates[0].blockUntil.After(failure.blockUntil), "the slow cooldown must win over the short failure backoff")
+		require.Empty(t, candidates)
+		require.Equal(t, "challengers-cooling", reason)
 	})
 
-	t.Run("the earliest blocked challenger is offered", func(t *testing.T) {
+	t.Run("target-backoff challengers are not offered", func(t *testing.T) {
 		group, clock, _, beta, gamma := newVaneRacingEvidenceGroup(t)
 		request := newVaneRaceRequestForTest(t, group, &C.Metadata{Host: "rr.googlevideo.com", DstPort: 443, NetWork: C.TCP})
 		group.mu.Lock()
@@ -613,9 +612,8 @@ func TestVaneRaceSnapshotBlockedCandidates(t *testing.T) {
 		group.mu.Unlock()
 
 		candidates, reason := group.snapshotRaceCandidates(request)
-		require.Empty(t, reason)
-		require.Len(t, candidates, 1, "when every challenger is cooling down the earliest one is still offered")
-		require.Equal(t, gamma.Name(), candidates[0].member.name)
+		require.Empty(t, candidates, "commit refuses a target backoff, so it is never worth a probe")
+		require.Equal(t, "challengers-cooling", reason)
 	})
 }
 

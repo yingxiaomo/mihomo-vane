@@ -1809,7 +1809,7 @@ proxy-groups:
   #                   # 两种策略给出的一致性时长不同(前者永久、后者 10 分钟),
   #                   # 取舍见 PR #3133。
 
-  # vane 按连接场景组合在线 connect/response/throughput/failure 证据。
+  # vane 按实测吞吐、延迟、丢包与失败证据选择节点。
   # 仅使用在线证据；collect-events 是独立观察能力，默认关闭。
   - name: "vane-auto"
     type: vane

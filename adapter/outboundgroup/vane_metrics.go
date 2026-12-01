@@ -63,7 +63,7 @@ func (r vaneUintRange) contains(value uint64) bool {
 }
 
 // vaneFamilyRule is the parsed, I/O-free form used on the selection path.
-// Config strings use TYPE,payload,scene and are evaluated in slice order.
+// Config strings use TYPE,payload and are evaluated in slice order.
 type vaneFamilyRule struct {
 	kind    vaneRuleKind
 	value   string
@@ -81,7 +81,7 @@ func parseVaneFamilyRules(raw []string) ([]vaneFamilyRule, error) {
 	for i, text := range raw {
 		rule, err := parseVaneFamilyRule(text)
 		if err != nil {
-			return nil, fmt.Errorf("vane scene rule %d: %w", i, err)
+			return nil, fmt.Errorf("vane family rule %d: %w", i, err)
 		}
 		rules = append(rules, rule)
 	}
@@ -719,8 +719,8 @@ func vaneScoringConfigSum(scoring vaneScoringConfig) float64 {
 }
 
 // vaneWeightSet is the raw weight table: throughput > latency > loss >
-// everything else in every scene (owner's order). normalized() divides by the
-// sum, so these need not add up to 1.0.
+// everything else (owner's order). normalized() divides by the sum, so these
+// need not add up to 1.0.
 type vaneWeightSet struct {
 	throughput, latency, loss, failure, response, jitter, connect float64
 	success, maxRate, duration, downloadTotal                     float64
@@ -755,7 +755,7 @@ func vaneScoringFlat() vaneScoringConfig {
 	return scoring.normalized()
 }
 
-// scoreVaneMetricsFlat is scoreVaneMetrics without the scene argument.
+// scoreVaneMetricsFlat scores a snapshot with the single flat weight table.
 func scoreVaneMetricsFlat(snapshot vaneMetricsSnapshot) int64 {
 	return scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot).total
 }

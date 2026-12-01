@@ -808,9 +808,10 @@ func vaneNativeErrorClass(err error) string {
 }
 
 // AUDIT-2026-11-28 retention: rotated event files used to be kept forever
-// (~1.5GB/day at default rates) and a changed spec abandoned its whole g-*
-// directory. The writer prunes its own directory after each rotate; the
-// activation sweeps parent directories of live specs for orphans.
+// (~1.5GB/day at default rates). The writer prunes only its own directory
+// after each rotate, keeping vaneNativeRetainedFiles rotated files. Nothing
+// sweeps sibling directories: after a spec change the old g-<hash>
+// directory is not reclaimed automatically and must be removed by hand.
 const vaneNativeRetainedFiles = 48
 
 // vaneNativeReleaseDeadline bounds how long a reload waits for a collector to

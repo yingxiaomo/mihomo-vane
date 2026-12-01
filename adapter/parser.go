@@ -1,11 +1,12 @@
 package adapter
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
-	"hash"
+	"io"
 	"math"
 	"reflect"
 	"sort"
@@ -258,28 +259,30 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 	// and provider scope. Runtime API wiring is not part of the proxy entity and
 	// must not disable identity generation: production config parsing always
 	// supplies TunnelForAPI.
-	identity, err := persistentProxyIdentity(mapping, opt.ProviderName)
-	if err != nil {
-		return nil, fmt.Errorf("derive proxy identity: %w", err)
-	}
-	parsed.persistentIdentity = "proxy-config-v1:" + identity
+	parsed.persistentIdentity = "proxy-config-v1:" + persistentProxyIdentity(mapping, opt.ProviderName)
 	return parsed, nil
 }
 
-func writeProxyIdentityBytes(h hash.Hash, value []byte) {
+func writeProxyIdentityBytes(h io.Writer, value []byte) {
 	var size [8]byte
 	binary.BigEndian.PutUint64(size[:], uint64(len(value)))
 	_, _ = h.Write(size[:])
 	_, _ = h.Write(value)
 }
 
-func writeCanonicalProxyIdentity(h hash.Hash, value reflect.Value) error {
+// writeCanonicalProxyIdentity never fails: identity derivation must not turn
+// a mapping the decoder accepts (unknown fields are ignored there) into a
+// ParseProxy error. Every value is encoded deterministically, so the same
+// configuration always yields the same identity and persisted learning stays
+// attached across reloads and restarts.
+func writeCanonicalProxyIdentity(h io.Writer, value reflect.Value) {
 	if !value.IsValid() || ((value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer) && value.IsNil()) {
 		_, _ = h.Write([]byte{'n'})
-		return nil
+		return
 	}
 	if value.Kind() == reflect.Interface {
-		return writeCanonicalProxyIdentity(h, value.Elem())
+		writeCanonicalProxyIdentity(h, value.Elem())
+		return
 	}
 	switch value.Kind() {
 	case reflect.Bool:
@@ -317,14 +320,15 @@ func writeCanonicalProxyIdentity(h hash.Hash, value reflect.Value) error {
 		binary.BigEndian.PutUint64(size[:], uint64(value.Len()))
 		_, _ = h.Write(size[:])
 		for i := 0; i < value.Len(); i++ {
-			if err := writeCanonicalProxyIdentity(h, value.Index(i)); err != nil {
-				return err
-			}
+			writeCanonicalProxyIdentity(h, value.Index(i))
 		}
 	case reflect.Map:
 		if value.Type().Key().Kind() != reflect.String {
-			return fmt.Errorf("unsupported map key type %s", value.Type().Key())
+			writeCanonicalProxyIdentityAnyKeyMap(h, value)
+			return
 		}
+		// String-keyed maps keep the original v1 encoding byte for byte, so
+		// every identity already persisted stays valid.
 		_, _ = h.Write([]byte{'m'})
 		keys := value.MapKeys()
 		sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
@@ -333,25 +337,57 @@ func writeCanonicalProxyIdentity(h hash.Hash, value reflect.Value) error {
 		_, _ = h.Write(size[:])
 		for _, key := range keys {
 			writeProxyIdentityBytes(h, []byte(key.String()))
-			if err := writeCanonicalProxyIdentity(h, value.MapIndex(key)); err != nil {
-				return err
-			}
+			writeCanonicalProxyIdentity(h, value.MapIndex(key))
 		}
 	default:
-		return fmt.Errorf("unsupported value type %s", value.Type())
+		// UNHASHABLE: func/chan/struct/non-nil pointer values never come out of
+		// a YAML/JSON decode. Hash only their type, deterministically, instead
+		// of falling back to a random instance identity (which would drop the
+		// persisted learning on every reload).
+		_, _ = h.Write([]byte{'x'})
+		writeProxyIdentityBytes(h, []byte(value.Type().String()))
 	}
-	return nil
 }
 
-func persistentProxyIdentity(mapping map[string]any, providerName string) (string, error) {
+// writeCanonicalProxyIdentityAnyKeyMap hashes a map with non-string keys
+// (yaml.v3 decodes `{1: foo}` as map[any]any). Each key is encoded with the
+// same type-tagged canonical form as a value, so 1 and "1" never collide, and
+// the entries are sorted by (key, value) bytes for a deterministic order —
+// the value breaks ties between keys that encode alike (NaN). The 'M' tag
+// keeps these maps apart from the string-keyed 'm' encoding.
+func writeCanonicalProxyIdentityAnyKeyMap(h io.Writer, value reflect.Value) {
+	type entry struct{ key, value []byte }
+	entries := make([]entry, 0, value.Len())
+	iter := value.MapRange()
+	for iter.Next() {
+		var key, item bytes.Buffer
+		writeCanonicalProxyIdentity(&key, iter.Key())
+		writeCanonicalProxyIdentity(&item, iter.Value())
+		entries = append(entries, entry{key: key.Bytes(), value: item.Bytes()})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if order := bytes.Compare(entries[i].key, entries[j].key); order != 0 {
+			return order < 0
+		}
+		return bytes.Compare(entries[i].value, entries[j].value) < 0
+	})
+	_, _ = h.Write([]byte{'M'})
+	var size [8]byte
+	binary.BigEndian.PutUint64(size[:], uint64(len(entries)))
+	_, _ = h.Write(size[:])
+	for _, item := range entries {
+		writeProxyIdentityBytes(h, item.key)
+		_, _ = h.Write(item.value)
+	}
+}
+
+func persistentProxyIdentity(mapping map[string]any, providerName string) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte("proxy-config-v1\x00"))
-	if err := writeCanonicalProxyIdentity(h, reflect.ValueOf(mapping)); err != nil {
-		return "", err
-	}
+	writeCanonicalProxyIdentity(h, reflect.ValueOf(mapping))
 	writeProxyIdentityBytes(h, []byte(providerName))
 	sum := h.Sum(nil)
-	return base64.RawURLEncoding.EncodeToString(sum), nil
+	return base64.RawURLEncoding.EncodeToString(sum)
 }
 
 type proxyOption struct {

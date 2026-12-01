@@ -125,6 +125,10 @@ func (t tunnel) Proxies() map[string]C.Proxy {
 	return Proxies()
 }
 
+func (t tunnel) ProxyByName(name string) (C.Proxy, bool) {
+	return ProxyByName(name)
+}
+
 func (t tunnel) Providers() map[string]P.ProxyProvider {
 	return Providers()
 }
@@ -228,6 +232,16 @@ func Proxies() map[string]C.Proxy {
 	configMux.RLock()
 	defer configMux.RUnlock()
 	return maps.Clone(proxies)
+}
+
+// ProxyByName looks up one proxy without copying the whole table. Dialers
+// that resolve a dialer-proxy by name call it on every dial, where cloning
+// Proxies() each time would cost O(table) per connection.
+func ProxyByName(name string) (C.Proxy, bool) {
+	configMux.RLock()
+	defer configMux.RUnlock()
+	proxy, ok := proxies[name]
+	return proxy, ok
 }
 
 // Providers return all compatible providers

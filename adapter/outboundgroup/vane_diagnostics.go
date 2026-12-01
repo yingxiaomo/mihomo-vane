@@ -21,8 +21,9 @@ const (
 )
 
 // VaneDiagnosticCounters contains cumulative Vane observations.
-// Counters survive config reloads and process restarts when the profile cache is
-// available. They are observations only and never participate in selection.
+// Counters live in memory only: every NewVane starts them at zero, so a
+// config reload or process restart resets them. They are observations only
+// and never participate in selection.
 type VaneDiagnosticCounters struct {
 	Flows                 uint64 `json:"flows"`
 	ThroughputSamples     uint64 `json:"throughputSamples"`
@@ -66,12 +67,6 @@ type VaneDiagnosticCounters struct {
 	// ProbeInvalidReasons splits ProbeInvalid by probe failure reason, so a
 	// rotated event ring can no longer erase why probes failed.
 	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons,omitempty"`
-}
-
-type VaneDiagnosticPersistence struct {
-	Available     bool      `json:"available"`
-	LastSuccessAt time.Time `json:"lastSuccessAt,omitempty"`
-	LastError     string    `json:"lastError,omitempty"`
 }
 
 type VaneDiagnosticConfig struct {

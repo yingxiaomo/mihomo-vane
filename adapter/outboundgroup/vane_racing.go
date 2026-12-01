@@ -126,6 +126,10 @@ type vaneRaceCandidate struct {
 	capFresh      bool
 	scoreMicros   int64
 	blockUntil    time.Time
+	// commitBlocked marks a target backoff or node cooldown still running:
+	// commitTargetHandoff refuses both, so such a candidate is never a
+	// fallback worth probing. Only a stall park is skipped at commit time.
+	commitBlocked bool
 	delayZero     bool
 }
 
@@ -236,7 +240,7 @@ func (a *Vane) scheduleReconnectRace(request vaneRaceRequest, callback func(vane
 	}
 	// An empty targetScope means the flow is not gate-eligible. The scope comes
 	// from reconnect-domains, or — when that gate is empty — from the
-	// family rule that scoped the flow (SCENE-GATE-001).
+	// family rule that scoped the flow.
 	if callback == nil || request.targetKey.targetScope == "" {
 		return false, "invalid-race-request"
 	}
@@ -579,10 +583,13 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		if a.cooldownUntilLocked(dialKey, now, false).After(now) {
 			continue
 		}
-		blockUntil, _ := a.targetMemberBlockedLocked(request.targetKey, member, now)
+		blockUntil, commitBlocked := a.targetMemberBlockedLocked(request.targetKey, member, now)
 		// NODE-COOLDOWN: a node sits out on its own record, across every target.
 		if state := a.nodes[member.name]; state != nil && state.cooldown.After(blockUntil) {
 			blockUntil = state.cooldown
+		}
+		if a.nodeCoolingLocked(member.name, now) {
+			commitBlocked = true
 		}
 		// Step 3: the loss and stall records stay observations — they only
 		// filter or cool a challenger here and never write back to the failure
@@ -603,7 +610,8 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		}
 		candidates = append(candidates, vaneRaceCandidate{
 			proxy: proxy, member: member, targetBPS: targetBPS, targetFresh: targetFresh,
-			scoreMicros: scoreVaneMetricsFlat(snapshot), blockUntil: blockUntil, delayZero: item.delay == 0,
+			scoreMicros: scoreVaneMetricsFlat(snapshot), blockUntil: blockUntil, commitBlocked: commitBlocked,
+			delayZero: item.delay == 0,
 		})
 	}
 	a.learning.mu.Unlock()
@@ -614,7 +622,18 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 
 	a.racingRuntime.mu.Lock()
 	for index := range candidates {
+		// EPOCH-0 FALLBACK: a probe of a never-selected node wrote its record
+		// under epoch 0; once the node is adopted its lease carries epoch 1.
+		// Without the fallback that record is invisible here and the node is
+		// re-probed (even a cached slow one) for the whole capability TTL —
+		// the same fallback pick, prepare and commit already apply. The exact
+		// lease still wins when both exist.
 		capability, ok := a.racingRuntime.capabilities[candidates[index].member]
+		if !ok {
+			zeroEpoch := candidates[index].member
+			zeroEpoch.epoch = 0
+			capability, ok = a.racingRuntime.capabilities[zeroEpoch]
+		}
 		if ok && !capability.observedAt.IsZero() && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
 			candidates[index].capFresh = true
 			candidates[index].capabilityBPS = capability.lowerBoundBPS
@@ -647,6 +666,24 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		}
 	}
 	if len(available) == 0 {
+		// STALL-ONLY FALLBACK: when everyone is cooling, only a candidate held
+		// back by the stall park alone is recovered — commit does not check
+		// that park. A target backoff or node cooldown (switch-away, slow) is
+		// refused at commit as candidate-cooldown/challenger-slow-cooldown, so
+		// probing it would spend budget on a certain rejection and, because a
+		// probe winner skips the no-winner suppression, repeat every round
+		// until the cooldown ends. With no stall-only candidate the race ends
+		// on the no-winner path, which installs the normal suppression.
+		parked := blocked[:0]
+		for _, candidate := range blocked {
+			if !candidate.commitBlocked {
+				parked = append(parked, candidate)
+			}
+		}
+		blocked = parked
+		if len(blocked) == 0 {
+			return nil, "challengers-cooling"
+		}
 		sort.Slice(blocked, func(i, j int) bool {
 			if !blocked[i].blockUntil.Equal(blocked[j].blockUntil) {
 				return blocked[i].blockUntil.Before(blocked[j].blockUntil)
