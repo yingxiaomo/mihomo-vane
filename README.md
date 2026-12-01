@@ -18,6 +18,16 @@
   </a>
 </p>
 
+## Vane 分支说明（dev-vane）
+
+本仓库是 MetaCubeX/mihomo 的个人分支，在 `dev-vane` 分支上加入了 **Vane** 自适应节点切换引擎（位于 `adapter/outboundgroup/vane*.go`）。Vane 在传统延迟选择之外，用真实流量吞吐采样 + 按目标的证据链做切换决策，主要能力：
+
+- **按流量学习**：每个节点维护吞吐/延迟/丢包的长期统计，pick 不再只看测速延迟；
+- **stall 救援**：流卡住时按 prepare→commit 两级证据门选挑战者，切换前复检证据未过期；
+- **race 探测**：预算受限的付费探针轮换，能力缓存 10 分钟 TTL，被真实流量降级（demoted）的探针记录不再作为可靠证据；
+- **Sticky 出口**：同一家族 60 秒内保持同一出口，减少服务侧出口 IP 波动；
+- **诊断接口**：`GET /group/{组名}/vane` 返回计数器、抑制原因、学习持久化等运行状态。
+
 ## Features
 
 - Local HTTP/HTTPS/SOCKS server with authentication support
