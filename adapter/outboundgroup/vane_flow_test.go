@@ -1153,6 +1153,63 @@ func TestVaneLowVolumeNeedsASyntheticWindow(t *testing.T) {
 		"a live small flow must stay below the min-bytes gate")
 }
 
+// SYNTHETIC-STREAK-01: a synthetic stall promotes a short streak to the
+// trigger, but must never lower a streak that already reached the starvation
+// threshold. Client backlog remains the stronger exemption and clears it.
+func TestVaneSyntheticStallPreservesExistingLowWindowStreak(t *testing.T) {
+	tests := []struct {
+		name              string
+		initialLowWindows int
+		backlogged        bool
+		wantLowWindows    int
+		wantStarvingRace  bool
+	}{
+		{name: "zero promotes to trigger", initialLowWindows: 0, wantLowWindows: 3},
+		{name: "trigger stays at trigger", initialLowWindows: 3, wantLowWindows: 3},
+		{name: "max remains starving", initialLowWindows: 4, wantLowWindows: 4, wantStarvingRace: true},
+		{name: "above max remains starving", initialLowWindows: 6, wantLowWindows: 6, wantStarvingRace: true},
+		{name: "backlog clears max streak", initialLowWindows: 6, backlogged: true, wantLowWindows: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			group, clock, flow := newVaneObservationRig(t, vaneSwitchLive)
+			t.Cleanup(func() { dropVaneRecordedEvents(group) })
+			now := clock.Now()
+			flow.mu.Lock()
+			flow.lowWindows = tt.initialLowWindows
+			if tt.backlogged {
+				flow.backloggedAt = now
+			}
+			flow.mu.Unlock()
+			group.mu.Lock()
+			group.noteSwitchLocked(flow.targetKey, flow.candidate, now)
+			group.mu.Unlock()
+
+			flow.observe(vaneThroughputObservation{
+				BitsPerSecond: 1,
+				TotalBytes:    8 * 1024 * 1024,
+				Age:           90 * time.Second,
+				untrusted:     true,
+				synthetic:     true,
+				silence:       90 * time.Second,
+			})
+
+			flow.mu.Lock()
+			gotLowWindows := flow.lowWindows
+			flow.mu.Unlock()
+			require.Equal(t, tt.wantLowWindows, gotLowWindows)
+			if tt.wantStarvingRace {
+				require.Equal(t, 1, countVaneEvents(group, "race-scheduled", ""),
+					"a maxed synthetic streak with negative credit bypasses the active cooldown")
+				require.Zero(t, countVaneEvents(group, "reconnect-suppressed", "switch-observing"))
+			} else if tt.backlogged {
+				require.Zero(t, countVaneEvents(group, "race-scheduled", ""),
+					"backlog exemption must not reach reconnect policy")
+			}
+		})
+	}
+}
+
 // STARVING-THROTTLE: the observation window exists so a fresh switch is not
 // second-guessed. It must not also hold a flow the switch failed to rescue.
 func TestVaneStarvingFlowIgnoresSwitchThrottle(t *testing.T) {

@@ -791,6 +791,54 @@ func TestVaneLearningRestoreDefersDeterministicBoundUntilMembershipIsKnown(t *te
 	group.mu.Unlock()
 }
 
+func TestVaneLearningPersistenceHonorsMaxStates(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		maxStates int
+		wantNodes int
+	}{
+		{name: "above default", maxStates: vaneDefaultMaxStates + 1, wantNodes: vaneDefaultMaxStates + 1},
+		{name: "default", maxStates: vaneDefaultMaxStates, wantNodes: vaneDefaultMaxStates},
+		{name: "zero falls back to default", maxStates: 0, wantNodes: vaneDefaultMaxStates},
+		{name: "small", maxStates: 3, wantNodes: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newVaneConnTestClock()
+			store := newVaneLearningTestStore()
+			state := newVaneLearningState("max-states", clock, store, time.Hour, tc.maxStates)
+			now := clock.Now()
+			metric := vaneDualMetric{fast: vaneDecayLayer{weight: 1, sum: 1, updatedAt: now, valid: true}}
+			for i := 0; i < tc.wantNodes+2; i++ {
+				name := fmt.Sprintf("node-%04d", i)
+				identity := "test:" + name
+				state.nodes[vaneLearningNodeKey(name, identity)] = &vaneNodeState{
+					name: name, identity: identity,
+					tcp: vaneMetrics{connect: metric}, lastObservedAt: now.Add(-time.Duration(i) * time.Millisecond),
+				}
+			}
+			state.revision = 1
+			require.NoError(t, state.flush())
+
+			payload := store.payload(state.storageKey)
+			require.LessOrEqual(t, len(payload), vaneLearningPayloadLimit)
+			var snapshot vaneLearningSnapshot
+			require.NoError(t, json.Unmarshal(payload, &snapshot))
+			require.Equal(t, tc.wantNodes, len(snapshot.Nodes), "saving must honor the configured node limit")
+
+			restored := newVaneLearningState("max-states", clock, store, time.Hour, tc.maxStates)
+			require.Empty(t, restored.status().LastError)
+			require.Equal(t, tc.wantNodes, restored.status().RestoredNodes)
+			for i := 0; i < tc.wantNodes; i++ {
+				name := fmt.Sprintf("node-%04d", i)
+				node := restored.nodes[vaneLearningTestNodeKey(name)]
+				require.NotNil(t, node, "newest node %s must survive saving and restoring", name)
+				require.Equal(t, metric, node.tcp.connect)
+			}
+			require.NotContains(t, restored.nodes, vaneLearningTestNodeKey(fmt.Sprintf("node-%04d", tc.wantNodes)))
+		})
+	}
+}
+
 func TestVaneLearningDefaultMaximumSnapshotFitsCachePayload(t *testing.T) {
 	clock := newVaneConnTestClock()
 	state := newVaneLearningState("payload-bound", clock, nil, time.Hour, vaneDefaultMaxStates)

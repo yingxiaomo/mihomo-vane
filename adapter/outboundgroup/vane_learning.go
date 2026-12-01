@@ -839,7 +839,7 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 		return candidates[i].key < candidates[j].key
 	})
 	nodeLimit := s.maxStates
-	if nodeLimit <= 0 || nodeLimit > vaneDefaultMaxStates {
+	if nodeLimit <= 0 {
 		nodeLimit = vaneDefaultMaxStates
 	}
 	if len(candidates) > nodeLimit {

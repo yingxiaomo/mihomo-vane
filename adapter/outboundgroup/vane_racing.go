@@ -678,8 +678,9 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 // that filled the byte cap: its bps is a floor (more exists beyond it), not a
 // measured rate — usable as challenger evidence, never as a pick demotion.
 type vaneFreshCapability struct {
-	bps    float64
-	capHit bool
+	bps        float64
+	capHit     bool
+	observedAt time.Time
 }
 
 // snapshotFreshCapabilities copies the fresh capability records (TTL 10min).
@@ -695,7 +696,7 @@ func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vane
 		if record.observedAt.IsZero() || now.Sub(record.observedAt) > vaneRacingCapabilityTTL {
 			continue
 		}
-		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit}
+		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt}
 	}
 	return fresh
 }

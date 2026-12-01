@@ -269,6 +269,68 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 	}
 }
 
+// TEST-PICK-PROBE-EVIDENCE-EPOCH-01: records for the same name+identity can
+// coexist across promotions. Pick must use the newest observation, not the
+// first map entry; in particular a newer cap-hit floor must cancel an older
+// non-cap demotion.
+func TestVanePickUsesNewestCapabilityEvidenceAcrossEpochs(t *testing.T) {
+	tests := []struct {
+		name         string
+		oldCapHit    bool
+		newCapHit    bool
+		newProbeBPS  float64
+		wantProbeCap bool
+	}{
+		{name: "new cap hit replaces old demotion", oldCapHit: false, newCapHit: true, newProbeBPS: 150_000},
+		{name: "new non cap replaces old floor", oldCapHit: true, newCapHit: false, newProbeBPS: 2_000_000, wantProbeCap: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			clock := newVaneConnTestClock()
+			alpha := newVaneTestProxy("alpha", true, true)
+			group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha)
+			t.Cleanup(func() { _ = group.Close() })
+			now := clock.Now()
+			group.observeThroughputIdentity(alpha.Name(), alpha.identity, vaneTransportTCP, now, 20_000_000)
+			group.observeThroughputIdentity(alpha.Name(), alpha.identity, vaneTransportTCP, now, 20_000_000)
+
+			group.mu.Lock()
+			group.learning.mu.Lock()
+			learned := group.ensureProxyNodeLocked(alpha, now).snapshot(vaneTransportTCP, now)
+			group.learning.mu.Unlock()
+			group.mu.Unlock()
+
+			group.racingRuntime.mu.Lock()
+			group.racingRuntime.capabilities[vaneMemberLease{name: alpha.Name(), identity: alpha.identity, epoch: 1}] = vaneCapabilityRecord{
+				lowerBoundBPS: 150_000, bytes: 4096, capHit: test.oldCapHit, observedAt: now.Add(-time.Minute),
+			}
+			group.racingRuntime.capabilities[vaneMemberLease{name: alpha.Name(), identity: alpha.identity, epoch: 2}] = vaneCapabilityRecord{
+				lowerBoundBPS: test.newProbeBPS, bytes: 4096, capHit: test.newCapHit, observedAt: now,
+			}
+			group.racingRuntime.mu.Unlock()
+
+			var scored []vaneDiagnosticRecord
+			group.diagnostics.sink = func(record vaneDiagnosticRecord) {
+				if record.kind == "pick-scored" {
+					scored = append(scored, record)
+				}
+			}
+			metadata := &C.Metadata{Host: "probe-epoch.example", DstPort: 443, NetWork: C.TCP}
+			decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+			require.Equal(t, alpha.Name(), decision.proxy.Name())
+			require.Len(t, scored, 1)
+
+			expected := learned
+			if test.wantProbeCap {
+				expected.throughput = vaneMetricEstimate{value: math.Log(test.newProbeBPS), evidence: 1, confidence: 1, valid: true}
+			}
+			parts := scoreVaneMetricsPartsWith(vaneScoringFlat(), expected)
+			require.Equal(t, parts.total, scored[0].scoreMicros)
+			require.Equal(t, parts.explain(), scored[0].scoreParts)
+		})
+	}
+}
+
 // TEST-FAMILY-GEOIP-01 (2026-11-28): GEOIP family rules give IP-only services
 // (Telegram MTProto dials hardcoded IPs with no SNI) a family scope, so the
 // ledger, hints and target memory apply to them too. Matching needs

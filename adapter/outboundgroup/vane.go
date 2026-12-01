@@ -1186,17 +1186,26 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// A fresh non-cap-hit probe is the newest steady-rate measurement;
 		// cap the estimate at it. A cap-hit record only proves a floor, so it
 		// never demotes. Match by name+identity: the probed epoch goes stale
-		// after an innocent promotion.
+		// after an innocent promotion. Newer evidence supersedes older epochs,
+		// including a cap-hit result that must not inherit an old demotion.
+		var latestCap vaneFreshCapability
+		var latestEpoch uint64
+		capFound := false
 		for capLease, capRec := range capSnapshot {
-			if capLease.name != proxy.Name() || capLease.identity != identity || capRec.capHit {
+			if capLease.name != proxy.Name() || capLease.identity != identity {
 				continue
 			}
+			if !capFound || capRec.observedAt.After(latestCap.observedAt) ||
+				(capRec.observedAt.Equal(latestCap.observedAt) && capLease.epoch > latestEpoch) {
+				latestCap, latestEpoch, capFound = capRec, capLease.epoch, true
+			}
+		}
+		if capFound && !latestCap.capHit {
 			// Throughput estimates use the same log(bit/s) scale as learned metrics.
-			logBPS := vaneLogClamp(capRec.bps, 8_192, 1_000_000_000)
+			logBPS := vaneLogClamp(latestCap.bps, 8_192, 1_000_000_000)
 			if !snapshot.throughput.valid || logBPS < snapshot.throughput.value {
 				snapshot.throughput = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
 			}
-			break
 		}
 		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}
 		until := a.cooldownUntilLocked(key, now, commit)

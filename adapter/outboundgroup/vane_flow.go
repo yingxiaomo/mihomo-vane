@@ -793,7 +793,9 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	if sample.synthetic && graceReason == "" {
 		// A tolerated stall is already proof the node stopped delivering, so
 		// the streak is not consulted: the flow goes straight to the trigger.
-		lowWindows = f.group.flow.lowWindows
+		if lowWindows < config.lowWindows {
+			lowWindows = config.lowWindows
+		}
 		// STREAK-WRITEBACK: the plan is committed later, and that last check
 		// compares the trigger line against the flow's live streak. Promoting
 		// only a local copy made every synthetic trigger look "recovered" at
