@@ -1236,7 +1236,14 @@ func (f *vaneFlow) siblingCloseAction(plan vaneReconnectPlan, sample vaneThrough
 			f.mu.Unlock()
 			return false
 		}
+		f.group.mu.Lock()
+		if f.group.closed {
+			f.group.mu.Unlock()
+			f.mu.Unlock()
+			return false
+		}
 		f.aborted = true
+		f.group.mu.Unlock()
 		target, port, from, low := f.target, f.port, f.candidate, f.lowWindows
 		f.mu.Unlock()
 		log.Infoln("Vane: reconnect sibling target=%s:%d bucket=%s from=%s to=%s bps=%.0f low-windows=%d", target, port, plan.targetKey.target, from, plan.challenger, sample.BitsPerSecond, low)
@@ -1931,6 +1938,9 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
 	}()
+	if a.closed {
+		return "group-closed"
+	}
 	if plan.identity != "" {
 		state := a.nodes[plan.current]
 		if state == nil || state.identity != plan.identity || state.epoch != plan.nodeEpoch {

@@ -643,6 +643,54 @@ func TestVaneRacingNoWinnerDoesNotCommitPolicyState(t *testing.T) {
 var _ C.Proxy = (*vaneNetworkTestProxy)(nil)
 var _ = errors.Is
 
+func TestVaneRacingReducedBudgetPreservesCapHit(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		budget      int64
+		wantRecords int
+	}{
+		{"single-remainder", 64 << 10, 1},
+		{"winner-and-surplus", (4 << 20) + (64 << 10), 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			group, clock, _, _, _ := newVaneRacingEvidenceGroup(t)
+			t.Cleanup(func() { _ = group.Close(); dropVaneRecordedEvents(group) })
+			group.racing.budgetBytesHour = test.budget
+			group.racing.probe = func(_ context.Context, _ C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
+				return vaneProbeResult{valid: true, capHit: true, reason: "cap-hit", bytes: limit, duration: 100 * time.Millisecond, lowerBoundBPS: float64(limit) * 80}
+			}
+			request := newVaneRaceRequestForTest(t, group, &C.Metadata{Host: "rr.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+			done := make(chan struct{})
+			scheduled, reason := group.scheduleReconnectRace(request, func(vaneRaceResult) {}, func() { close(done) })
+			require.True(t, scheduled, reason)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race did not finish")
+			}
+			fresh := group.snapshotFreshCapabilities(clock.Now())
+			require.Len(t, fresh, test.wantRecords)
+			group.racingRuntime.mu.Lock()
+			records := make([]vaneCapabilityRecord, 0, len(group.racingRuntime.capabilities))
+			for _, record := range group.racingRuntime.capabilities {
+				records = append(records, record)
+			}
+			used := group.racingRuntime.budget.used
+			group.racingRuntime.mu.Unlock()
+			require.Equal(t, test.budget, used)
+			hasRemainder := false
+			for _, record := range records {
+				require.True(t, record.capHit)
+				hasRemainder = hasRemainder || record.bytes == 64<<10
+			}
+			require.True(t, hasRemainder, "the actual budget-sized probe must enter the cache")
+			for _, capability := range fresh {
+				require.True(t, capability.capHit, "a capped probe only proves a lower bound, including the surplus path")
+			}
+		})
+	}
+}
+
 // TARGET-BOUND-001: the capability cache is bounded and stale entries are pruned.
 func TestVaneRacingCapabilityPrune(t *testing.T) {
 	clock := newVaneConnTestClock()

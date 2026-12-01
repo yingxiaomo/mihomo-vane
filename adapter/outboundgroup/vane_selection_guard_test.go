@@ -155,6 +155,49 @@ func TestVaneSelectionGuardDialCooldownIsHostScopedWithinFamily(t *testing.T) {
 	require.Equal(t, beta.Name(), allowed.proxy.Name(), "a host-scoped cooldown must not contaminate another host in the family")
 }
 
+func TestVaneSelectionGuardUDPFailOpenUsesCompatibleHealth(t *testing.T) {
+	for _, healthyUDP := range []bool{false, true} {
+		t.Run(map[bool]string{false: "all-udp-dead", true: "healthy-udp-exists"}[healthyUDP], func(t *testing.T) {
+			clock := newVaneConnTestClock()
+			tcpOnly := newVaneTestProxy("tcp-only", true, false)
+			deadUDP := newVaneTestProxy("a-dead-udp", false, true)
+			liveUDP := newVaneTestProxy("b-live-udp", healthyUDP, true)
+			group, _ := newVaneGroupForTest(clock, 10, time.Hour, tcpOnly, deadUDP, liveUDP)
+			t.Cleanup(func() { _ = group.Close(); dropVaneRecordedEvents(group) })
+			metadata := &C.Metadata{Host: "udp.example", DstPort: 443, NetWork: C.UDP}
+			selected := group.pick(metadata, vaneTransportUDP, false, true)
+			if healthyUDP {
+				require.Same(t, liveUDP, selected)
+			} else {
+				require.Same(t, deadUDP, selected, "TCP-only health must not suppress UDP all-dead fail-open")
+			}
+		})
+	}
+}
+
+func TestVaneSelectionGuardStickyRetainsSameNameEndpoint(t *testing.T) {
+	clock := newVaneConnTestClock()
+	first := newVaneTestProxy("shared", false, true)
+	first.identity = "provider-a:endpoint-a"
+	second := newVaneTestProxy("shared", true, true)
+	second.identity = "provider-b:endpoint-b"
+	providerA, providerB := newVaneTestProvider(first), newVaneTestProvider(second)
+	providerA.name, providerB.name = "provider-a", "provider-b"
+	group := newVaneWithClock(GroupCommonOption{Name: "sticky-same-name", URL: C.DefaultTestURL},
+		newVaneTestProxy("fallback", true, false), []P.ProxyProvider{providerA, providerB}, nil,
+		vaneDefaultSwitchMargin, vaneDefaultCooldown, time.Hour, 10, clock)
+	t.Cleanup(func() { _ = group.Close() })
+	metadata := vaneHashMetadata("sticky.example")
+	require.Same(t, second, group.pick(metadata, vaneTransportTCP, false, true))
+	first.alive = true
+	for _, commit := range []bool{false, true} {
+		require.Same(t, second, group.pick(metadata, vaneTransportTCP, false, commit), "the recovered peer has the same name but a different endpoint")
+	}
+	group.providers = []P.ProxyProvider{providerB, providerA}
+	group.providerVersions = nil
+	require.Same(t, second, group.pick(metadata, vaneTransportTCP, false, true), "provider order must not invalidate a still-present sticky identity")
+}
+
 func TestVaneSelectionGuardKeepsSameNameProviderHealthSeparate(t *testing.T) {
 	for _, path := range []string{"ranking", "hash"} {
 		t.Run(path, func(t *testing.T) {

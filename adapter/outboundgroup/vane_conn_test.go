@@ -946,6 +946,141 @@ func TestVaneCloseConcurrentWithCompletedRead(t *testing.T) {
 	}
 }
 
+func TestVaneNaturalCloseDuringPolicyAction(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		accept bool
+	}{
+		{name: "rejected", accept: false},
+		{name: "accepted", accept: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, relay := range []struct {
+				name               string
+				depth              int
+				finishBeforeAction bool
+			}{
+				{name: "no relay"},
+				{name: "relay finishes after action", depth: 2},
+				{name: "relay finishes before action", depth: 2, finishBeforeAction: true},
+			} {
+				t.Run(relay.name, func(t *testing.T) {
+					clock := newVaneConnTestClock()
+					closeErr := errors.New("natural close during policy action")
+					var ownership, closes, nativeCloses, samples, nativeWindows atomic.Int32
+					observations := make(chan vaneConnectionCloseObservation, 2)
+					underlying := &vaneConnTestConn{closeFunc: func() error { return closeErr }}
+					conn := newVaneControlledConnWithNative(underlying, clock, nil,
+						func(float64) { samples.Add(1) }, nil,
+						func(vaneConnectionCloseObservation) { closes.Add(1) },
+						func(observation vaneConnectionCloseObservation) {
+							nativeCloses.Add(1)
+							observations <- observation
+						},
+						func(vaneThroughputObservation, string) { nativeWindows.Add(1) },
+						func() { ownership.Add(1) }).(*vaneObservedConn)
+					conn.observeWrite(clock.Now())
+					conn.observeRead(clock.Now(), 16*1024, true)
+					clock.Advance(time.Second)
+					conn.observeRead(clock.Now(), 16*1024, true)
+					for i := 0; i < relay.depth; i++ {
+						conn.RelayStarted()
+					}
+					closedAt := clock.Now()
+					actionEntered, releaseAction, actionDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					var releaseOnce sync.Once
+					release := func() { releaseOnce.Do(func() { close(releaseAction) }) }
+					t.Cleanup(release)
+					go func() {
+						defer close(actionDone)
+						conn.requestAbort(func() bool {
+							close(actionEntered)
+							<-releaseAction
+							return test.accept
+						})
+					}()
+					wait := func(done <-chan struct{}) {
+						t.Helper()
+						select {
+						case <-done:
+						case <-time.After(5 * time.Second):
+							t.Fatal("policy/close interleaving did not finish")
+						}
+					}
+					wait(actionEntered)
+
+					const closeCallers = 4
+					closeResults := make(chan error, closeCallers)
+					for i := 0; i < closeCallers; i++ {
+						go func() { closeResults <- conn.Close() }()
+					}
+					for i := 0; i < closeCallers; i++ {
+						select {
+						case err := <-closeResults:
+							require.ErrorIs(t, err, closeErr)
+						case <-time.After(5 * time.Second):
+							t.Fatal("natural close blocked on the policy action")
+						}
+					}
+					require.Equal(t, int32(1), ownership.Load())
+					conn.mu.Lock()
+					closing := conn.closing
+					conn.mu.Unlock()
+					require.True(t, closing, "late relay reads must see closing before underlying Close")
+					require.Zero(t, closes.Load(), "close attribution must wait for the action result")
+					require.Zero(t, nativeCloses.Load())
+					superseded := false
+					conn.requestAbort(func() bool { superseded = true; return true })
+					require.False(t, superseded, "natural close must retain the single policy slot")
+
+					clock.Advance(3 * time.Second)
+					wantBytes := int64(32 * 1024)
+					finishRelay := func() {
+						t.Helper()
+						conn.observeRead(clock.Now(), 7, true)
+						wantBytes += 7
+						conn.RelayFinished()
+						require.Zero(t, closes.Load(), "one relay direction is still active")
+						conn.RelayFinished()
+					}
+					if relay.finishBeforeAction {
+						finishRelay()
+						require.Zero(t, closes.Load(), "relay completion must wait for the action result")
+						require.Zero(t, nativeCloses.Load())
+					}
+					release()
+					wait(actionDone)
+					if relay.depth > 0 && !relay.finishBeforeAction {
+						require.Zero(t, closes.Load(), "relay accounting must still fence settlement")
+						require.Zero(t, nativeCloses.Load())
+						finishRelay()
+					}
+					require.ErrorIs(t, conn.Close(), closeErr)
+					conn.RelayFinished()
+					conn.lifecycleMu.Lock()
+					lifecycle := conn.lifecycle
+					conn.lifecycleMu.Unlock()
+					underlying.mu.Lock()
+					closeCalls := underlying.closeCalls
+					underlying.mu.Unlock()
+					require.Equal(t, vaneConnectionClosed, lifecycle)
+					require.Equal(t, 1, closeCalls)
+					require.Equal(t, int32(1), ownership.Load())
+					require.Equal(t, int32(1), closes.Load())
+					require.Equal(t, int32(1), nativeCloses.Load())
+					require.Equal(t, int32(1), samples.Load())
+					require.Equal(t, int32(1), nativeWindows.Load())
+					observation := <-observations
+					require.True(t, observation.WrotePayload)
+					require.Equal(t, wantBytes, observation.TotalReadBytes)
+					require.Equal(t, vaneElapsed(conn.createdAt, closedAt), observation.Age)
+					require.Equal(t, test.accept, observation.PolicyClosed)
+				})
+			}
+		})
+	}
+}
+
 func TestVaneUDPFirstPayloadExactlyOnce(t *testing.T) {
 	t.Run("zero payload defers successful settlement", func(t *testing.T) {
 		underlying := &vanePacketConnTestFake{}

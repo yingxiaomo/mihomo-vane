@@ -208,6 +208,8 @@ const (
 	vaneConnectionNaturalClosing
 	vaneConnectionPolicyClosing
 	vaneConnectionClosed
+	// The action runs unlocked; natural Close can still claim ownership.
+	vaneConnectionPolicyDeciding
 )
 
 type vaneThroughputObservation struct {
@@ -430,7 +432,8 @@ func (c *vaneObservedConn) UnwrapReader() (io.Reader, []N.CountFunc) {
 
 func (c *vaneObservedConn) Close() error {
 	c.lifecycleMu.Lock()
-	if c.lifecycle != vaneConnectionOpen {
+	policyPending := c.lifecycle == vaneConnectionPolicyDeciding
+	if c.lifecycle != vaneConnectionOpen && !policyPending {
 		c.lifecycleMu.Unlock()
 		return c.closeUnderlying()
 	}
@@ -441,11 +444,23 @@ func (c *vaneObservedConn) Close() error {
 		// keeps the lifecycleMu -> flow.mu order used by requestAbort.
 		c.onNaturalCloseOwnership()
 	}
-	c.lifecycleMu.Unlock()
 	closedAt := c.clock.Now()
-
 	c.mu.Lock()
 	c.closing = true
+	c.closedAt = closedAt
+	c.mu.Unlock()
+	c.lifecycleMu.Unlock()
+	if policyPending {
+		// Release I/O now; the action's result decides the close attribution.
+		return c.closeUnderlying()
+	}
+	return c.finishClose(closedAt, false)
+}
+
+func (c *vaneObservedConn) finishClose(closedAt time.Time, policyClosed bool) error {
+	c.mu.Lock()
+	c.closing = true
+	c.policyClosed = policyClosed
 	segmentStart, segmentEnd, segmentBytes := c.segmentStart, c.segmentLastRead, c.segmentBytes
 	sample, ok := c.finishSegmentLocked()
 	var nativeObservation vaneThroughputObservation
@@ -457,13 +472,19 @@ func (c *vaneObservedConn) Close() error {
 		c.onThroughput(sample)
 	}
 	if ok && c.onNativeWindow != nil {
-		c.onNativeWindow(nativeObservation, "close")
+		reason := "close"
+		if policyClosed {
+			reason = "policy_close"
+		}
+		c.onNativeWindow(nativeObservation, reason)
 	}
 	err := c.closeUnderlying()
 	c.lifecycleMu.Lock()
 	c.lifecycle = vaneConnectionClosed
 	c.lifecycleMu.Unlock()
 	if observation, ready := c.closeObservation(closedAt); ready {
+		// POLICY-CLOSE-OBSERVE: all closes settle churn/gray accounting, with
+		// RelayFinished retaining the delivered-byte fence and once guards.
 		c.emitCloseObservation(observation)
 	}
 	return err
@@ -768,52 +789,30 @@ func (c *vaneObservedConn) requestAbort(action vanePolicyAction) {
 		c.lifecycleMu.Unlock()
 		return
 	}
-	c.lifecycle = vaneConnectionPolicyClosing
+	c.lifecycle = vaneConnectionPolicyDeciding
 	c.lifecycleMu.Unlock()
 	// FANOUT-DEADLOCK: the action commits the switch and then fans out to
 	// sibling flows, whose submits re-enter requestAbort on their own conns.
 	// Running the action under lifecycleMu let two sibling commits cross-wait
 	// forever, so the lock now only reserves the one policy-close slot — the
 	// same reserve/work/finalize shape Close() already uses.
-	if !action() {
+	policyClosed := action()
+	closedAt := c.clock.Now()
+	c.lifecycleMu.Lock()
+	if c.lifecycle == vaneConnectionNaturalClosing {
 		c.mu.Lock()
-		alreadyClosing := c.closing
+		closedAt = c.closedAt
 		c.mu.Unlock()
-		c.lifecycleMu.Lock()
-		if !alreadyClosing && c.lifecycle == vaneConnectionPolicyClosing {
-			c.lifecycle = vaneConnectionOpen
-		}
+	} else if !policyClosed {
+		c.lifecycle = vaneConnectionOpen
 		c.lifecycleMu.Unlock()
 		return
 	}
-	closedAt := c.clock.Now()
-	c.mu.Lock()
-	c.closing = true
-	c.policyClosed = true
-	segmentStart, segmentEnd, segmentBytes := c.segmentStart, c.segmentLastRead, c.segmentBytes
-	sample, ok := c.finishSegmentLocked()
-	var nativeObservation vaneThroughputObservation
-	if ok {
-		nativeObservation = c.throughputObservationLocked(sample, segmentStart, segmentEnd, segmentBytes, closedAt)
+	if policyClosed {
+		c.lifecycle = vaneConnectionPolicyClosing
 	}
-	c.mu.Unlock()
-	if ok && c.onThroughput != nil {
-		c.onThroughput(sample)
-	}
-	if ok && c.onNativeWindow != nil {
-		c.onNativeWindow(nativeObservation, "policy_close")
-	}
-	_ = c.closeUnderlying()
-	c.lifecycleMu.Lock()
-	c.lifecycle = vaneConnectionClosed
 	c.lifecycleMu.Unlock()
-	if observation, ready := c.closeObservation(closedAt); ready {
-		// POLICY-CLOSE-OBSERVE: the churn/gray callbacks fire here too — a
-		// policy close before relay start used to vanish from churn and gray
-		// accounting, while the same close after relay start was recorded by
-		// RelayFinished. The once guards keep both paths single-fire.
-		c.emitCloseObservation(observation)
-	}
+	_ = c.finishClose(closedAt, policyClosed)
 }
 
 func (c *vaneObservedConn) closeUnderlying() error {

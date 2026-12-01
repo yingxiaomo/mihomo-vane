@@ -116,7 +116,7 @@ func TestVaneProbeCapabilityDemotedByRealTraffic(t *testing.T) {
 	lease := vaneMemberLease{name: beta.Name(), identity: beta.identity, epoch: 1}
 	now := clock.Now()
 	group.racingRuntime.mu.Lock()
-	group.racingRuntime.capabilities[lease] = vaneCapabilityRecord{lowerBoundBPS: 38_000_000, bytes: 4 << 20, observedAt: now}
+	group.racingRuntime.capabilities[lease] = vaneCapabilityRecord{lowerBoundBPS: 38_000_000, bytes: 4 << 20, capHit: true, observedAt: now}
 	group.racingRuntime.mu.Unlock()
 
 	group.observeThroughputEpochIdentity(beta.Name(), beta.identity, 1, vaneTransportTCP, now, 1_000_000)
@@ -125,9 +125,10 @@ func TestVaneProbeCapabilityDemotedByRealTraffic(t *testing.T) {
 	got := group.racingRuntime.capabilities[lease].lowerBoundBPS
 	group.racingRuntime.mu.Unlock()
 	require.Equal(t, float64(1_000_000), got, "a probe far above reality must be lowered to the real rate")
+	require.False(t, group.snapshotFreshCapabilities(now)[lease].capHit, "real-traffic demotion is no longer a capped lower bound")
 
 	group.racingRuntime.mu.Lock()
-	group.racingRuntime.capabilities[lease] = vaneCapabilityRecord{lowerBoundBPS: 38_000_000, bytes: 4 << 20, observedAt: now}
+	group.racingRuntime.capabilities[lease] = vaneCapabilityRecord{lowerBoundBPS: 38_000_000, bytes: 4 << 20, capHit: true, observedAt: now}
 	group.racingRuntime.mu.Unlock()
 	group.observeThroughputEpochIdentity(beta.Name(), beta.identity, 1, vaneTransportTCP, now.Add(time.Second), 20_000_000)
 	group.racingRuntime.mu.Lock()

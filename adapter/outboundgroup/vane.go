@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -356,6 +355,7 @@ type Vane struct {
 	learningActivated  bool
 
 	mu                sync.Mutex
+	closed            bool
 	nodes             map[string]*vaneNodeState
 	stickiness        map[vaneTargetKey]vaneStickyChoice
 	stickySweptAt     time.Time
@@ -580,21 +580,6 @@ func PrepareVaneLearningStates(proxies map[string]C.Proxy) *VaneLearningActivati
 				batch.entries = append(batch.entries, vaneLearningActivationEntry{group: vane, owner: owner, collector: collector})
 			}
 		}
-	}
-	// AUDIT-2026-11-28: a changed collector spec abandons its g-* event
-	// directory forever. Sweep the parents of successfully acquired specs for
-	// subdirectories no live spec owns. Parents of failed acquires are left
-	// alone — their data may still matter to a later reload.
-	liveDirs := map[string]struct{}{}
-	parents := map[string]struct{}{}
-	for _, entry := range batch.entries {
-		if entry.collector != nil {
-			liveDirs[entry.collector.spec.directory] = struct{}{}
-			parents[filepath.Dir(entry.collector.spec.directory)] = struct{}{}
-		}
-	}
-	for parent := range parents {
-		sweepVaneNativeOrphanDirs(parent, liveDirs)
 	}
 	return batch
 }
@@ -1104,6 +1089,9 @@ func (a *Vane) Close() error {
 		collector = a.collector
 		a.collectorReleased = true
 	}
+	a.mu.Lock()
+	a.closed = true
+	a.mu.Unlock()
 	a.activationMu.Unlock()
 	a.stopRacing()
 	releaseVaneNativeCollector(collector)
@@ -1143,7 +1131,9 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	hasAlive := false
 	for i, proxy := range allProxies {
 		alive[i] = proxy.AliveForTestUrl(a.testURL)
-		hasAlive = hasAlive || alive[i]
+		if transport != vaneTransportUDP || proxy.SupportUDP() {
+			hasAlive = hasAlive || alive[i]
+		}
 	}
 	if hasAlive {
 		compatible = make([]C.Proxy, 0, len(allProxies))
@@ -1402,7 +1392,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// which endpoint it meant.
 		for _, candidate := range ranked {
 			if candidate.name == stickyName && !candidate.cooldownUntil.After(now) &&
-				(stickyIdentity == "" || a.nodeIdentityIsCurrentLocked(stickyName, stickyIdentity)) {
+				(stickyIdentity == "" || candidate.identity == stickyIdentity) {
 				// STICKY-SCORE: holding the host must not cost throughput. When
 				// the sticky node has fallen behind the best candidate by more
 				// than the margin, this pick follows the fastest node instead —
@@ -1893,6 +1883,7 @@ func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS flo
 	if ok && rec.lowerBoundBPS > 2*observedBPS {
 		rec.lowerBoundBPS = observedBPS
 		rec.bytes = 0
+		rec.capHit = false
 		rec.observedAt = now
 		a.racingRuntime.capabilities[lease] = rec
 	}

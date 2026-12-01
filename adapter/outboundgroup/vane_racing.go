@@ -87,6 +87,7 @@ type vaneProbeFunc func(context.Context, C.Proxy, *url.URL, int64) vaneProbeResu
 type vaneCapabilityRecord struct {
 	lowerBoundBPS float64
 	bytes         int64
+	capHit        bool
 	observedAt    time.Time
 }
 
@@ -212,7 +213,7 @@ func (a *Vane) stopRacing() {
 func (a *Vane) racingGenerationCurrent(generation uint64) bool {
 	a.mu.Lock()
 	a.learning.mu.Lock()
-	current := generation == a.learningGeneration && generation == a.learning.generation
+	current := !a.closed && generation == a.learningGeneration && generation == a.learning.generation
 	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	a.racingRuntime.mu.Lock()
@@ -437,7 +438,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 			if result.valid && a.validateRaceWinner(request, outcome.candidate.member) {
 				a.racingRuntime.mu.Lock()
 				a.racingRuntime.capabilities[outcome.candidate.member] = vaneCapabilityRecord{
-					lowerBoundBPS: result.lowerBoundBPS, bytes: result.bytes, observedAt: a.clock.Now(),
+					lowerBoundBPS: result.lowerBoundBPS, bytes: result.bytes, capHit: result.capHit, observedAt: a.clock.Now(),
 				}
 				a.pruneCapabilitiesLocked(a.clock.Now())
 				a.racingRuntime.mu.Unlock()
@@ -476,7 +477,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 				if drained.result.valid && a.validateRaceWinner(request, drained.candidate.member) {
 					a.racingRuntime.mu.Lock()
 					a.racingRuntime.capabilities[drained.candidate.member] = vaneCapabilityRecord{
-						lowerBoundBPS: drained.result.lowerBoundBPS, bytes: drained.result.bytes, observedAt: a.clock.Now(),
+						lowerBoundBPS: drained.result.lowerBoundBPS, bytes: drained.result.bytes, capHit: drained.result.capHit, observedAt: a.clock.Now(),
 					}
 					a.pruneCapabilitiesLocked(a.clock.Now())
 					a.racingRuntime.mu.Unlock()
@@ -694,7 +695,7 @@ func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vane
 		if record.observedAt.IsZero() || now.Sub(record.observedAt) > vaneRacingCapabilityTTL {
 			continue
 		}
-		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.bytes >= vaneRacingProbeByteCap}
+		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit}
 	}
 	return fresh
 }

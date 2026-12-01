@@ -466,13 +466,13 @@ func TestVaneRacingDrainedProbeBanksCapability(t *testing.T) {
 		name := proxy.Name()
 		mu.Unlock()
 		if name == "beta" {
-			return vaneProbeResult{valid: true, reason: "cap-hit", bytes: 4 << 20, lowerBoundBPS: 40_000_000}
+			return vaneProbeResult{valid: true, reason: "cap-hit", bytes: 4 << 20, capHit: true, lowerBoundBPS: 40_000_000}
 		}
 		if name == "charlie" {
 			// Stay in flight until the winner callback runs, then complete —
 			// its outcome can only land in the winner's drain loop.
 			<-winnerDone
-			return vaneProbeResult{valid: true, reason: "cap-hit", bytes: 4 << 20, lowerBoundBPS: 1_500_000}
+			return vaneProbeResult{valid: true, reason: "cap-hit", bytes: 4 << 20, capHit: true, lowerBoundBPS: 1_500_000}
 		}
 		return vaneProbeResult{reason: "response-error", bytes: 1024}
 	}

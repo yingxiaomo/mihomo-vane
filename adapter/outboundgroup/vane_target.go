@@ -594,6 +594,9 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
 	}()
+	if a.closed {
+		return "group-closed"
+	}
 	if a.learningGeneration != a.learning.generation || plan.generation != a.learningGeneration {
 		return "stale-generation"
 	}

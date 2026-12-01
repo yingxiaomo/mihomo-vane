@@ -22,11 +22,13 @@ import (
 )
 
 type vaneLearningTestStore struct {
-	mu     sync.Mutex
-	data   map[string][]byte
-	writes int
-	fail   error
-	saved  chan struct{}
+	mu       sync.Mutex
+	data     map[string][]byte
+	writes   int
+	fail     error
+	loads    int
+	loadFail error
+	saved    chan struct{}
 }
 
 func newVaneLearningTestStore() *vaneLearningTestStore {
@@ -40,6 +42,10 @@ func vaneLearningTestNodeKey(name string) string {
 func (s *vaneLearningTestStore) Load(key string) ([]byte, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loads++
+	if s.loadFail != nil {
+		return nil, nil, s.loadFail
+	}
 	payload := append([]byte(nil), s.data[key]...)
 	if payload == nil {
 		return nil, nil, nil
@@ -378,6 +384,156 @@ func TestVaneLearningProductionReloadSharesCanonicalOwner(t *testing.T) {
 	_, survived := oldGroup.nodes["beta"]
 	oldGroup.learning.mu.Unlock()
 	require.True(t, survived, "stale reload generation must not prune canonical state")
+}
+
+func TestVaneLearningReloadRetriesTransientLoadWithoutLosingRAM(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failedReloads int
+	}{
+		{name: "first reload recovers"},
+		{name: "repeated failures recover", failedReloads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groupName := "vane-learning-load-recovery-" + tc.name
+			clock := newVaneConnTestClock()
+			store := newVaneLearningTestStore()
+			store.loadFail = errors.New("temporary load failure")
+			now := clock.Now()
+			valid := vanePersistedMetrics{Connect: vanePersistedDualMetric{Fast: vanePersistedDecayLayer{
+				Weight: 1, Sum: 1, UpdatedAt: now, Valid: true,
+			}}}
+			payload, err := json.Marshal(vaneLearningSnapshot{
+				SchemaVersion: VaneLearningSchemaVersion, Group: groupName, UpdatedAt: now,
+				Nodes: []vanePersistedNode{
+					{Name: "alpha", Identity: "test:alpha", LastSeen: now, TCP: valid},
+					{Name: "beta", Identity: "test:beta", LastSeen: now, TCP: valid},
+					{Name: "removed", Identity: "test:removed", LastSeen: now, TCP: valid},
+				},
+			})
+			require.NoError(t, err)
+			key := vaneLearningStorageKey(groupName)
+			store.data[key] = payload
+			useVaneLearningRegistryStoreForTest(t, groupName, store)
+			newGroup := func() *Vane {
+				group, err := NewVane(GroupCommonOption{Name: groupName, URL: C.DefaultTestURL}, VaneOption{}, newVaneTestProxy("fallback", true, false), []P.ProxyProvider{newVaneTestProvider(newVaneTestProxy("alpha", true, true), newVaneTestProxy("beta", true, true))})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = group.Close() })
+				return group
+			}
+			first := newGroup()
+			require.NoError(t, ActivateVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(first)}))
+			owner := first.learning
+			first.observeConnect("alpha", vaneTransportTCP, first.clock.Now(), 80*time.Millisecond)
+			owner.mu.Lock()
+			alpha := owner.nodes[vaneLearningTestNodeKey("alpha")]
+			owner.nodeEpochs[vaneLearningTestNodeKey("removed")] = 2
+			owner.mu.Unlock()
+			require.ErrorContains(t, owner.flush(), "temporary load failure")
+			for i := 0; i < tc.failedReloads; i++ {
+				failed := newGroup()
+				require.NoError(t, ActivateVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(failed)}))
+				require.Same(t, owner, failed.learning)
+				require.False(t, owner.status().Available)
+			}
+			store.mu.Lock()
+			store.loadFail = nil
+			store.mu.Unlock()
+			before := owner.status().Revision
+			owner.mu.Lock()
+			generation := owner.generation
+			owner.mu.Unlock()
+			reloaded := newGroup()
+			prepared := PrepareVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(reloaded)})
+			require.NoError(t, prepared.Err())
+			owner.mu.Lock()
+			retained := owner.nodes[vaneLearningTestNodeKey("alpha")]
+			_, restoredBeta := owner.nodes[vaneLearningTestNodeKey("beta")]
+			_, resurrected := owner.nodes[vaneLearningTestNodeKey("removed")]
+			stillGeneration := owner.generation
+			owner.mu.Unlock()
+			require.Same(t, alpha, retained, "reopening must keep the live node pointer")
+			require.True(t, restoredBeta, "previously unseen durable evidence is restored")
+			require.False(t, resurrected, "a known pruned incarnation must stay removed")
+			require.Equal(t, generation, stillGeneration, "prepare must not advance the live generation")
+			require.Equal(t, before, owner.status().Revision, "reopening must not reset dirty RAM revisions")
+			prepared.Commit()
+			require.Same(t, owner, reloaded.learning)
+			require.Greater(t, reloaded.learningGeneration, first.learningGeneration)
+			require.NoError(t, owner.flush())
+			require.True(t, owner.status().Available)
+			require.Equal(t, before, owner.status().PersistedRevision)
+			var saved vaneLearningSnapshot
+			require.NoError(t, json.Unmarshal(store.payload(key), &saved))
+			require.Len(t, saved.Nodes, 2)
+			require.Same(t, owner, acquireVaneLearningState(groupName, clock, time.Hour, 16))
+			store.mu.Lock()
+			loads := store.loads
+			store.mu.Unlock()
+			require.Equal(t, 2+tc.failedReloads, loads, "a healthy canonical writer must not reopen its lease")
+		})
+	}
+}
+
+func TestVaneLearningLoadRecoveryDoesNotHoldRegistryOrStateLocks(t *testing.T) {
+	const groupName = "vane-learning-load-recovery-locks"
+	clock := newVaneConnTestClock()
+	store := &vaneLearningBlockingLoadStore{
+		vaneLearningTestStore: newVaneLearningTestStore(),
+		entered:               make(chan struct{}, 1),
+		release:               make(chan struct{}),
+	}
+	store.loadFail = errors.New("temporary load failure")
+	close(store.release)
+	useVaneLearningRegistryStoreForTest(t, groupName, store)
+	owner := acquireVaneLearningState(groupName, clock, time.Hour, 16)
+	<-store.entered
+	store.mu.Lock()
+	store.loadFail = nil
+	store.mu.Unlock()
+	store.release = make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(store.release) }) }
+	t.Cleanup(release)
+	recovered := make(chan *vaneLearningState, 1)
+	go func() { recovered <- acquireVaneLearningState(groupName, clock, time.Hour, 16) }()
+	select {
+	case <-store.entered:
+	case <-time.After(time.Second):
+		t.Fatal("reload did not retry Load")
+	}
+	accessed := make(chan *vaneLearningState, 1)
+	go func() {
+		_ = owner.status()
+		accessed <- acquireVaneLearningState(groupName, clock, time.Hour, 16)
+	}()
+	select {
+	case current := <-accessed:
+		require.Same(t, owner, current, "a concurrent acquire must share the pinned owner")
+	case <-time.After(time.Second):
+		t.Fatal("recovery Load held the registry or state mutex")
+	}
+	vaneLearningRegistry.Lock()
+	pinned := owner.reopening
+	entries := vaneLearningRegistry.entries
+	vaneLearningRegistry.entries = map[string]*vaneLearningState{owner.storageKey: owner}
+	_, victim := vaneLearningEvictOldestLocked()
+	vaneLearningRegistry.entries = entries
+	vaneLearningRegistry.Unlock()
+	require.True(t, pinned)
+	require.Nil(t, victim, "an in-flight Load must pin the canonical owner against eviction")
+	release()
+	select {
+	case current := <-recovered:
+		require.Same(t, owner, current)
+	case <-time.After(time.Second):
+		t.Fatal("recovery did not finish")
+	}
+	require.True(t, owner.status().Available)
+	store.mu.Lock()
+	loads := store.loads
+	store.mu.Unlock()
+	require.Equal(t, 2, loads, "concurrent acquires must not rotate another recovery lease")
 }
 
 func TestVaneCloseDoesNotDrainSharedLearningOwner(t *testing.T) {
@@ -953,7 +1109,9 @@ func TestVaneLearningCASConflictDegradesToMemoryOnly(t *testing.T) {
 	clock := newVaneConnTestClock()
 	store := newVaneLearningTestStore()
 	store.fail = cachefile.ErrVaneStateConflict
-	state := newVaneLearningState("cas-degrade", clock, store, time.Hour, 16)
+	const groupName = "cas-degrade"
+	useVaneLearningRegistryStoreForTest(t, groupName, store)
+	state := acquireVaneLearningState(groupName, clock, time.Hour, 16)
 	group, _ := newVaneGroupForTest(clock, 16, time.Hour, newVaneTestProxy("alpha", true, true))
 	attachVaneLearningForTest(group, state, state.generation)
 	group.observeConnect("alpha", vaneTransportTCP, clock.Now(), 10*time.Millisecond)
@@ -970,7 +1128,17 @@ func TestVaneLearningCASConflictDegradesToMemoryOnly(t *testing.T) {
 
 	// The degraded writer never rebases onto the fresh lease, so the current
 	// owner's payload is untouched and no write reaches the store again.
+	store.mu.Lock()
 	store.fail = nil
+	store.mu.Unlock()
+	reloaded := acquireVaneLearningState(groupName, clock, time.Hour, 16)
+	generation := activateVaneLearningState(reloaded, time.Hour, 16)
+	attachVaneLearningForTest(group, reloaded, generation)
+	require.Same(t, state, reloaded)
+	store.mu.Lock()
+	loads := store.loads
+	store.mu.Unlock()
+	require.Equal(t, 1, loads, "same-owner reload must not reclaim a CAS-fenced lease")
 	group.observeResponse("alpha", vaneTransportTCP, clock.Now(), 20*time.Millisecond)
 	require.ErrorContains(t, state.flush(), cachefile.ErrVaneStateConflict.Error())
 	require.Nil(t, store.payload(state.storageKey), "a degraded writer must never overwrite the current owner")

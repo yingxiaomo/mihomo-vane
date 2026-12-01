@@ -157,12 +157,14 @@ type vaneLearningState struct {
 	mu      sync.Mutex
 	flushMu sync.Mutex
 
-	clock      vaneClock
-	store      vaneLearningStore
-	group      string
-	storageKey string
-	nodes      map[string]*vaneNodeState
-	nodeEpochs map[string]uint64
+	clock vaneClock
+	store vaneLearningStore
+	// Only an initial Load failure may reopen its lease; a CAS-fenced writer must not.
+	loadRetryStore vaneLearningStore
+	group          string
+	storageKey     string
+	nodes          map[string]*vaneNodeState
+	nodeEpochs     map[string]uint64
 	// targets mirrors the live telemetry per (target, candidate, identity)
 	// pair (round6 item 3). The group pushes updates while holding a.mu and
 	// taking this lock; the flush serializes from here without ever reaching
@@ -186,6 +188,7 @@ type vaneLearningState struct {
 	// must not hand an evicting victim out (a reload re-acquiring the same
 	// group mid-flush would otherwise adopt it and lose it to the delete).
 	evicting       bool
+	reopening      bool // registry lock; pins the owner while a failed Load is retried
 	persistRetryAt time.Time
 	persistWG      sync.WaitGroup
 	retiring       bool
@@ -270,6 +273,9 @@ func newVaneLearningState(group string, clock vaneClock, store vaneLearningStore
 		}
 		log.Warnln("Vane: node-state persistence unavailable for group %s: %s", group, err.Error())
 		state.store = nil
+		if !errors.Is(err, cachefile.ErrVaneStateConflict) && !errors.Is(err, cachefile.ErrVaneStateIncompatibleSchema) {
+			state.loadRetryStore = store
+		}
 		return state
 	}
 	state.available = true
@@ -302,7 +308,22 @@ func acquireVaneLearningState(group string, clock vaneClock, stateTTL time.Durat
 		if !current.evicting {
 			vaneLearningRegistry.access++
 			current.lastAccess = vaneLearningRegistry.access
+			current.mu.Lock()
+			store := current.loadRetryStore
+			reopen := store != nil && current.store == nil && !current.writeBlocked && !current.reopening
+			if reopen {
+				current.reopening = true
+			}
+			current.mu.Unlock()
 			vaneLearningRegistry.Unlock()
+			if reopen {
+				// Prepare calls acquire before publication; never rotate a live
+				// writer's token or do recovery I/O under the registry lock.
+				current.reopenAfterLoadFailure(store)
+				vaneLearningRegistry.Lock()
+				current.reopening = false
+				vaneLearningRegistry.Unlock()
+			}
 			return current
 		}
 		// AUDIT-2026-11-28: the entry is mid-eviction — its flush runs outside
@@ -360,6 +381,41 @@ func acquireVaneLearningState(group string, clock vaneClock, stateTTL time.Durat
 	return candidate
 }
 
+func (s *vaneLearningState) reopenAfterLoadFailure(store vaneLearningStore) {
+	s.mu.Lock()
+	clock, stateTTL, maxStates := s.clock, s.stateTTL, s.maxStates
+	s.mu.Unlock()
+	loaded := newVaneLearningState(s.group, clock, store, stateTTL, maxStates)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadRetryStore = loaded.loadRetryStore
+	s.lastError = loaded.lastError
+	if loaded.store == nil {
+		return
+	}
+	s.store = loaded.store
+	s.storeToken = loaded.storeToken
+	s.available = loaded.available
+	s.writeBlocked = s.writeBlocked || loaded.writeBlocked
+	// Never replace live node pointers or resurrect a pruned incarnation.
+	for key, node := range loaded.nodes {
+		if s.nodes[key] == nil && s.nodeEpochs[key] == 0 {
+			s.nodes[key] = node
+			s.nodeEpochs[key] = node.epoch
+			s.restoredNodes++
+		}
+	}
+	for key, target := range loaded.targets {
+		if _, exists := s.targets[key]; !exists {
+			s.targets[key] = target
+		}
+	}
+	if s.revision > s.processedRevision && !s.writeBlocked {
+		s.queuePersistenceLocked(s.clock.Now().UTC(), false)
+	}
+}
+
 // vaneLearningEvictOldestLocked picks the least-recently-accessed entry.
 // Caller holds the registry lock; the victim is flushed with the lock
 // released, then re-verified before deletion.
@@ -370,7 +426,7 @@ func vaneLearningEvictOldestLocked() (string, *vaneLearningState) {
 	for candidateKey, candidate := range vaneLearningRegistry.entries {
 		// P2 (audit 2026-11-22): another evictor is already flushing this
 		// entry — never hand it out or evict it twice.
-		if candidate.evicting {
+		if candidate.evicting || candidate.reopening {
 			continue
 		}
 		if victim == nil || candidate.lastAccess < oldest {
@@ -400,7 +456,6 @@ func sharedVaneLearningState(group string, clock vaneClock, stateTTL time.Durati
 	state := acquireVaneLearningState(group, clock, stateTTL, maxStates)
 	return state, activateVaneLearningState(state, stateTTL, maxStates)
 }
-
 
 func FlushVaneLearningStatesContext(ctx context.Context) error {
 	vaneLearningRegistry.Lock()
@@ -955,10 +1010,9 @@ func (s *vaneLearningState) persistLoop() {
 				// AUDIT-2026-11-28: a conflict means another writer now holds
 				// the fencing lease (eviction rebuild, stale registration).
 				// Rebasing onto the fresh token would clobber that owner, and
-				// the old writeBlocked state had no reset path — the group's
-				// persistence died until restart. Degrade to memory-only
-				// instead: learning continues, whoever holds the lease keeps
-				// writing, and the next reload reopens persistence.
+				// the old writeBlocked state had no reset path. Degrade to
+				// memory-only; this is not a retryable Load failure, so even
+				// a same-owner reload must leave the fresh lease alone.
 				s.available = false
 				s.store = nil
 				s.lastError = err.Error()

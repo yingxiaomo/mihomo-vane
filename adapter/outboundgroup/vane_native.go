@@ -852,24 +852,3 @@ func pruneVaneNativeFiles(directory string) {
 		}
 	}
 }
-
-func sweepVaneNativeOrphanDirs(parent string, live map[string]struct{}) {
-	entries, err := os.ReadDir(parent)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "g-") {
-			continue
-		}
-		full := filepath.Join(parent, entry.Name())
-		if _, ok := live[full]; ok {
-			continue
-		}
-		if removeErr := os.RemoveAll(full); removeErr != nil {
-			log.Warnln("Vane native collector cannot remove orphan directory %s: %s", full, removeErr.Error())
-		} else {
-			log.Infoln("Vane native collector removed orphan event directory %s", full)
-		}
-	}
-}

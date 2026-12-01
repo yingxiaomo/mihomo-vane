@@ -62,8 +62,8 @@ func TestVaneStickySweepExpiresWithoutReconnect(t *testing.T) {
 }
 
 // AUDIT-2026-11-28 opt-in fixes: a broken collector must degrade (native
-// events off), not fail the whole config apply; orphan event directories get
-// swept on activation; rotated files are bounded; a stuck release cannot hold
+// events off), not fail the whole config apply; rotated files are bounded;
+// a stuck release cannot hold
 // the config mux forever.
 func TestVaneNativeCollectorFailureDegradesActivation(t *testing.T) {
 	blocked := filepath.Join(t.TempDir(), "not-a-dir")
@@ -86,21 +86,32 @@ func TestVaneNativeCollectorFailureDegradesActivation(t *testing.T) {
 	group.Close()
 }
 
-func TestVaneNativeSweepRemovesOrphanDirsOnly(t *testing.T) {
+func TestVaneNativePreparePreservesForeignAndActiveDirs(t *testing.T) {
 	parent := t.TempDir()
-	live := filepath.Join(parent, "g-live")
-	orphan := filepath.Join(parent, "g-orphan")
-	foreign := filepath.Join(parent, "unrelated")
-	for _, dir := range []string{live, orphan, foreign} {
-		require.NoError(t, os.MkdirAll(dir, 0o700))
+	foreign := filepath.Join(parent, "g-backup", "sentinel.txt")
+	require.NoError(t, os.MkdirAll(filepath.Dir(foreign), 0o700))
+	require.NoError(t, os.WriteFile(foreign, []byte("user backup"), 0o600))
+	oldSpec := &vaneNativeCollectorSpec{directory: parent, queueSize: 8, maxFileSize: 1 << 20, maxFileAge: time.Minute, flushInterval: 5 * time.Second}
+	old, err := acquireVaneNativeCollector(oldSpec)
+	require.NoError(t, err)
+	t.Cleanup(func() { releaseVaneNativeCollector(old) })
+	active := filepath.Join(old.spec.directory, "sentinel.txt")
+	require.NoError(t, os.WriteFile(active, []byte("active collector"), 0o600))
+
+	group, _ := newVaneGroupForTest(newVaneConnTestClock(), 16, time.Hour, newVaneTestProxy("alpha", true, true))
+	newSpec := *oldSpec
+	newSpec.queueSize++
+	group.collectorSpec = &newSpec
+	t.Cleanup(func() { _ = group.Close() })
+	batch := PrepareVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(group)})
+	require.NoError(t, batch.Err())
+	require.Len(t, batch.entries, 1)
+	require.NotNil(t, batch.entries[0].collector)
+	batch.Commit()
+	for _, path := range []string{foreign, active} {
+		_, err := os.Stat(path)
+		require.NoError(t, err, "prepare must preserve foreign data and the previous active collector")
 	}
-	sweepVaneNativeOrphanDirs(parent, map[string]struct{}{live: {}})
-	_, err := os.Stat(live)
-	require.NoError(t, err, "the live directory stays")
-	_, err = os.Stat(orphan)
-	require.True(t, os.IsNotExist(err), "the orphan directory is removed")
-	_, err = os.Stat(foreign)
-	require.NoError(t, err, "non g-* directories are never touched")
 }
 
 func TestVaneNativeRotatedFilesAreBounded(t *testing.T) {
@@ -155,6 +166,7 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 		learnedBPS float64
 		probeBPS   float64
 		probeBytes int64
+		capHit     bool
 		wantCap    bool
 	}{
 		{
@@ -175,6 +187,14 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 			learnedBPS: 20_000_000,
 			probeBPS:   150_000,
 			probeBytes: 4 << 20,
+			capHit:     true,
+		},
+		{
+			name:       "reduced budget cap keeps learned throughput",
+			learnedBPS: 20_000_000,
+			probeBPS:   5_242_880,
+			probeBytes: 64 << 10,
+			capHit:     true,
 		},
 		{
 			name:       "faster probe never upgrades learned throughput",
@@ -211,7 +231,7 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 
 			group.racingRuntime.mu.Lock()
 			group.racingRuntime.capabilities[vaneMemberLease{name: alpha.Name(), identity: alpha.identity}] = vaneCapabilityRecord{
-				lowerBoundBPS: test.probeBPS, bytes: test.probeBytes, observedAt: now,
+				lowerBoundBPS: test.probeBPS, bytes: test.probeBytes, capHit: test.capHit, observedAt: now,
 			}
 			group.racingRuntime.mu.Unlock()
 
