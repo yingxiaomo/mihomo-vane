@@ -104,7 +104,14 @@ const (
 	// thumbnail requests that read a few KB and went idle were judged stalled,
 	// and each reconnect tore down the sibling streams on the same connection.
 	vanePartialSilence = vaneLowVolumeAge
-	vaneWatchdogTick   = 5 * time.Second
+	// STALL-REJUDGE: a silent flow the watchdog judged and left alone is not
+	// judged again until a byte arrives or this much more time passes. An
+	// idle HTTP/2 keep-alive (thumbnail or account hosts) stays silent for
+	// minutes, and judging it on every 5-second tick turned one verdict into
+	// a suppression per tick. The rejudge still lets a challenger that has
+	// earned evidence since then rescue a flow that really is stuck.
+	vaneStallRejudge = vaneLowVolumeAge
+	vaneWatchdogTick = 5 * time.Second
 	// BACKLOG-STREAK: how long one backlog sighting excuses low windows.
 	// A backgrounded player (browser tab, phone screen off) throttles or
 	// stops reading, so its delivery rate collapses while the node is fine.
@@ -296,9 +303,12 @@ type vaneFlow struct {
 	// §2.4: the last real sample and when it arrived. A flow that has a
 	// sample but then goes silent is a stall candidate; a flow that never
 	// sampled is just starting and is left alone.
-	lastSampleAt    time.Time
-	lastSample      vaneThroughputObservation
-	hasSample       bool
+	lastSampleAt time.Time
+	lastSample   vaneThroughputObservation
+	hasSample    bool
+	// STALL-REJUDGE: when the watchdog last judged this flow's silence and
+	// took no action (zero = never).
+	stallVerdictAt  time.Time
 	aborted         bool
 	closed          bool
 	handoff         *vaneHandoffToken
@@ -495,6 +505,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		// connection look identical from socket level.
 		started := f.createdAt
 		probe := f.lastReadFunc
+		verdictAt := f.stallVerdictAt
 		f.mu.Unlock()
 		if started.IsZero() {
 			return
@@ -514,7 +525,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 				threshold = vanePartialSilence
 			}
 		}
-		if now.Sub(since) < threshold {
+		if now.Sub(since) < threshold || stallAlreadyJudged(verdictAt, since, now) {
 			return
 		}
 		synthetic := vaneThroughputObservation{
@@ -538,6 +549,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 	lastRead := f.lastSampleAt
 	probe := f.lastReadFunc
 	tolerance := f.stallToleranceLocked()
+	verdictAt := f.stallVerdictAt
 	f.mu.Unlock()
 	if probe != nil {
 		if at := probe(); at.After(lastRead) {
@@ -545,7 +557,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		}
 	}
 	silence := now.Sub(lastRead)
-	if silence < tolerance {
+	if silence < tolerance || stallAlreadyJudged(verdictAt, lastRead, now) {
 		return
 	}
 	// BPS must stay positive: observe() treats <= 0 as "no sample". The byte
@@ -832,7 +844,10 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	// leases and preferences use the same evidence and settlement path.
 	targetScopedFlow := f.targetScoped
 	stateScopedFlow := f.targetStateKey.targetScope != ""
-	if targetScopedFlow {
+	// SAMPLE-COUNT: a synthetic window is the watchdog's guess about silence,
+	// not a measured sample. Counting it made an idle keep-alive look like a
+	// slow node: every 5-second tick added one more "low sample" at 1 bps.
+	if targetScopedFlow && !sample.synthetic {
 		f.group.diagnostics.record(vaneDiagnosticRecord{
 			kind:          "throughput-sample",
 			target:        f.target,
@@ -1000,6 +1015,9 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 				bps: sample.BitsPerSecond, totalBytes: sample.TotalBytes, age: sample.Age,
 				lowWindows: lowWindows,
 			})
+			if reason != "" {
+				f.noteStallVerdict(sample)
+			}
 			return nil
 		}
 		if reason == "" {
@@ -1022,20 +1040,22 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		f.completeReconnectPlan(&plan, sample, lowWindows)
 		return f.policyActionForPlan(plan, sample, lowWindows, true)
 	}
-	if reason == "no-evidence-candidate" {
-		f.recordReconnectSuppressed(reason, sample, lowWindows)
-	}
 	// SMALL-FLOW: a flow carrying a few hundred bytes cannot fund a probe.
 	// The scores already carry real traffic, so rescue it with the ranked
 	// challenger instead of spending up to 8 MB to prove what they say. Without
-	// a ranked challenger, leave the small flow alone.
+	// a ranked challenger, leave the small flow alone. One window records one
+	// suppression: the small-flow reason already says why nothing happened.
 	if smallFlow(sample, f.group.flow) {
 		if reason == "" {
 			f.completeReconnectPlan(&plan, sample, lowWindows)
 			return f.policyActionForPlan(plan, sample, lowWindows, true)
 		}
 		f.recordReconnectSuppressed("small-flow-no-known-good", sample, lowWindows)
+		f.noteStallVerdict(sample)
 		return nil
+	}
+	if reason == "no-evidence-candidate" {
+		f.recordReconnectSuppressed(reason, sample, lowWindows)
 	}
 	f.scheduleRace(sample, lowWindows)
 	return nil
@@ -1047,6 +1067,26 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 // already comes from the same real traffic.
 func smallFlow(sample vaneThroughputObservation, config vaneFlowConfig) bool {
 	return sample.TotalBytes < config.minBytes
+}
+
+// noteStallVerdict remembers that the watchdog judged this silent small flow
+// and left it alone, so the next ticks of the same silence are skipped
+// (STALL-REJUDGE). Real windows never set it: they are measured, not guessed.
+func (f *vaneFlow) noteStallVerdict(sample vaneThroughputObservation) {
+	if !sample.synthetic {
+		return
+	}
+	now := f.group.clock.Now()
+	f.mu.Lock()
+	f.stallVerdictAt = now
+	f.mu.Unlock()
+}
+
+// stallAlreadyJudged reports whether the silence that started at lastRead was
+// already judged within vaneStallRejudge. A byte after the verdict starts a
+// new silence, which is judged on its own.
+func stallAlreadyJudged(verdictAt, lastRead, now time.Time) bool {
+	return !verdictAt.IsZero() && !verdictAt.Before(lastRead) && now.Sub(verdictAt) < vaneStallRejudge
 }
 
 func (f *vaneFlow) recordReconnectSuppressed(reason string, sample vaneThroughputObservation, lowWindows int) {
@@ -1907,12 +1947,12 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 			bestEvidence = targetBPS
 		} else if freshThroughput {
 			bestEvidence = recent.bitsPerSecond
-		} else if capRec, ok := capSnapshot[member]; ok {
+		} else if capRec, ok := capSnapshot[member]; ok && !capRec.demoted {
 			bestEvidence = capRec.bps
-		} else {
+		} else if _, exactDemoted := capSnapshot[member]; !exactDemoted {
 			zeroEpoch := member
 			zeroEpoch.epoch = 0
-			if capRec, ok := capSnapshot[zeroEpoch]; ok {
+			if capRec, ok := capSnapshot[zeroEpoch]; ok && !capRec.demoted {
 				bestEvidence = capRec.bps
 			}
 		}
@@ -2175,13 +2215,15 @@ func (a *Vane) checkChallengerEvidenceLocked(plan vaneReconnectPlan, caps map[va
 	}
 	if best <= 0 {
 		if capRec, ok := caps[lease]; ok {
-			best = capRec.bps
+			if !capRec.demoted {
+				best = capRec.bps
+			}
 		} else {
 			// A never-selected challenger has no node state, so its plan may
 			// carry a zero epoch while the probe wrote its record under epoch 0.
 			zeroEpoch := lease
 			zeroEpoch.epoch = 0
-			if capRec, ok := caps[zeroEpoch]; ok {
+			if capRec, ok := caps[zeroEpoch]; ok && !capRec.demoted {
 				best = capRec.bps
 			}
 		}

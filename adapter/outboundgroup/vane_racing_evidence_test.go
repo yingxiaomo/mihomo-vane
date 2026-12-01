@@ -114,6 +114,51 @@ func TestVaneRacingCachedBelowRequiredSuppressesProbe(t *testing.T) {
 	require.Positive(t, group.VaneDiagnostics().Counters.RaceNoWinner)
 }
 
+// PROBE-GAP-DEMOTE-RACE: a demoted capability is not a cache winner. It stays
+// eligible for a paid probe, so an app-limited 0.4 Mbps window cannot make the
+// old 38 Mbps probe suppress all recovery attempts for its remaining TTL.
+func TestVaneRacingDemotedCapabilityIsReprobed(t *testing.T) {
+	clock := newVaneConnTestClock()
+	alpha := newVaneTestProxy("alpha", true, true)
+	beta := newVaneTestProxy("beta", true, true)
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
+	configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
+	configureVaneSwitchForTest(t, group, vaneSwitchLive)
+	t.Cleanup(func() { _ = group.Close() })
+
+	var probes atomic.Int32
+	group.racing.probe = func(_ context.Context, proxy C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
+		probes.Add(1)
+		require.Equal(t, beta.Name(), proxy.Name(), "the demoted candidate must be the one re-probed")
+		return vaneProbeResult{
+			valid: true, reason: "cap-hit", bytes: limit, duration: time.Second,
+			lowerBoundBPS: 8_000_000, capHit: true,
+		}
+	}
+	request := newVaneRaceRequestForTest(t, group, &C.Metadata{Host: "rr-demoted.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+	group.mu.Lock()
+	lease := group.memberLeaseLocked(beta.Name(), beta.identity)
+	group.mu.Unlock()
+	group.racingRuntime.mu.Lock()
+	group.racingRuntime.capabilities[lease] = vaneCapabilityRecord{
+		lowerBoundBPS: 400_000, observedAt: clock.Now(), demoted: true,
+	}
+	group.racingRuntime.mu.Unlock()
+
+	resultCh := make(chan vaneRaceResult, 1)
+	scheduled, reason := group.scheduleReconnectRace(request, func(result vaneRaceResult) { resultCh <- result })
+	require.True(t, scheduled, reason)
+	select {
+	case result := <-resultCh:
+		require.Equal(t, beta.Name(), result.winner.name)
+		require.Equal(t, "probe", result.source)
+	case <-time.After(2 * time.Second):
+		t.Fatal("demoted capability was not re-probed")
+	}
+	require.Equal(t, int32(1), probes.Load())
+	waitVaneRaceIdle(t, group)
+}
+
 // RACE-PROBE-001: probe failures fail open with classified reasons.
 func TestVaneRacingProbeFailOpenReasons(t *testing.T) {
 	payload := make([]byte, 32*1024)

@@ -1333,6 +1333,83 @@ func TestVaneSmallFlowDoesNotPayForAProbe(t *testing.T) {
 	require.Zero(t, probes, "no probe may be spent on a keep-alive-sized flow")
 	require.Equal(t, 1, countVaneEvents(group, "reconnect-suppressed", "small-flow-no-known-good"),
 		"a small flow with no known-good challenger must say so instead of probing")
+	require.Zero(t, countVaneEvents(group, "reconnect-suppressed", "no-evidence-candidate"),
+		"one window records one suppression reason, not two")
+}
+
+// STALL-REJUDGE: an idle keep-alive that was judged and left alone must not be
+// judged again on every watchdog tick of the same silence. Before the fix the
+// router logged one suppression pair per 5-second tick for each idle YouTube
+// thumbnail socket. A new byte starts a new silence, and the same silence is
+// judged again after vaneStallRejudge.
+func TestVaneSmallFlowIdleSilenceIsJudgedOnce(t *testing.T) {
+	clock := newVaneConnTestClock()
+	fill := func(payload []byte) (int, error) {
+		for i := range payload {
+			payload[i] = 1
+		}
+		return len(payload), nil
+	}
+	alpha := newVaneTestProxy("alpha", true, true)
+	alpha.delay = 20
+	alpha.dialConn = &vaneConnTestConn{readFunc: fill}
+	beta := newVaneTestProxy("beta", true, true)
+	beta.delay = 10
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
+	configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
+	configureVaneSwitchForTest(t, group, vaneSwitchLive)
+	chain01ProductionValues(t, group, 10_000_000)
+	t.Cleanup(func() { _ = group.Close() })
+	t.Cleanup(func() { dropVaneRecordedEvents(group) })
+	group.racing.probe = func(context.Context, C.Proxy, *url.URL, int64) vaneProbeResult {
+		return vaneProbeResult{
+			valid: true, reason: "cap-hit", bytes: vaneRacingProbeByteCap,
+			duration: time.Second, lowerBoundBPS: 6_000_000, capHit: true,
+		}
+	}
+
+	metadata := &C.Metadata{Host: "rr-idle.googlevideo.com", DstPort: 443, NetWork: C.TCP}
+	first, err := group.DialContext(t.Context(), metadata)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = first.Close() })
+	observed := first.(*vaneObservedConn)
+	reader, counters := observed.UnwrapReader()
+	payload := make([]byte, 64*1024)
+	read := func() {
+		n, err := reader.Read(payload)
+		require.NoError(t, err)
+		for _, counter := range counters {
+			counter(int64(n))
+		}
+	}
+	for i := 0; i < 20; i++ {
+		clock.Advance(time.Second)
+		read()
+	}
+	baseSamples := group.VaneDiagnostics().Counters.ThroughputSamples
+	suppressed := func() int {
+		return countVaneEvents(group, "reconnect-suppressed", "small-flow-no-known-good")
+	}
+
+	clock.Advance(vaneLowVolumeAge)
+	group.runFlowWatchdogTick(clock.Now())
+	require.Equal(t, 1, suppressed(), "the first stalled tick is judged")
+	for i := 0; i < 6; i++ {
+		clock.Advance(vaneWatchdogTick)
+		group.runFlowWatchdogTick(clock.Now())
+	}
+	require.Equal(t, 1, suppressed(), "later ticks of the same silence are not judged again")
+	require.Equal(t, baseSamples, group.VaneDiagnostics().Counters.ThroughputSamples,
+		"synthetic windows are not throughput samples")
+
+	clock.Advance(vaneStallRejudge)
+	group.runFlowWatchdogTick(clock.Now())
+	require.Equal(t, 2, suppressed(), "the same silence is judged again after the rejudge interval")
+
+	read()
+	clock.Advance(vaneLowVolumeAge)
+	group.runFlowWatchdogTick(clock.Now())
+	require.Equal(t, 3, suppressed(), "a byte starts a new silence, which is judged on its own")
 }
 
 // P0: a UDP pick against a pool where no node supports UDP skips every

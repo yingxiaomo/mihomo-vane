@@ -146,6 +146,71 @@ func TestVaneChain01CapabilityEvidenceAdmitsChallenger(t *testing.T) {
 	require.Empty(t, plan.challenger)
 }
 
+// PROBE-GAP-DEMOTE-CHAIN: a demoted probe record is retained for expiry and
+// re-probing, but it is not reliable evidence for either admission or commit.
+func TestVaneChain01DemotedCapabilityIsNotEvidence(t *testing.T) {
+	t.Run("prepare ignores demoted capability", func(t *testing.T) {
+		clock := newVaneConnTestClock()
+		alpha := newVaneTestProxy("alpha", true, true)
+		beta := newVaneTestProxy("beta", true, true)
+		beta.delay = 10
+		group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
+		configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
+		chain01ProductionValues(t, group, 10_000_000)
+		metadata := &C.Metadata{Host: "rr-demoted.googlevideo.com", DstPort: 443, NetWork: C.TCP}
+		now := clock.Now()
+		group.mu.Lock()
+		group.learning.mu.Lock()
+		betaState := group.ensureProxyNodeLocked(beta, now)
+		require.NotNil(t, betaState)
+		group.learning.mu.Unlock()
+		group.mu.Unlock()
+		group.racingRuntime.mu.Lock()
+		group.racingRuntime.capabilities[vaneMemberLease{name: beta.Name(), identity: beta.identity, epoch: betaState.epoch}] = vaneCapabilityRecord{
+			lowerBoundBPS: 12_060_000, observedAt: now, demoted: true,
+		}
+		group.racingRuntime.mu.Unlock()
+
+		plan, reason := chain01Prepare(t, group, metadata, alpha, 1_480_000)
+		require.Equal(t, "no-evidence-candidate", reason)
+		require.Empty(t, plan.challenger, "a demoted 12 Mbps probe must not admit the candidate")
+	})
+
+	t.Run("commit rejects demoted capability", func(t *testing.T) {
+		clock := newVaneConnTestClock()
+		alpha := newVaneTestProxy("alpha", true, true)
+		beta := newVaneTestProxy("beta", true, true)
+		beta.delay = 10
+		group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
+		configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
+		chain01ProductionValues(t, group, 10_000_000)
+		metadata := &C.Metadata{Host: "rr-demoted.googlevideo.com", DstPort: 443, NetWork: C.TCP}
+		now := clock.Now()
+		group.mu.Lock()
+		group.learning.mu.Lock()
+		betaState := group.ensureProxyNodeLocked(beta, now)
+		require.NotNil(t, betaState)
+		group.learning.mu.Unlock()
+		group.mu.Unlock()
+		lease := vaneMemberLease{name: beta.Name(), identity: beta.identity, epoch: betaState.epoch}
+		seedChain01Capability(t, group, lease, 12_060_000, now)
+
+		plan, reason := chain01Prepare(t, group, metadata, alpha, 1_480_000)
+		require.Empty(t, reason)
+		require.Equal(t, beta.Name(), plan.challenger)
+		group.racingRuntime.mu.Lock()
+		record := group.racingRuntime.capabilities[lease]
+		record.lowerBoundBPS = 400_000
+		record.capHit = false
+		record.demoted = true
+		group.racingRuntime.capabilities[lease] = record
+		group.racingRuntime.mu.Unlock()
+
+		require.Equal(t, "challenger-no-evidence", group.commitReconnectDetailed(plan),
+			"commit must not trust the demoted probe rate during its TTL")
+	})
+}
+
 // CHAIN-01-03: fresh real-traffic evidence below the close bar must not close.
 func TestVaneChain01FreshEvidenceBelowBarDoesNotClose(t *testing.T) {
 	clock := newVaneConnTestClock()

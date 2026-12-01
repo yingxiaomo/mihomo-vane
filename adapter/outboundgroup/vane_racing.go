@@ -124,6 +124,7 @@ type vaneRaceCandidate struct {
 	targetFresh   bool
 	capabilityBPS float64
 	capFresh      bool
+	capDemoted    bool
 	scoreMicros   int64
 	blockUntil    time.Time
 	// commitBlocked marks a target backoff or node cooldown still running:
@@ -636,8 +637,11 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 			capability, ok = a.racingRuntime.capabilities[zeroEpoch]
 		}
 		if ok && !capability.observedAt.IsZero() && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
-			candidates[index].capFresh = true
-			candidates[index].capabilityBPS = capability.lowerBoundBPS
+			candidates[index].capDemoted = capability.demoted
+			if !capability.demoted {
+				candidates[index].capFresh = true
+				candidates[index].capabilityBPS = capability.lowerBoundBPS
+			}
 		}
 	}
 	a.racingRuntime.mu.Unlock()
@@ -647,7 +651,7 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 	// without buying information.
 	pool := candidates[:0]
 	for _, candidate := range candidates {
-		if !candidate.targetFresh && !candidate.capFresh && candidate.delayZero {
+		if !candidate.targetFresh && !candidate.capFresh && !candidate.capDemoted && candidate.delayZero {
 			continue
 		}
 		pool = append(pool, candidate)
