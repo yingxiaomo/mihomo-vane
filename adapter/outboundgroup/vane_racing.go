@@ -89,6 +89,10 @@ type vaneCapabilityRecord struct {
 	bytes         int64
 	capHit        bool
 	observedAt    time.Time
+	// demoted marks a probe record real traffic came in far below. It keeps
+	// admissions honest, but an app-limited window is no steady-rate
+	// measurement, so pick must not cap on it (PROBE-GAP-DEMOTE).
+	demoted bool
 }
 
 type vaneRaceRequest struct {
@@ -681,6 +685,7 @@ type vaneFreshCapability struct {
 	bps        float64
 	capHit     bool
 	observedAt time.Time
+	demoted    bool
 }
 
 // snapshotFreshCapabilities copies the fresh capability records (TTL 10min).
@@ -696,7 +701,7 @@ func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vane
 		if record.observedAt.IsZero() || now.Sub(record.observedAt) > vaneRacingCapabilityTTL {
 			continue
 		}
-		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt}
+		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt, demoted: record.demoted}
 	}
 	return fresh
 }

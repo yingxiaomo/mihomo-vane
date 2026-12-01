@@ -1188,6 +1188,10 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// never demotes. Match by name+identity: the probed epoch goes stale
 		// after an innocent promotion. Newer evidence supersedes older epochs,
 		// including a cap-hit result that must not inherit an old demotion.
+		// PROBE-GAP-DEMOTE: a record real traffic demoted is admission
+		// evidence only — the app-limited window that lowered it is not a
+		// steady-rate measurement — so it never caps the pick; the learned
+		// estimate stands as if no fresh probe existed.
 		var latestCap vaneFreshCapability
 		var latestEpoch uint64
 		capFound := false
@@ -1200,7 +1204,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				latestCap, latestEpoch, capFound = capRec, capLease.epoch, true
 			}
 		}
-		if capFound && !latestCap.capHit {
+		if capFound && !latestCap.capHit && !latestCap.demoted {
 			// Throughput estimates use the same log(bit/s) scale as learned metrics.
 			logBPS := vaneLogClamp(latestCap.bps, 8_192, 1_000_000_000)
 			if !snapshot.throughput.valid || logBPS < snapshot.throughput.value {
@@ -1209,10 +1213,12 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		}
 		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}
 		until := a.cooldownUntilLocked(key, now, commit)
-		if transport == vaneTransportTCP {
-			if flowUntil := a.cooldownUntilLockedWithCleanup(target, port, proxy.Name(), vaneProxyPersistentIdentity(proxy), now, commit); flowUntil.After(until) {
-				until = flowUntil
-			}
+		// NODE-COOLDOWN-UDP: a switch-away or slow-landing cooldown rests the
+		// node, not one transport. A UDP pick that ignored it went straight
+		// back to the node TCP had just left, and rewrote the family's shared
+		// sticky slot to it on every alternate pick.
+		if flowUntil := a.cooldownUntilLockedWithCleanup(target, port, proxy.Name(), vaneProxyPersistentIdentity(proxy), now, commit); flowUntil.After(until) {
+			until = flowUntil
 		}
 		parts := scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot)
 		// Computed before the literal: a candidate that goes to `capped` must
@@ -1283,10 +1289,8 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		for _, candidate := range ranked {
 			if candidate.name == anchor.name {
 				identity := vaneProxyPersistentIdentity(candidate.proxy)
-				anchorCoolingAnywhere = a.candidateCoolingLocked(transport, anchor.name, identity, now, commit)
-				if transport == vaneTransportTCP {
-					anchorCoolingAnywhere = anchorCoolingAnywhere || a.candidateCoolingLockedWithCleanup(anchor.name, vaneProxyPersistentIdentity(candidate.proxy), now, commit)
-				}
+				anchorCoolingAnywhere = a.candidateCoolingLocked(transport, anchor.name, identity, now, commit) ||
+					a.candidateCoolingLockedWithCleanup(anchor.name, identity, now, commit)
 				break
 			}
 		}
@@ -1387,6 +1391,24 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			return decision
 		}
 	}
+	// UDP-FAMILY-EXIT: a family shares one exit across transports, so a new
+	// UDP session (QUIC to the same video CDN) follows the exit TCP just moved
+	// the family to. The read is strictly passive: no handoff token is
+	// claimed, no hint is consumed and no lease or preference is pruned —
+	// those belong to the TCP reconnect and its settlement.
+	if pinned == nil && commit && transport == vaneTransportUDP {
+		if selected, source := a.peekTargetSelectionLocked(target, port, allCandidates, capFallback, now); selected != nil {
+			state := a.ensureProxyNodeLocked(selected, now)
+			a.pruneLocked(now, proxies)
+			a.learning.markDirtyLocked(now)
+			snapshot := state.snapshot(transport, now)
+			decision := vanePickDecision{proxy: selected, identity: state.identity, nodeEpoch: state.epoch, reportedAliveAtSelection: hasAlive}
+			a.learning.mu.Unlock()
+			a.mu.Unlock()
+			a.recordPickScoredSnapshot("target-"+source, transport, target, port, selected.Name(), snapshot)
+			return decision
+		}
+	}
 
 	chosen := ranked[0]
 	if pinned != nil {
@@ -1440,6 +1462,14 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// explicit exploration is an observation allocation, not an anchor vote.
 		if explorationSelection == nil && pinned == nil && (!anchorCoolingAnywhere || anchor.name == "" || chosen.name == anchor.name) {
 			a.anchors[anchorKey] = vaneAnchor{name: chosen.name, scoreMicros: chosen.scoreMicros}
+		}
+		// STICKY-ANCHOR: sticky is per-target state and must not share the
+		// global anchor's cooling guard. Every handoff cools the node it
+		// leaves for 5–20 minutes; while that node was the anchor, no pick
+		// wrote sticky, so family members fanned out across exits exactly
+		// when they had just been moved together. Exploration and pins stay
+		// excluded: neither is a vote for this target's exit.
+		if explorationSelection == nil && pinned == nil {
 			a.rememberStickyLocked(target, port, chosen.name, now)
 		}
 		// State liveness follows provider membership, not this selection's
@@ -1580,7 +1610,8 @@ func (a *Vane) selectionCandidateUsableLocked(candidate *vaneRankedProxy, transp
 	if a.cooldownUntilLocked(dialKey, now, commit).After(now) {
 		return false
 	}
-	if transport == vaneTransportTCP && a.candidateCoolingLockedWithCleanup(candidate.name, candidate.identity, now, commit) {
+	// NODE-COOLDOWN-UDP: the node cooldown guards UDP selections as well.
+	if a.candidateCoolingLockedWithCleanup(candidate.name, candidate.identity, now, commit) {
 		return false
 	}
 	return true
@@ -1588,6 +1619,54 @@ func (a *Vane) selectionCandidateUsableLocked(candidate *vaneRankedProxy, transp
 
 func (a *Vane) hashCandidateUsableLocked(candidate *vaneRankedProxy, transport vaneTransport, target string, port uint16, now time.Time, allowCapped, commit bool) bool {
 	return a.selectionCandidateUsableLocked(candidate, transport, target, port, now, allowCapped, commit)
+}
+
+// peekTargetSelectionLocked is the read-only UDP view of the family's TCP
+// target memory: the live handoff lease first, then the settled preference,
+// in the same order takeTargetSelectionLocked uses. UDP-FAMILY-EXIT: the
+// lease and preference keys are TCP keys on purpose — one family, one exit.
+// Nothing is claimed or deleted here, and the guard runs with cleanup off so
+// a UDP pick leaves no trace in TCP state. A preferred node that cannot carry
+// UDP, is cooling or blocked simply yields nil and the pick falls back to the
+// ordinary ranking. The caller holds a.mu.
+func (a *Vane) peekTargetSelectionLocked(target string, port uint16, candidates []vaneRankedProxy, allowCapped bool, now time.Time) (C.Proxy, string) {
+	if a.switchMode != vaneSwitchLive {
+		return nil, ""
+	}
+	key := a.flowStateKeyForTarget(target, port)
+	if key.targetScope == "" {
+		return nil, ""
+	}
+	find := func(member vaneMemberLease) C.Proxy {
+		if !a.memberLeaseCurrentLocked(member) {
+			return nil
+		}
+		if _, blocked := a.targetMemberBlockedLocked(key, member, now); blocked {
+			return nil
+		}
+		for i := range candidates {
+			candidate := &candidates[i]
+			if candidate.name != member.name || candidate.identity != member.identity {
+				continue
+			}
+			if !a.selectionCandidateUsableLocked(candidate, vaneTransportUDP, target, port, now, allowCapped, false) {
+				return nil
+			}
+			return candidate.proxy
+		}
+		return nil
+	}
+	if lease, ok := a.targetHandoffs[key]; ok && lease.expiresAt.After(now) {
+		if proxy := find(lease.to); proxy != nil {
+			return proxy, "handoff"
+		}
+	}
+	if preference, ok := a.targetPreferences[key]; ok && preference.expiresAt.After(now) {
+		if proxy := find(preference.to); proxy != nil {
+			return proxy, "preference"
+		}
+	}
+	return nil, ""
 }
 
 func (a *Vane) candidateCoolingLocked(transport vaneTransport, candidate, identity string, now time.Time, cleanup bool) bool {
@@ -1869,7 +1948,7 @@ func (a *Vane) observeThroughputEpochIdentity(candidate, identity string, nodeEp
 	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	if demoteLease.name != "" {
-		a.demoteProbeCapabilityLease(demoteLease, bitsPerSecond, now)
+		a.demoteProbeCapabilityLease(demoteLease, bitsPerSecond)
 	}
 }
 
@@ -1878,7 +1957,12 @@ func (a *Vane) observeThroughputEpochIdentity(candidate, identity string, nodeEp
 // claimed 38 Mbps on a node that then delivered 0.4 Mbps). When real traffic
 // comes in at less than half the probe claim, lower the stored capability to
 // what was actually observed, so later admissions stop trusting the probe.
-func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS float64, now time.Time) {
+// PROBE-GAP-DEMOTE: the window that triggers this may be application-limited
+// (a rate-limited video, a light API connection), so it is admission evidence
+// only. The record is marked demoted, which pick reads as "no fresh probe
+// evidence", and its observedAt is kept: the record still expires with the
+// original probe's TTL instead of being renewed by every slower window.
+func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS float64) {
 	if a == nil || observedBPS <= 0 {
 		return
 	}
@@ -1893,7 +1977,7 @@ func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS flo
 		rec.lowerBoundBPS = observedBPS
 		rec.bytes = 0
 		rec.capHit = false
-		rec.observedAt = now
+		rec.demoted = true
 		a.racingRuntime.capabilities[lease] = rec
 	}
 }
