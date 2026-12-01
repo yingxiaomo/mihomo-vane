@@ -832,11 +832,19 @@ func TestVaneLearningPersistenceHonorsMaxStates(t *testing.T) {
 				name := fmt.Sprintf("node-%04d", i)
 				node := restored.nodes[vaneLearningTestNodeKey(name)]
 				require.NotNil(t, node, "newest node %s must survive saving and restoring", name)
-				require.Equal(t, metric, node.tcp.connect)
+				// JSON keeps the instant but not the *time.Location, so the
+				// comparison normalizes both sides to UTC.
+				require.Equal(t, vaneDualMetricInUTC(metric), vaneDualMetricInUTC(node.tcp.connect))
 			}
 			require.NotContains(t, restored.nodes, vaneLearningTestNodeKey(fmt.Sprintf("node-%04d", tc.wantNodes)))
 		})
 	}
+}
+
+func vaneDualMetricInUTC(metric vaneDualMetric) vaneDualMetric {
+	metric.fast.updatedAt = metric.fast.updatedAt.UTC()
+	metric.slow.updatedAt = metric.slow.updatedAt.UTC()
+	return metric
 }
 
 func TestVaneLearningDefaultMaximumSnapshotFitsCachePayload(t *testing.T) {

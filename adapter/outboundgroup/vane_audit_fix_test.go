@@ -87,6 +87,16 @@ func TestVaneNativeCollectorFailureDegradesActivation(t *testing.T) {
 }
 
 func TestVaneNativePreparePreservesForeignAndActiveDirs(t *testing.T) {
+	// The collector creates its privacy key under the home directory; a
+	// fresh one keeps the test off the developer's real profile and makes
+	// it pass on runners where ~/.config/mihomo does not exist. The test
+	// store keeps the learning state out of cache.db, which Windows could
+	// not remove from the temporary home while the singleton holds it.
+	oldHome := C.Path.HomeDir()
+	C.SetHomeDir(t.TempDir())
+	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+	useVaneLearningRegistryStoreForTest(t, "vane-test", newVaneLearningTestStore())
+
 	parent := t.TempDir()
 	foreign := filepath.Join(parent, "g-backup", "sentinel.txt")
 	require.NoError(t, os.MkdirAll(filepath.Dir(foreign), 0o700))
