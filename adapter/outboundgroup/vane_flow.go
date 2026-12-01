@@ -89,11 +89,21 @@ const (
 	// a slow first byte and a dead connection are indistinguishable before TLS
 	// and the request have completed, so this branch trades patience for reach.
 	vaneZeroSampleSilence = 90 * time.Second
-	// vanePartialSilence is the same idea for a flow that did deliver some
-	// bytes and then stopped. A googlevideo connection that answers with a few
-	// hundred bytes and goes quiet is not a slow start, so it does not need the
-	// full zero-sample patience.
-	vanePartialSilence = 12 * time.Second
+	// vanePartialSilence is the zero-sample idea for a flow that did deliver
+	// some bytes (less than one qualified sample) and then stopped: aged from
+	// the last byte, it is judged stalled after this long instead of waiting
+	// out the full vaneZeroSampleSilence.
+	//
+	// It must equal vaneLowVolumeAge. The synthetic window this branch emits
+	// carries TotalBytes 0, so the SMALL-FLOW gate in observe vetoes it until
+	// the silence reaches vaneLowVolumeAge anyway; a shorter value never
+	// switches anything, it only promotes the low-window streak early, and a
+	// keep-alive that resumes afterwards then switches on its first slow real
+	// window. The gate itself cannot move earlier: c7875b71 raised the
+	// small-flow line to 45s because Telegram API HTTP/2 keep-alives and
+	// thumbnail requests that read a few KB and went idle were judged stalled,
+	// and each reconnect tore down the sibling streams on the same connection.
+	vanePartialSilence = vaneLowVolumeAge
 	vaneWatchdogTick   = 5 * time.Second
 	// BACKLOG-STREAK: how long one backlog sighting excuses low windows.
 	// A backgrounded player (browser tab, phone screen off) throttles or
@@ -489,9 +499,13 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		if started.IsZero() {
 			return
 		}
-		// PARTIAL-SILENCE: a flow that returned a few hundred bytes and then
-		// went quiet is not a slow first byte; a player stares at it for as long
-		// as the watchdog lets it. Age from the last byte once anything arrived.
+		// PARTIAL-SILENCE: a flow that returned a few bytes and then went
+		// quiet is not a slow first byte, so it ages from the last byte and is
+		// judged stalled at vanePartialSilence (45s, vaneLowVolumeAge) rather
+		// than after the 90s vaneZeroSampleSilence. The line is the SMALL-FLOW
+		// gate's own: anything shorter is vetoed there and would only raise the
+		// streak early, and the c7875b71 keep-alive incident is why it cannot
+		// be shorter.
 		threshold := vaneZeroSampleSilence
 		since := started
 		if probe != nil {
@@ -1632,9 +1646,9 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 }
 
 // penalizeSlowLanding cools down a node we just switched onto but which is
-// already tripping the low-window counter. VERIFY: the probe can be wildly
-// optimistic (a free node measured 18Mbps to dl.google.com yet delivered only
-// 4Mbps of googlevideo), so a bad landing is judged on real bytes. The penalty
+// already tripping the low-window counter. VERIFY: a capability probe can be
+// wildly optimistic (a free node once probed at 18Mbps yet delivered only
+// 4Mbps of real video), so a bad landing is judged on real bytes. The penalty
 // lands on the node, not on the target, because the node is what failed.
 func (a *Vane) penalizeSlowLanding(targetKey vaneFlowKey, candidate string, now time.Time, reason string, bps float64, lowWindows int) {
 	a.mu.Lock()
@@ -1866,6 +1880,28 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		if targetFresh && targetDegraded {
 			sawEvidenceFiltered = true
 			continue
+		}
+		// TARGET-GUARDS: the loss and stall records the race uses to filter
+		// and park challengers bind the baseline too, otherwise a knownGood
+		// pick committed straight onto a node the race would never choose for
+		// this target. Same lock (a.mu, held above) and same key as
+		// targetMemberBlockedLocked. A skipped candidate leaves the plan, so
+		// the flow falls through to scheduleRace — where a frequent staller is
+		// only parked and the all-cooling fallback can still pick it — and the
+		// small-flow rescue, which ranks this same plan, cannot pick it either.
+		if guard, ok := a.targetFailures[vaneTargetFailureKey{target: stateKey, member: member}]; ok {
+			if guard.stallFrequent() {
+				sawEvidenceFiltered = true
+				continue
+			}
+			// A lossy member stays admissible only on fresh, non-degraded
+			// real traffic for this target: that traffic already cleared the
+			// bar under the measured loss. Node-level throughput and
+			// capability probes say nothing about this path's retransmits.
+			if guard.lossDegraded() && !targetFresh {
+				sawEvidenceFiltered = true
+				continue
+			}
 		}
 		if targetFresh {
 			bestEvidence = targetBPS

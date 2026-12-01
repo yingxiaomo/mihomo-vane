@@ -56,11 +56,10 @@ func WithSecret(secret string) Option {
 // ROUTE-FIRST (upstream order): the external controller comes up before
 // executor.ApplyConfig, which blocks on every provider fetch. Starting it
 // afterwards left the RESTful API unreachable for the whole first fetch and
-// made dashboards report a failed start. A failed application still returns
-// its error to the caller (startup exits, reload keeps the old graph).
-func ApplyConfig(cfg *config.Config) error {
+// made dashboards report a failed start.
+func ApplyConfig(cfg *config.Config) {
 	applyRoute(cfg)
-	return executor.ApplyConfig(cfg, true)
+	executor.ApplyConfig(cfg, true)
 }
 
 func applyRoute(cfg *config.Config) {
@@ -107,5 +106,6 @@ func Parse(configBytes []byte, options ...Option) error {
 		option(cfg)
 	}
 
-	return ApplyConfig(cfg)
+	ApplyConfig(cfg)
+	return nil
 }

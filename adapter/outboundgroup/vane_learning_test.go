@@ -422,7 +422,7 @@ func TestVaneLearningReloadRetriesTransientLoadWithoutLosingRAM(t *testing.T) {
 				return group
 			}
 			first := newGroup()
-			require.NoError(t, ActivateVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(first)}))
+			ActivateVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(first)})
 			owner := first.learning
 			first.observeConnect("alpha", vaneTransportTCP, first.clock.Now(), 80*time.Millisecond)
 			owner.mu.Lock()
@@ -432,7 +432,7 @@ func TestVaneLearningReloadRetriesTransientLoadWithoutLosingRAM(t *testing.T) {
 			require.ErrorContains(t, owner.flush(), "temporary load failure")
 			for i := 0; i < tc.failedReloads; i++ {
 				failed := newGroup()
-				require.NoError(t, ActivateVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(failed)}))
+				ActivateVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(failed)})
 				require.Same(t, owner, failed.learning)
 				require.False(t, owner.status().Available)
 			}
@@ -445,7 +445,6 @@ func TestVaneLearningReloadRetriesTransientLoadWithoutLosingRAM(t *testing.T) {
 			owner.mu.Unlock()
 			reloaded := newGroup()
 			prepared := PrepareVaneLearningStates(map[string]C.Proxy{groupName: A.NewProxy(reloaded)})
-			require.NoError(t, prepared.Err())
 			owner.mu.Lock()
 			retained := owner.nodes[vaneLearningTestNodeKey("alpha")]
 			_, restoredBeta := owner.nodes[vaneLearningTestNodeKey("beta")]

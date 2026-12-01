@@ -82,13 +82,13 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 }
 
 // ApplyConfig dispatch configure to all parts without ExternalController
-func ApplyConfig(cfg *config.Config, force bool) error {
+func ApplyConfig(cfg *config.Config, force bool) {
 	mux.Lock()
 	defer mux.Unlock()
+	// Vane persistence I/O runs before the tunnel publication lock. It cannot
+	// fail the application: a collector error only disables that group's
+	// native events (see PrepareVaneLearningStates).
 	vaneActivation := outboundgroup.PrepareVaneLearningStates(cfg.Proxies)
-	if err := vaneActivation.Err(); err != nil {
-		return fmt.Errorf("prepare vane learning state: %w", err)
-	}
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -126,7 +126,6 @@ func ApplyConfig(cfg *config.Config, force bool) error {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
-	return nil
 }
 
 func initInnerTcp() {

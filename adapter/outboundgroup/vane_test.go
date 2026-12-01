@@ -992,3 +992,35 @@ func TestVaneStickyDoesNotRenewOnHit(t *testing.T) {
 	group.mu.Unlock()
 	require.Equal(t, first, second, "a sticky hit must not push the expiry out")
 }
+
+// ActiveBudgets counts ledgers whose switch-budget window is still open, using
+// the configured window (switch.budget-window) like pruneFlowStateLocked does,
+// not the built-in default.
+func TestVaneDiagnosticsActiveBudgetsUsesConfiguredWindow(t *testing.T) {
+	cases := []struct {
+		name   string
+		window time.Duration
+		age    time.Duration
+		want   int
+	}{
+		{name: "a longer configured window keeps the budget live", window: time.Hour, age: 45 * time.Minute, want: 1},
+		{name: "a shorter configured window has already closed", window: 10 * time.Minute, age: 20 * time.Minute, want: 0},
+		{name: "a ledger that never opened a window is not counted", window: time.Hour, age: -1, want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newVaneConnTestClock()
+			group, _ := newVaneGroupForTest(clock, 10, time.Hour, newVaneTestProxy("alpha", true, true))
+			t.Cleanup(func() { _ = group.Close() })
+			group.flow.budgetWindow = tc.window
+			ledger := vaneSwitchLedger{count: 1}
+			if tc.age >= 0 {
+				ledger.windowFrom = clock.Now().Add(-tc.age)
+			}
+			group.mu.Lock()
+			group.ledger[group.targetScopeKey("rr-budget.googlevideo.com", 443)] = ledger
+			group.mu.Unlock()
+			require.Equal(t, tc.want, group.VaneDiagnostics().Runtime.ActiveBudgets)
+		})
+	}
+}

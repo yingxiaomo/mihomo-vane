@@ -601,3 +601,52 @@ func TestVanePartialSilenceJudgesStalledRead(t *testing.T) {
 	flow.mu.Unlock()
 	require.Equal(t, group.flow.lowWindows, streak, "the trigger must reach the commit path")
 }
+
+// PARTIAL-SILENCE: a flow that read a few bytes and then went quiet is judged
+// at vaneLowVolumeAge, the same line the SMALL-FLOW gate in observe applies.
+// A shorter partial-silence threshold could never switch such a flow (its
+// synthetic window carries TotalBytes 0, below minBytes), it only promoted the
+// low-window streak early; a keep-alive that resumed after 20 seconds then
+// switched on its very next slow real window.
+func TestVanePartialSilenceWaitsForLowVolumeAge(t *testing.T) {
+	cases := []struct {
+		name       string
+		silence    time.Duration
+		wantAction bool
+	}{
+		{name: "30 seconds of silence is an idle keep-alive", silence: 30 * time.Second, wantAction: false},
+		{name: "just under the low-volume age", silence: vaneLowVolumeAge - time.Second, wantAction: false},
+		{name: "the low-volume age is a stall", silence: vaneLowVolumeAge, wantAction: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			group, clock, flow := newVaneObservationRig(t, vaneSwitchLive)
+			dropVaneRecordedEvents(group)
+			t.Cleanup(func() { dropVaneRecordedEvents(group) })
+
+			now := clock.Now()
+			submitted := 0
+			flow.mu.Lock()
+			flow.createdAt = now.Add(-time.Minute)
+			flow.targetScoped = true
+			flow.mu.Unlock()
+			flow.setPolicySubmitter(func(vanePolicyAction, bool) { submitted++ })
+			flow.setLastReadFunc(func() time.Time { return now.Add(-tc.silence) })
+
+			flow.observeSyntheticStall(now)
+
+			flow.mu.Lock()
+			streak := flow.lowWindows
+			flow.mu.Unlock()
+			signals := submitted + countVaneEvents(group, "race-scheduled", "") +
+				countVaneEvents(group, "reconnect-suppressed", "") + countVaneEvents(group, "small-flow-probe-skipped", "")
+			if !tc.wantAction {
+				require.Zero(t, streak, "an idle partial read must not promote the low-window streak")
+				require.Zero(t, signals, "an idle partial read must not produce any reconnect action")
+				return
+			}
+			require.Equal(t, group.flow.lowWindows, streak, "the stall must reach the trigger line")
+			require.Positive(t, signals, "a partial read silent for the low-volume age must reach the reconnect path")
+		})
+	}
+}

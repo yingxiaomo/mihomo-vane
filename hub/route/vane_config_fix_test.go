@@ -19,7 +19,6 @@ import (
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
-	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/stretchr/testify/require"
 )
@@ -73,15 +72,14 @@ rules:
 	baseline, err := executor.ParseWithBytes(configBytes("OLD", "", false))
 	require.NoError(t, err)
 	tunnel.UpdateProxies(baseline.Proxies, baseline.Providers)
-	beforeProxies, beforeProviders := tunnel.Proxies(), tunnel.Providers()
-	beforeLogLevel := log.Level()
 
 	directory := filepath.Join(C.Path.HomeDir(), "collector")
 	if mode == "collector-failure" {
 		require.NoError(t, os.WriteFile(directory, []byte("not a directory"), 0o600))
 	}
 	payload := configBytes("NEW", directory, true)
-	// The failure must be in application, not YAML or Vane option validation.
+	// The collector failure must surface in application, not YAML or Vane
+	// option validation.
 	_, err = executor.ParseWithBytes(payload)
 	require.NoError(t, err)
 	body, err := json.Marshal(map[string]string{"payload": string(payload)})
@@ -91,20 +89,8 @@ rules:
 	recorder := httptest.NewRecorder()
 	configRouter().ServeHTTP(recorder, request)
 
-	if mode == "collector-failure" {
-		require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
-		var response struct {
-			Message string `json:"message"`
-		}
-		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-		require.Contains(t, response.Message, "prepare vane learning state")
-		require.Contains(t, response.Message, "create collector directory")
-		require.Equal(t, beforeProxies, tunnel.Proxies(), "failed application must preserve the old proxy graph")
-		require.Equal(t, beforeProviders, tunnel.Providers(), "failed application must preserve the old providers")
-		require.Equal(t, beforeLogLevel, log.Level(), "failed preparation must not change the active log level")
-		return
-	}
-
+	// AUDIT-2026-11-28: a broken collector directory only disables the
+	// group's native events; the reload itself must still apply.
 	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 	require.Empty(t, recorder.Body.String())
 	after := tunnel.Proxies()

@@ -449,11 +449,7 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := executor.ApplyConfig(cfg, force); err != nil {
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, newError(err.Error()))
-		return
-	}
+	executor.ApplyConfig(cfg, force)
 	render.NoContent(w, r)
 }
 

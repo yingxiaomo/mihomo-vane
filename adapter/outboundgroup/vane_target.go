@@ -83,8 +83,10 @@ type vaneTargetFailureState struct {
 	// observation fields (round5 item 2): passive loss telemetry. It never
 	// enters pick scoring or the blocked state: a record holding only these
 	// fields keeps its zero streak/blockUntil/lastFailureAt, so it can never
-	// act as a failure. Racing does read it as a challenger guard rail
-	// (lossDegraded/stallFrequent exclude a race challenger, STEP3-001/002).
+	// act as a failure. Challenger selection does read it as a guard rail,
+	// in both the race and the baseline (knownGood) path: lossDegraded and
+	// stallFrequent exclude or park a race challenger (STEP3-001/002) and
+	// drop a baseline candidate (TARGET-GUARDS in prepare).
 	lossEMA             float64
 	lossSamples         int64
 	attemptCount        int64
@@ -161,15 +163,13 @@ const vaneStickyTTL = 60 * time.Second
 // this the map grew with every distinct host ever dialed.
 const vaneStickySweepInterval = time.Minute
 
-// vaneStickyKeyFor builds the per-host stickiness key. Unlike targetScopeForKey
-// it does not require a family rule: every TCP host gets its own 60s slot, which
-// is the whole point of replacing the per-scene anchor.
+// vaneStickyKeyFor builds the per-host stickiness key used when no family rule
+// claims the host: every such TCP host gets its own 60s slot instead of sharing
+// one with unrelated sites. Family hosts share their family's slot (stickyKeyFor).
 func vaneStickyKeyFor(target string, port uint16) vaneTargetKey {
 	return vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
 }
 
-// stickyChoiceLocked reports the live sticky node for this host, if any.
-// The caller must hold a.mu.
 // stickyKeyFor scopes the sticky choice by the family rule set that claims the
 // host, not by the host itself. A page and its CDN are different hostnames but
 // the same service, and the user's rule set already says so: "GEOSITE,youtube"
@@ -183,6 +183,8 @@ func (a *Vane) stickyKeyFor(target string, port uint16) vaneTargetKey {
 	return vaneStickyKeyFor(target, port)
 }
 
+// stickyChoiceLocked reports the live sticky node for this host, if any.
+// The caller must hold a.mu.
 func (a *Vane) stickyChoiceLocked(target string, port uint16, now time.Time) (string, string, bool) {
 	choice, ok := a.stickiness[a.stickyKeyFor(target, port)]
 	if !ok || choice.name == "" || !choice.expiresAt.After(now) {
@@ -306,8 +308,8 @@ func (s *vaneTargetFailureState) feedLoss(sample float64, now time.Time) {
 // the flow's target record (round5 item 2). Observation only: the failure
 // fields (streak, blockUntil, lastFailureAt) are never touched, so an
 // observation record never blocks a member or changes its pick score. The
-// racing guard rails do read the EMA (lossDegraded) to keep a lossy node out of
-// the challenger set. Small transfers
+// challenger guard rails of both the race and the baseline path do read the
+// EMA (lossDegraded) to keep a lossy node out of the challenger set. Small transfers
 // stay out (a few kilobytes of loss ratio is noise), unsupported reads count
 // as unsupported instead of fabricating a sample, and the recording runs
 // regardless of the racing mode — the shadow data must not stop with it.

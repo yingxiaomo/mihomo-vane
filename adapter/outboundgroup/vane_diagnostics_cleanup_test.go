@@ -21,12 +21,12 @@ func TestVaneReloadStartsCountersFromZero(t *testing.T) {
 
 	clock := newVaneConnTestClock()
 	first, _ := newVaneGroupForTest(clock, 10, time.Hour, newVaneTestProxy("alpha", true, true))
-	require.NoError(t, ActivateVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(first)}))
+	ActivateVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(first)})
 	first.diagnostics.record(vaneDiagnosticRecord{kind: "handoff-committed"})
 	require.Equal(t, uint64(1), first.VaneDiagnostics().Counters.HandoffCommitted)
 
 	second, _ := newVaneGroupForTest(clock, 10, time.Hour, newVaneTestProxy("alpha", true, true))
-	require.NoError(t, ActivateVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(second)}))
+	ActivateVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(second)})
 	require.Equal(t, uint64(1), first.VaneDiagnostics().Counters.HandoffCommitted,
 		"activating a second group must not touch the first one's counters")
 	require.Zero(t, second.VaneDiagnostics().Counters.HandoffCommitted,

@@ -91,8 +91,9 @@ type vaneNodeState struct {
 	durationCount   uint64
 	downloadTotal   uint64
 	totalsAt        time.Time
-	// D batch: node-level RTT EMA fed by throughput windows only (non-scenes
-	// have no observe(), so their latency estimate stays invalid -> neutral).
+	// D batch: node-level RTT EMA fed by observed TCP throughput windows only
+	// (a node that carried no observed flow keeps an invalid estimate, which
+	// scores neutral).
 	latencyMs      float64
 	latencySamples uint64
 	latencyAt      time.Time
@@ -369,9 +370,6 @@ type Vane struct {
 	targetPreferences map[vaneTargetKey]vaneTargetPreference
 	targetEvidence    map[vaneTargetEvidenceKey]vaneTargetEvidence
 	targetFailures    map[vaneTargetFailureKey]vaneTargetFailureState
-	// Cold-pick probe throttle (COLD-PICK): per target scope. Both maps are
-	// guarded by a.mu and only touched in pickInternalDecision's (a)/(c)
-	// stages — never inside racingRuntime.mu (see snapshotFreshCapabilities).
 	// §E: the per-target valve throttle — a target re-runs its prepare at most
 	// once per vaneValveThrottle, regardless of how many flows ask.
 	// Guarded by a.mu.
@@ -547,18 +545,11 @@ type vaneLearningActivationEntry struct {
 
 type VaneLearningActivation struct {
 	entries []vaneLearningActivationEntry
-	err     error
-}
-
-func (b *VaneLearningActivation) Err() error {
-	if b == nil {
-		return nil
-	}
-	return b.err
 }
 
 // PrepareVaneLearningStates performs persistence I/O before the tunnel
-// publication lock is taken. It does not advance any active generation.
+// publication lock is taken. It does not advance any active generation and
+// cannot fail: a collector error only disables that group's native events.
 func PrepareVaneLearningStates(proxies map[string]C.Proxy) *VaneLearningActivation {
 	batch := &VaneLearningActivation{}
 	for _, proxy := range proxies {
@@ -608,13 +599,8 @@ func (b *VaneLearningActivation) Commit() {
 
 // ActivateVaneLearningStates remains the direct activation entry point for
 // tests and embedders that do not publish through tunnel.UpdateProxies.
-func ActivateVaneLearningStates(proxies map[string]C.Proxy) error {
-	activation := PrepareVaneLearningStates(proxies)
-	if err := activation.Err(); err != nil {
-		return err
-	}
-	activation.Commit()
-	return nil
+func ActivateVaneLearningStates(proxies map[string]C.Proxy) {
+	PrepareVaneLearningStates(proxies).Commit()
 }
 
 func ReleaseVaneNativeCollectors(proxies map[string]C.Proxy) {
@@ -967,9 +953,11 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.ActiveHints++
 		}
 	}
-	// SWITCH-LEDGER: one live record per target that has switched.
+	// SWITCH-LEDGER: one live record per target that has switched. The window
+	// is the configured one, the same test pruneFlowStateLocked applies.
+	_, budgetWindow := a.ledgerBudgetLocked()
 	for _, ledger := range a.ledger {
-		if ledger.windowFrom.Add(vaneSwitchBudgetWindow).After(now) {
+		if !ledger.windowFrom.IsZero() && now.Sub(ledger.windowFrom) < budgetWindow {
 			snapshot.Runtime.ActiveBudgets++
 		}
 	}
@@ -1415,9 +1403,9 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		chosen = *pinned
 	} else if stickyName, stickyIdentity, ok := a.stickyChoiceLocked(target, port, now); ok {
 		// STICKY: a host keeps one exit for vaneStickyTTL so a burst of
-		// connections to the same site does not fan out across the pool. This
-		// replaces the old per-scene anchor, which made every site share one
-		// sticky slot.
+		// connections to the same site does not fan out across the pool. The
+		// sticky slot is per target (per family for configured families), so
+		// unrelated sites no longer share one slot.
 		// STICKY-IDENTITY: the name alone is not enough — a provider reload can
 		// reuse it for a different endpoint, and the sticky record remembers
 		// which endpoint it meant.
@@ -1458,7 +1446,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	if commit {
 		selectedState = a.ensureProxyNodeLocked(chosen.proxy, now)
 		// A target-scoped failure is a one-off bypass, not evidence that the
-		// scene's healthy global preference should change for every target. An
+		// transport's healthy global anchor should change for every target. An
 		// explicit exploration is an observation allocation, not an anchor vote.
 		if explorationSelection == nil && pinned == nil && (!anchorCoolingAnywhere || anchor.name == "" || chosen.name == anchor.name) {
 			a.anchors[anchorKey] = vaneAnchor{name: chosen.name, scoreMicros: chosen.scoreMicros}
@@ -1489,9 +1477,8 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	if explorationSelection != nil {
 		decision.exploration = a.diagnostics.recordExplorationSelection(*explorationSelection)
 	}
-	// The cold-pick stages used to be the only place that released these locks
-	// on the plain commit path; without them the pick would keep a.mu and
-	// learning.mu forever and the next observe() would deadlock on f.mu.
+	// Release both locks on the plain commit path; keeping a.mu and
+	// learning.mu here would deadlock the next observe() on f.mu.
 	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	return decision
@@ -1510,8 +1497,8 @@ func (a *Vane) recordPickScoredSnapshot(reason string, transport vaneTransport, 
 
 // recordPickScored explains one committed pick: the winner, its weighted
 // dimension contributions, and the raw best score when the anchor rule or a
-// probe overrode it. Target-scoped picks always log; other scenes only when the pick
-// moves away from the scene anchor, so plain browsing stays quiet.
+// probe overrode it. A pick that stays on the transport's global anchor is not
+// logged, so plain browsing stays quiet.
 func (a *Vane) recordPickScored(transport vaneTransport, target string, port uint16, chosen vaneRankedProxy, ranked []vaneRankedProxy, anchor vaneAnchor) {
 	if len(ranked) == 0 || (chosen.name == anchor.name) {
 		return

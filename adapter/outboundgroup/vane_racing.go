@@ -593,8 +593,9 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		}
 		// Step 3: the loss and stall records stay observations — they only
 		// filter or cool a challenger here and never write back to the failure
-		// streak. Same lock (a.mu) and same read style as
-		// targetMemberBlockedLocked.
+		// streak. The baseline path applies the same two guards in prepare
+		// (TARGET-GUARDS); a frequent staller it skips lands here, parked.
+		// Same lock (a.mu) and same read style as targetMemberBlockedLocked.
 		if state, ok := a.targetFailures[vaneTargetFailureKey{target: request.targetKey, member: member}]; ok {
 			if state.lossDegraded() {
 				continue
@@ -890,9 +891,17 @@ func vaneProbeBoundDuration(duration time.Duration) time.Duration {
 }
 
 // vaneProbeSteadyRate turns a body read into a throughput lower bound measured
-// over the post-warmup window. A sample that barely cleared the warmup keeps
-// the whole read instead: subtracting the prefix there would leave too few
-// bytes to time and would overstate the bound.
+// over the post-warmup window. A probe that read its full byte limit (the
+// normal 4 MiB case) always clears twice the warmup and is timed over the
+// post-warmup window only, so slow start does not drag it down.
+//
+// A partial read that stopped short of twice the warmup — the 8s probe timeout
+// fired, or the remaining budget left only a small byte limit — is
+// deliberately timed over the whole read, slow start included, and therefore
+// errs low, matching vaneProbeBoundDuration. The bytes left after the warmup
+// on such a read are only one or two RTTs of burst; timing them alone would
+// overstate the rate, and an overstated rate moves traffic onto a node that
+// cannot sustain it, which is worse than understating a node's rate.
 func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.Duration) (float64, time.Duration) {
 	window := elapsed - warmupElapsed
 	if warmupTotal <= 0 || total < 2*warmupTotal || window < vaneRacingProbeMinDuration {

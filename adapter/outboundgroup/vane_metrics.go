@@ -93,9 +93,9 @@ func parseVaneFamilyRule(text string) (vaneFamilyRule, error) {
 	if len(parts) != 2 {
 		return vaneFamilyRule{}, fmt.Errorf("expected TYPE,payload, got %q", text)
 	}
-	// FAMILY: exactly two fields. A third one used to name the scene and is
-	// now an error: "GEOSITE,telegram,youtube" would otherwise read as two
-	// names while matching only the first.
+	// FAMILY: exactly two fields; a third one is an error:
+	// "GEOSITE,telegram,youtube" would otherwise read as two names while
+	// matching only the first.
 
 	rule, err := parseVaneRulePayload(parts[0], parts[1])
 	if err != nil {

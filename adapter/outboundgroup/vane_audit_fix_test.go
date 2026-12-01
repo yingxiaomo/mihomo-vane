@@ -78,7 +78,6 @@ func TestVaneNativeCollectorFailureDegradesActivation(t *testing.T) {
 	group, _ := newVaneGroupForTest(clock, 16, time.Hour, newVaneTestProxy("alpha", true, true))
 	group.collectorSpec = spec
 	batch := PrepareVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(group)})
-	require.NoError(t, batch.Err(), "the activation must not fail on a broken collector")
 	require.Len(t, batch.entries, 1)
 	require.Nil(t, batch.entries[0].collector, "the group runs with events disabled")
 	require.NotNil(t, batch.entries[0].owner, "learning activation is unaffected")
@@ -114,7 +113,6 @@ func TestVaneNativePreparePreservesForeignAndActiveDirs(t *testing.T) {
 	group.collectorSpec = &newSpec
 	t.Cleanup(func() { _ = group.Close() })
 	batch := PrepareVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(group)})
-	require.NoError(t, batch.Err())
 	require.Len(t, batch.entries, 1)
 	require.NotNil(t, batch.entries[0].collector)
 	batch.Commit()
