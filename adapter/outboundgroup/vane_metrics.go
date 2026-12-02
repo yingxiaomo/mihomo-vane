@@ -651,6 +651,12 @@ type vaneMetricsSnapshot struct {
 	maxRate       vaneMetricEstimate
 	duration      vaneMetricEstimate
 	downloadTotal vaneMetricEstimate
+	// p10BPS and p10Samples carry the passive profile's 10th percentile. The
+	// throughput dimension is floored by it once the profile has enough
+	// samples: a node that spikes to 90Mbps but sustains 2Mbps must not rank
+	// like a real 90Mbps line.
+	p10BPS     float64
+	p10Samples int
 }
 
 func (m vaneMetrics) snapshot(now time.Time) vaneMetricsSnapshot {
@@ -806,7 +812,17 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	throughput := vaneMetricCost(snapshot.throughput, vaneMetricThroughput, func(value float64) float64 {
 		return vaneThroughputCost(value, config.throughputLowBPS, config.throughputHighBPS)
 	})
-	throughputMissing := !snapshot.throughput.valid || snapshot.throughput.confidence <= 0
+	// Floor the throughput dimension at the passive profile's 10th percentile:
+	// a node that spikes to 90Mbps but sustains 2Mbps must not rank like a real
+	// fast line. Below the sample floor the percentile is too noisy, so the EMA
+	// stands alone.
+	if snapshot.p10Samples >= vaneProfileP10MinSamples && snapshot.p10BPS > 0 {
+		if floor := vaneThroughputCost(math.Log(snapshot.p10BPS), config.throughputLowBPS, config.throughputHighBPS); floor > throughput {
+			throughput = floor
+		}
+	}
+	throughputMissing := (!snapshot.throughput.valid || snapshot.throughput.confidence <= 0) &&
+		snapshot.p10Samples < vaneProfileP10MinSamples
 	jitter := vaneMetricCost(snapshot.jitter, vaneMetricJitter, func(value float64) float64 {
 		return vaneJitterCost(value, config.jitterGoodMillis, config.jitterBadMillis)
 	})

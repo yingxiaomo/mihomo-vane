@@ -21,6 +21,9 @@ const (
 	// samples only nudge the estimate.
 	vaneThroughputProfileAlphaBase  = 0.4
 	vaneThroughputProfileAlphaDecay = 0.05
+	// vaneProfileP10MinSamples is the floor below which the 10th percentile is
+	// too noisy to rank on; a node with fewer samples is scored on its EMA only.
+	vaneProfileP10MinSamples = 5
 )
 
 type vaneThroughputProfileSample struct {
@@ -84,6 +87,13 @@ func vaneThroughputProfileHourBucket(now time.Time) int {
 // is pure — diagnostics must never mutate selection state, so the ring is
 // copied, not trimmed.
 func (p *vaneThroughputProfile) percentile10(now time.Time) (float64, bool) {
+	value, _, ok := p.percentile10Samples(now)
+	return value, ok
+}
+
+// percentile10Samples is percentile10 plus the number of in-window samples, so
+// the selector can refuse to rank on a percentile backed by one or two reads.
+func (p *vaneThroughputProfile) percentile10Samples(now time.Time) (float64, int, bool) {
 	windowStart := now.Add(-vaneThroughputProfileRingWindow)
 	samples := make([]float64, 0, p.ringLen)
 	for index := 0; index < p.ringLen; index++ {
@@ -94,10 +104,10 @@ func (p *vaneThroughputProfile) percentile10(now time.Time) (float64, bool) {
 		samples = append(samples, p.ring[idx].bps)
 	}
 	if len(samples) == 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	sort.Float64s(samples)
-	return samples[(len(samples)-1)/10], true
+	return samples[(len(samples)-1)/10], len(samples), true
 }
 
 // peak reads the rolling peak. A peak older than 24h reads as nonexistent.

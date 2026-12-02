@@ -205,6 +205,10 @@ func (s vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMetr
 	snapshot.maxRate = s.maxRateEstimate(now)
 	snapshot.duration = s.durationEstimate(now)
 	snapshot.downloadTotal = s.downloadTotalEstimate(now)
+	if p10, samples, ok := s.metrics(transport).profile.percentile10Samples(now); ok {
+		snapshot.p10BPS = p10
+		snapshot.p10Samples = samples
+	}
 	return snapshot
 }
 
