@@ -292,7 +292,7 @@ func TestVaneRacingProbeCursorUsesFundedAttempts(t *testing.T) {
 	group.racingRuntime.mu.Unlock()
 
 	clock.Advance(vaneRacingNoWinnerCooldown + time.Second)
-	group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour * 1024 * 1024
+	group.racing.budgetBytesHour = 3 * vaneRacingProbeByteCap
 	runVaneRacingFixRound(t, group, request)
 	require.ElementsMatch(t, []string{"charlie", "delta"}, calls)
 }

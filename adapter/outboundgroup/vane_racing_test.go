@@ -58,7 +58,7 @@ func TestVaneRacingConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, vaneSwitchLive, group.switchMode)
 	require.Equal(t, "unknown", vaneSwitchMode(255).String())
-	require.Equal(t, "https://speed.cloudflare.com/__down?bytes=4194304", group.racing.url.String())
+	require.Equal(t, "https://speed.cloudflare.com/__down?bytes=33554432", group.racing.url.String())
 	require.Equal(t, vaneDefaultRacingBudgetMBHour*1024*1024, group.racing.budgetBytesHour)
 
 	for _, enabled := range []bool{false, true} {
@@ -650,7 +650,7 @@ func TestVaneRacingReducedBudgetPreservesCapHit(t *testing.T) {
 		wantRecords int
 	}{
 		{"single-remainder", 64 << 10, 1},
-		{"winner-and-surplus", (4 << 20) + (64 << 10), 2},
+		{"winner-and-surplus", vaneRacingProbeByteCap + (64 << 10), 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			group, clock, _, _, _ := newVaneRacingEvidenceGroup(t)

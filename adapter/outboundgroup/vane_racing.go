@@ -21,9 +21,13 @@ import (
 
 const (
 	// The default measures Cloudflare throughput; service-specific paths may differ.
-	vaneDefaultRacingURL          = "https://speed.cloudflare.com/__down?bytes=4194304"
+	vaneDefaultRacingURL          = "https://speed.cloudflare.com/__down?bytes=33554432"
 	vaneDefaultRacingBudgetMBHour = int64(64)
-	vaneRacingProbeByteCap        = int64(4 * 1024 * 1024)
+	vaneRacingProbeByteCap        = int64(32 * 1024 * 1024)
+	// vaneRacingProbeDuration bounds a probe by time, not bytes: a fast node
+	// fills a small byte cap in a fraction of a second, which cannot measure
+	// 50-100Mbps. Two seconds of sustained transfer is enough to rank speeds.
+	vaneRacingProbeDuration = 2 * time.Second
 	// Allow dial/TLS setup and the bounded download to finish within one probe.
 	vaneRacingProbeTimeout       = 8 * time.Second
 	vaneRacingMaxChallengers     = 2
@@ -1021,6 +1025,20 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 	var warmupAt time.Time
 	var warmupTotal int64
 	for total < byteLimit {
+		if time.Since(started) >= vaneRacingProbeDuration {
+			if total == 0 {
+				return vaneProbeResult{reason: "zero-bytes", duration: time.Since(started)}
+			}
+			warmupElapsed := time.Duration(0)
+			if warmupTotal > 0 {
+				warmupElapsed = warmupAt.Sub(started)
+			}
+			rate, duration := vaneProbeSteadyRate(total, warmupTotal, time.Since(started), warmupElapsed)
+			return vaneProbeResult{
+				valid: true, reason: "time-hit", bytes: total, duration: duration,
+				lowerBoundBPS: rate,
+			}
+		}
 		want := int64(len(buffer))
 		if remaining := byteLimit - total; remaining < want {
 			want = remaining
