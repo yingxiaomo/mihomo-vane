@@ -23,7 +23,9 @@ const (
 	// The default measures Cloudflare throughput; service-specific paths may differ.
 	vaneDefaultRacingURL          = "https://speed.cloudflare.com/__down?bytes=33554432"
 	vaneDefaultRacingBudgetMBHour = int64(64)
-	vaneRacingProbeByteCap        = int64(32 * 1024 * 1024)
+	// PROBE-CAP: 8MB per probe keeps a two-candidate race cheap (16MB worst
+	// case) while still measuring 32 Mbps over the 2s steady window.
+	vaneRacingProbeByteCap = int64(8 * 1024 * 1024)
 	// vaneRacingProbeDuration bounds a probe by time, not bytes: a fast node
 	// fills a small byte cap in a fraction of a second, which cannot measure
 	// 50-100Mbps. Two seconds of sustained transfer is enough to rank speeds.
