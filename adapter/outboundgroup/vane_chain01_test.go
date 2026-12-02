@@ -93,7 +93,7 @@ func TestVaneChain01ColdStartDoesNotCloseWithoutEvidence(t *testing.T) {
 			require.Zero(t, snapshot.Counters.ReconnectCommitted)
 			key := group.targetScopeKey(metadata.Host, metadata.DstPort)
 			group.mu.Lock()
-			require.Zero(t, group.ledger[key].count)
+			require.Zero(t, group.budget[budgetKeyForTarget(metadata.Host, metadata.DstPort)].count)
 			_, hinted := group.hints[key]
 			cooled := group.nodeCoolingLocked(alpha.Name(), clock.Now())
 			group.mu.Unlock()
@@ -309,8 +309,7 @@ func TestVaneChain01CommitEvidenceRecheck(t *testing.T) {
 		seedChain01Capability(t, group, vaneMemberLease{name: beta.Name(), identity: beta.identity, epoch: 1}, 12_060_000, clock.Now().Add(-11*time.Minute))
 		require.Equal(t, "challenger-no-evidence", group.commitReconnectDetailed(plan))
 		group.mu.Lock()
-		key := group.targetScopeKey(metadata.Host, metadata.DstPort)
-		require.Zero(t, group.ledger[key].count)
+		require.Zero(t, group.budget[budgetKeyForTarget(metadata.Host, metadata.DstPort)].count)
 		group.mu.Unlock()
 	})
 

@@ -29,8 +29,8 @@ const (
 	vaneDefaultSlowCooldown     = 30 * time.Minute
 	vaneDefaultHintTTL          = 15 * time.Second
 	vaneDefaultChallengerRatio  = 1.25
-	vaneDefaultBudgetMax        = 8
-	vaneDefaultBudgetWindow     = 30 * time.Minute
+	vaneDefaultBudgetMax        = 20
+	vaneDefaultBudgetWindow     = 10 * time.Minute
 	vaneEvidenceMaxAge          = 10 * time.Minute
 	vaneMaximumThroughputBPS    = int64(1_000_000_000)
 	// B-part degradation lines. Loss reuses the 5% the loss EMA already
@@ -261,6 +261,14 @@ func (a *Vane) flowKeyForTarget(target string, port uint16) vaneFlowKey {
 		return key
 	}
 	return vaneFlowKey{target: target, port: port}
+}
+
+// budgetKeyForTarget keys the switch quota by the raw host, not the family
+// bucket: every shard of a shared CDN then gets its own quota, so one stalled
+// shard cannot spend the budget its siblings need. Hints and sibling matching
+// stay bucket-scoped; only the quota is per host.
+func budgetKeyForTarget(host string, port uint16) vaneFlowKey {
+	return vaneFlowKey{target: host, port: port}
 }
 
 // reconnectFloorLocked is the absolute floor a rescue candidate must clear.
@@ -1531,10 +1539,15 @@ const (
 	// thrash again.
 	vaneStarvingBPS    = float64(1_000_000)
 	vaneSwitchThrottle = 15 * time.Second
-	// SWITCH-BUDGET: at most vaneSwitchBudgetMax switches per target per
-	// vaneSwitchBudgetWindow; no exemption skips it.
-	vaneSwitchBudgetWindow = 30 * time.Minute
-	vaneSwitchBudgetMax    = 8
+	// SWITCH-BUDGET: at most vaneSwitchBudgetMax switches per host per
+	// vaneSwitchBudgetWindow. A starving flow gets vaneSwitchBudgetStarvingExtra
+	// more (a bounded allowance, not a full skip). The quota is per host, not
+	// per family bucket, so one stalled shard cannot lock out its siblings.
+	vaneSwitchBudgetWindow = 10 * time.Minute
+	vaneSwitchBudgetMax    = 20
+	// vaneSwitchBudgetStarvingExtra is the extra quota a dead flow (bps below
+	// vaneStarvingBPS) may spend in one window before the budget brakes it again.
+	vaneSwitchBudgetStarvingExtra = 4
 	// SWITCH-AWAY-COOLDOWN: the node we leave sits out this long on every
 	// target. This is what makes no-backtrack structural rather than a rule.
 	vaneSwitchAwayCooldown = 5 * time.Minute
@@ -1548,12 +1561,17 @@ const (
 )
 
 type vaneSwitchLedger struct {
-	windowFrom time.Time
-	count      int
 	lastSwitch time.Time
 	// VERIFY: the node we just landed on and when.
 	verifyNode string
 	verifyAt   time.Time
+}
+
+// vaneSwitchBudget is the per-host switch quota: one counter/window per host so
+// one shard exhausting its quota cannot lock out its siblings on the same bucket.
+type vaneSwitchBudget struct {
+	windowFrom time.Time
+	count      int
 }
 
 // ledgerBudgetLocked reads the configured switch budget, falling back to the
@@ -1566,56 +1584,66 @@ func (a *Vane) ledgerBudgetLocked() (int, time.Duration) {
 	return a.flow.budgetMax, window
 }
 
-// ledgerThrottleReasonLocked reports the target-wide brake that applies right
-// now. The two brakes have different exemptions:
+// ledgerThrottleReasonLocked reports the brake that applies right now. It draws
+// on two stores with different scopes and exemptions:
 //
-//   - switch-observing (vaneSwitchThrottle): skipped when skipObserve is set.
-//     That window exists so a fresh switch is not second-guessed, but a
-//     starving flow or a valve re-run is evidence the switch failed, and
-//     waiting out the window leaves the player stalled.
-//   - target-budget (vaneSwitchBudgetMax per vaneSwitchBudgetWindow): never
-//     skipped. LEDGER-BUDGET: the budget is what bounds thrash once the
-//     observation window is bypassed; letting the exemption skip it too let a
-//     starving flow commit a ninth switch inside a full window.
+//   - switch-observing (vaneSwitchThrottle): read from the per-bucket ledger,
+//     skipped when skipObserve is set. That window exists so a fresh switch is
+//     not second-guessed, but a starving flow or a valve re-run is evidence the
+//     switch failed, and waiting it out leaves the player stalled.
+//   - target-budget (vaneSwitchBudgetMax per vaneSwitchBudgetWindow): read from
+//     the per-host budget. A starving flow (bps below vaneStarvingBPS) is granted
+//     vaneSwitchBudgetStarvingExtra more switches before the brake — a bounded
+//     allowance, not a full skip: an unbounded exemption once let a starving flow
+//     commit a ninth switch inside a full window and thrash.
 //
 // The budget is read even when lastSwitch is zero: a no-gain settlement clears
-// only the observation window and keeps the count.
-func (a *Vane) ledgerThrottleReasonLocked(targetKey vaneFlowKey, skipObserve bool, now time.Time) string {
+// only the observation window and keeps the budget count.
+func (a *Vane) ledgerThrottleReasonLocked(bucketKey vaneFlowKey, budgetKey vaneFlowKey, starving bool, skipObserve bool, now time.Time) string {
 	limit, window := a.ledgerBudgetLocked()
 	if limit <= 0 {
 		// SWITCH-BUDGET: a zero budget forbids switching at all.
 		return "target-budget"
 	}
-	ledger, ok := a.ledger[targetKey]
-	if !ok {
-		return ""
+	if starving {
+		limit += vaneSwitchBudgetStarvingExtra
 	}
-	if !skipObserve && !ledger.lastSwitch.IsZero() && now.Sub(ledger.lastSwitch) < vaneSwitchThrottle {
-		return "switch-observing"
+	if ledger, ok := a.ledger[bucketKey]; ok {
+		if !skipObserve && !ledger.lastSwitch.IsZero() && now.Sub(ledger.lastSwitch) < vaneSwitchThrottle {
+			return "switch-observing"
+		}
 	}
-	if !ledger.windowFrom.IsZero() && now.Sub(ledger.windowFrom) < window && ledger.count >= limit {
-		return "target-budget"
+	if budget, ok := a.budget[budgetKey]; ok {
+		if !budget.windowFrom.IsZero() && now.Sub(budget.windowFrom) < window && budget.count >= limit {
+			return "target-budget"
+		}
 	}
 	return ""
 }
 
-// noteSwitchLocked records a committed switch: it consumes budget, arms the
-// throttle and marks the landing for verification.
-func (a *Vane) noteSwitchLocked(targetKey vaneFlowKey, node string, now time.Time) {
+// noteSwitchLocked records a committed switch: it arms the per-bucket observation
+// window and landing marker, and consumes per-host budget.
+func (a *Vane) noteSwitchLocked(bucketKey vaneFlowKey, budgetKey vaneFlowKey, node string, now time.Time) {
 	if a.ledger == nil {
 		a.ledger = make(map[vaneFlowKey]vaneSwitchLedger)
 	}
-	_, window := a.ledgerBudgetLocked()
-	ledger := a.ledger[targetKey]
-	if ledger.windowFrom.IsZero() || now.Sub(ledger.windowFrom) >= window {
-		ledger.windowFrom = now
-		ledger.count = 0
+	if a.budget == nil {
+		a.budget = make(map[vaneFlowKey]vaneSwitchBudget)
 	}
-	ledger.count++
+	ledger := a.ledger[bucketKey]
 	ledger.lastSwitch = now
 	ledger.verifyNode = node
 	ledger.verifyAt = now
-	a.ledger[targetKey] = ledger
+	a.ledger[bucketKey] = ledger
+
+	_, window := a.ledgerBudgetLocked()
+	budget := a.budget[budgetKey]
+	if budget.windowFrom.IsZero() || now.Sub(budget.windowFrom) >= window {
+		budget.windowFrom = now
+		budget.count = 0
+	}
+	budget.count++
+	a.budget[budgetKey] = budget
 }
 
 // clearLandingLocked drops the verification marker once the landing proves
@@ -1845,7 +1873,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	// SWITCH-LEDGER: throttle and budget are the only target-wide gates left.
 	// LEDGER-BUDGET: the skip flag only lifts the observation window; the
 	// budget still applies to valve and starving plans.
-	if reason := a.ledgerThrottleReasonLocked(targetKey, skipReconnectCooldown || currentBPS < vaneStarvingBPS, now); reason != "" {
+	if reason := a.ledgerThrottleReasonLocked(targetKey, budgetKeyForTarget(target, port), currentBPS < vaneStarvingBPS, skipReconnectCooldown || currentBPS < vaneStarvingBPS, now); reason != "" {
 		return vaneReconnectPlan{}, reason
 	}
 
@@ -2086,7 +2114,7 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		return "plan-expired"
 	}
 	// LEDGER-BUDGET: the skip flag lifts the observation window only.
-	if reason := a.ledgerThrottleReasonLocked(plan.targetKey, plan.skipReconnectCooldown || plan.currentBPS < vaneStarvingBPS, now); reason != "" {
+	if reason := a.ledgerThrottleReasonLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.currentBPS < vaneStarvingBPS, plan.skipReconnectCooldown || plan.currentBPS < vaneStarvingBPS, now); reason != "" {
 		return reason
 	}
 	dialKey := vaneCooldownKey{transport: vaneTransportTCP, target: plan.target, port: plan.port, candidate: plan.challenger, identity: plan.challengerIdentity}
@@ -2176,7 +2204,7 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		expiresAt: now.Add(a.flow.hintTTL),
 		handoff:   handoff,
 	}
-	a.noteSwitchLocked(plan.targetKey, plan.challenger, now)
+	a.noteSwitchLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.challenger, now)
 	return ""
 }
 
@@ -2391,16 +2419,19 @@ func (a *Vane) pruneFlowStateLocked(now time.Time) {
 			delete(a.hints, key)
 		}
 	}
-	// SWITCH-LEDGER: a record only matters while its budget window or its
-	// throttle is live. A no-gain settlement zeroes lastSwitch but keeps the
-	// budget count, so a zero lastSwitch alone is no reason to drop the record.
-	// The configured window decides budget liveness, the same one
-	// ledgerThrottleReasonLocked enforces.
+	// SWITCH-LEDGER: the per-bucket record holds the observation window and the
+	// landing marker; the per-host quota lives in a.budget. Each map is pruned by
+	// its own liveness so neither grows without bound.
 	_, budgetWindow := a.ledgerBudgetLocked()
+	for key, budget := range a.budget {
+		if budget.windowFrom.IsZero() || now.Sub(budget.windowFrom) >= budgetWindow {
+			delete(a.budget, key)
+		}
+	}
 	for key, ledger := range a.ledger {
-		budgetLive := !ledger.windowFrom.IsZero() && now.Sub(ledger.windowFrom) < budgetWindow
 		throttleLive := !ledger.lastSwitch.IsZero() && now.Sub(ledger.lastSwitch) < vaneSwitchThrottle
-		if !budgetLive && !throttleLive {
+		verifyLive := ledger.verifyNode != "" && now.Sub(ledger.verifyAt) <= vaneVerifyPenaltyWindow
+		if !throttleLive && !verifyLive {
 			delete(a.ledger, key)
 		}
 	}

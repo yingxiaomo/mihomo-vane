@@ -119,7 +119,7 @@ func TestVaneTargetCommitSynthesizesTokenWhenDiagnosticsUnavailable(t *testing.T
 	require.Equal(t, plan.current, lease.token.from)
 	require.Equal(t, plan.challenger, lease.token.to)
 	require.Equal(t, plan.currentBPS, lease.token.previousBPS)
-	require.Equal(t, 1, group.ledger[plan.targetKey].count)
+	require.Equal(t, 1, group.budget[budgetKeyForTarget(plan.target, plan.port)].count)
 	require.True(t, group.nodeCoolingLocked(plan.current, group.clock.Now()), "the node we left is cooled")
 	group.mu.Unlock()
 }

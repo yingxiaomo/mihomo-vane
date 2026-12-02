@@ -687,7 +687,7 @@ func TestVaneFlowCommitRejectsChallengerThatFailedAfterPrepare(t *testing.T) {
 	group.mu.Lock()
 	_, hinted := group.hints[key]
 	slowed := group.nodeCoolingLocked("alpha", clock.Now())
-	budget := group.ledger[key]
+	budget := group.budget[budgetKeyForTarget(metadata.Host, metadata.DstPort)]
 	group.mu.Unlock()
 	require.False(t, hinted)
 	require.False(t, slowed)
@@ -752,13 +752,13 @@ func TestVaneFlowFixedPolicyBoundaries(t *testing.T) {
 	key := group.targetScopeKey(host, 443)
 	require.NotEmpty(t, key.target)
 	group.hints[key] = vaneHint{expiresAt: now}
-	group.ledger[key] = vaneSwitchLedger{windowFrom: now.Add(-vaneSwitchBudgetWindow), count: vaneSwitchBudgetMax}
+	group.budget[key] = vaneSwitchBudget{windowFrom: now.Add(-vaneSwitchBudgetWindow), count: vaneSwitchBudgetMax}
 	vaneCoolNodeForTest(group, "alpha", now)
 	require.True(t, group.flowCooldownUntilLocked(host, 443, "alpha", now).IsZero())
 	require.False(t, group.nodeCoolingLocked("alpha", now))
 	group.pruneFlowStateLocked(now)
 	require.NotContains(t, group.hints, key)
-	require.NotContains(t, group.ledger, key)
+	require.NotContains(t, group.budget, key)
 }
 
 func TestVaneFlowConfigValidation(t *testing.T) {
@@ -957,8 +957,9 @@ func (a *Vane) prepareReconnect(targetKey vaneFlowKey, target string, port uint1
 	return plan, reason == ""
 }
 
-// SWITCH-BUDGET: a target must not ping-pong across nodes forever. Four
-// switches within the window are allowed; the fifth is refused.
+// SWITCH-BUDGET: a target must not ping-pong across nodes forever.
+// vaneSwitchBudgetMax switches within the window are allowed; the next is
+// refused.
 func TestVaneTargetSwitchBudgetStopsPingPong(t *testing.T) {
 	clock := newVaneConnTestClock()
 	alpha := newVaneTestProxy("alpha", true, true)
@@ -968,11 +969,11 @@ func TestVaneTargetSwitchBudgetStopsPingPong(t *testing.T) {
 	group.mu.Lock()
 	defer group.mu.Unlock()
 	for i := 0; i < vaneSwitchBudgetMax; i++ {
-		require.Empty(t, group.ledgerThrottleReasonLocked(key, false, now))
-		group.noteSwitchLocked(key, "alpha", now)
+		require.Empty(t, group.ledgerThrottleReasonLocked(key, key, false, false, now))
+		group.noteSwitchLocked(key, key, "alpha", now)
 		now = now.Add(vaneSwitchThrottle + time.Second)
 	}
-	require.Equal(t, "target-budget", group.ledgerThrottleReasonLocked(key, false, now))
+	require.Equal(t, "target-budget", group.ledgerThrottleReasonLocked(key, key, false, false, now))
 }
 
 // Observe window: a fresh switch gets 60s to prove itself before it may be
@@ -985,9 +986,9 @@ func TestVaneSwitchObserveWindowBlocksImmediateReswitch(t *testing.T) {
 	now := clock.Now()
 	group.mu.Lock()
 	defer group.mu.Unlock()
-	group.noteSwitchLocked(key, "alpha", now)
-	require.Equal(t, "switch-observing", group.ledgerThrottleReasonLocked(key, false, now.Add(10*time.Second)))
-	require.Empty(t, group.ledgerThrottleReasonLocked(key, false, now.Add(vaneSwitchThrottle+time.Second)))
+	group.noteSwitchLocked(key, key, "alpha", now)
+	require.Equal(t, "switch-observing", group.ledgerThrottleReasonLocked(key, key, false, false, now.Add(10*time.Second)))
+	require.Empty(t, group.ledgerThrottleReasonLocked(key, key, false, false, now.Add(vaneSwitchThrottle+time.Second)))
 }
 
 // PHASE2: a non-flow must still carry a concrete state scope, else the
@@ -1018,7 +1019,7 @@ func TestVaneVerifyPenaltyCoolsSlowLanding(t *testing.T) {
 	now := clock.Now()
 
 	group.mu.Lock()
-	group.noteSwitchLocked(key, "beta", now)
+	group.noteSwitchLocked(key, key, "beta", now)
 	group.mu.Unlock()
 
 	// A node we did not land on must not be cooled by this target's landing.
@@ -1037,7 +1038,7 @@ func TestVaneVerifyPenaltyCoolsSlowLanding(t *testing.T) {
 	// Past the observe window the landing is no longer judged.
 	other := vaneFlowKey{target: "rr-verify2.example", port: 443}
 	group.mu.Lock()
-	group.noteSwitchLocked(other, "beta", now)
+	group.noteSwitchLocked(other, other, "beta", now)
 	group.mu.Unlock()
 	group.penalizeSlowLanding(other, "beta", now.Add(vaneSwitchThrottle+time.Second), "slow-landing", 0, 0)
 	group.mu.Lock()
@@ -1053,10 +1054,11 @@ func TestVanePruneDropsExpiredTargetScopedState(t *testing.T) {
 	key := vaneFlowKey{target: "rr-prune.example", port: 443}
 	stickyKey := vaneStickyKeyFor("rr-prune.example", 443)
 	group.mu.Lock()
-	group.ledger[key] = vaneSwitchLedger{windowFrom: now.Add(-2 * vaneSwitchBudgetWindow), lastSwitch: now.Add(-time.Hour), count: 3}
+	group.ledger[key] = vaneSwitchLedger{lastSwitch: now.Add(-time.Hour)}
+	group.budget[key] = vaneSwitchBudget{windowFrom: now.Add(-2 * vaneSwitchBudgetWindow), count: 3}
 	group.stickiness[stickyKey] = vaneStickyChoice{name: "alpha", expiresAt: now.Add(-time.Second)}
 	group.pruneFlowStateLocked(now)
-	_, hasSwitch := group.ledger[key]
+	_, hasSwitch := group.budget[key]
 	_, hasSticky := group.stickiness[stickyKey]
 	group.mu.Unlock()
 	require.False(t, hasSwitch, "expired target switch budget must be pruned")
@@ -1182,7 +1184,7 @@ func TestVaneSyntheticStallPreservesExistingLowWindowStreak(t *testing.T) {
 			}
 			flow.mu.Unlock()
 			group.mu.Lock()
-			group.noteSwitchLocked(flow.targetKey, flow.candidate, now)
+			group.noteSwitchLocked(flow.targetKey, budgetKeyForTarget(flow.target, flow.port), flow.candidate, now)
 			group.mu.Unlock()
 
 			flow.observe(vaneThroughputObservation{
@@ -1219,11 +1221,11 @@ func TestVaneStarvingFlowIgnoresSwitchThrottle(t *testing.T) {
 	now := clock.Now()
 
 	group.mu.Lock()
-	group.ledger[key] = vaneSwitchLedger{windowFrom: now, count: 1, lastSwitch: now}
+	group.ledger[key] = vaneSwitchLedger{lastSwitch: now}
 	group.mu.Unlock()
 
-	require.Equal(t, "switch-observing", group.ledgerThrottleReasonLocked(key, false, now.Add(10*time.Second)))
-	require.Empty(t, group.ledgerThrottleReasonLocked(key, true, now.Add(10*time.Second)),
+	require.Equal(t, "switch-observing", group.ledgerThrottleReasonLocked(key, key, false, false, now.Add(10*time.Second)))
+	require.Empty(t, group.ledgerThrottleReasonLocked(key, key, false, true, now.Add(10*time.Second)),
 		"a starving flow must not wait out the observation window")
 }
 

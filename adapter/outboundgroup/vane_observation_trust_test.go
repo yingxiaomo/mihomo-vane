@@ -553,7 +553,6 @@ func TestVaneSyntheticStallPenalizesLanding(t *testing.T) {
 
 	group.mu.Lock()
 	group.ledger[targetKey] = vaneSwitchLedger{
-		windowFrom: clock.Now(),
 		lastSwitch: clock.Now(),
 		verifyNode: candidate,
 		verifyAt:   clock.Now(),

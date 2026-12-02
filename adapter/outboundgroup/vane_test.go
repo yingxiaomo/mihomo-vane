@@ -1013,12 +1013,12 @@ func TestVaneDiagnosticsActiveBudgetsUsesConfiguredWindow(t *testing.T) {
 			group, _ := newVaneGroupForTest(clock, 10, time.Hour, newVaneTestProxy("alpha", true, true))
 			t.Cleanup(func() { _ = group.Close() })
 			group.flow.budgetWindow = tc.window
-			ledger := vaneSwitchLedger{count: 1}
+			budget := vaneSwitchBudget{count: 1}
 			if tc.age >= 0 {
-				ledger.windowFrom = clock.Now().Add(-tc.age)
+				budget.windowFrom = clock.Now().Add(-tc.age)
 			}
 			group.mu.Lock()
-			group.ledger[group.targetScopeKey("rr-budget.googlevideo.com", 443)] = ledger
+			group.budget[group.targetScopeKey("rr-budget.googlevideo.com", 443)] = budget
 			group.mu.Unlock()
 			require.Equal(t, tc.want, group.VaneDiagnostics().Runtime.ActiveBudgets)
 		})

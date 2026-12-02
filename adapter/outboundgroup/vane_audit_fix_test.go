@@ -23,7 +23,7 @@ func TestVaneGracedLowsDoNotPenalizeLanding(t *testing.T) {
 	key := group.targetScopeKey(flow.target, flow.port)
 	now := clock.Now()
 	group.mu.Lock()
-	group.ledger[key] = vaneSwitchLedger{verifyNode: flow.candidate, verifyAt: now, windowFrom: now, count: 1}
+	group.ledger[key] = vaneSwitchLedger{verifyNode: flow.candidate, verifyAt: now}
 	group.mu.Unlock()
 
 	fast := vaneThroughputObservation{BitsPerSecond: 6_000_000, TotalBytes: 8 * 1024 * 1024, Duration: 4 * time.Second, Age: 20 * time.Second}

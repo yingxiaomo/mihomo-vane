@@ -366,6 +366,7 @@ type Vane struct {
 	cooldowns         map[vaneCooldownKey]time.Time
 	hints             map[vaneFlowKey]vaneHint
 	ledger            map[vaneFlowKey]vaneSwitchLedger
+	budget            map[vaneFlowKey]vaneSwitchBudget
 	targetHandoffs    map[vaneTargetKey]vaneHandoffLease
 	targetPreferences map[vaneTargetKey]vaneTargetPreference
 	targetEvidence    map[vaneTargetEvidenceKey]vaneTargetEvidence
@@ -510,6 +511,7 @@ func newVaneWithClock(
 		cooldowns:         make(map[vaneCooldownKey]time.Time),
 		hints:             make(map[vaneFlowKey]vaneHint),
 		ledger:            make(map[vaneFlowKey]vaneSwitchLedger),
+		budget:            make(map[vaneFlowKey]vaneSwitchBudget),
 		targetHandoffs:    make(map[vaneTargetKey]vaneHandoffLease),
 		targetPreferences: make(map[vaneTargetKey]vaneTargetPreference),
 		targetEvidence:    make(map[vaneTargetEvidenceKey]vaneTargetEvidence),
@@ -953,11 +955,11 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.ActiveHints++
 		}
 	}
-	// SWITCH-LEDGER: one live record per target that has switched. The window
-	// is the configured one, the same test pruneFlowStateLocked applies.
+	// SWITCH-LEDGER: one live budget per host that has switched. The window is
+	// the configured one, the same pruneFlowStateLocked applies.
 	_, budgetWindow := a.ledgerBudgetLocked()
-	for _, ledger := range a.ledger {
-		if !ledger.windowFrom.IsZero() && now.Sub(ledger.windowFrom) < budgetWindow {
+	for _, budget := range a.budget {
+		if !budget.windowFrom.IsZero() && now.Sub(budget.windowFrom) < budgetWindow {
 			snapshot.Runtime.ActiveBudgets++
 		}
 	}

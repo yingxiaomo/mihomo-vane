@@ -629,7 +629,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	// §E: valve plans skip the observation window they are re-evaluating (no
 	// valve plan reaches the target commit today, but the flag rides the shared
 	// plan). LEDGER-BUDGET: the budget applies to every plan.
-	if reason := a.ledgerThrottleReasonLocked(plan.targetKey, plan.skipReconnectCooldown || plan.currentBPS < vaneStarvingBPS, now); reason != "" {
+	if reason := a.ledgerThrottleReasonLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.currentBPS < vaneStarvingBPS, plan.skipReconnectCooldown || plan.currentBPS < vaneStarvingBPS, now); reason != "" {
 		return reason
 	}
 	to := vaneMemberLease{name: plan.challenger, identity: plan.challengerIdentity, epoch: challengerState.epoch}
@@ -707,7 +707,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 		updatedAt: now,
 		token:     token,
 	}
-	a.noteSwitchLocked(plan.targetKey, plan.challenger, now)
+	a.noteSwitchLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.challenger, now)
 	return ""
 }
 

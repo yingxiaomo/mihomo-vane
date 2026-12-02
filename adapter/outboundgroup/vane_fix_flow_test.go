@@ -43,12 +43,11 @@ func fixFlowNodeLease(t *testing.T, group *Vane, proxy *vaneTestProxy) (string, 
 	return state.identity, state.epoch
 }
 
-func fixFlowFillBudget(group *Vane, key vaneFlowKey, now time.Time) {
+func fixFlowFillBudget(group *Vane, budgetKey vaneFlowKey, now time.Time) {
 	group.mu.Lock()
-	group.ledger[key] = vaneSwitchLedger{
+	group.budget[budgetKey] = vaneSwitchBudget{
 		windowFrom: now.Add(-time.Minute),
 		count:      group.flow.budgetMax,
-		lastSwitch: now.Add(-time.Minute),
 	}
 	group.mu.Unlock()
 }
@@ -101,7 +100,8 @@ func TestVaneFixFlowRetiredGroupDoesNotCoolSharedNode(t *testing.T) {
 					// previous penalty, so every round would write the cooldown.
 					now := base.Add(time.Duration(i) * (vaneVerifyPenaltyCooldown + time.Minute))
 					oldGroup.mu.Lock()
-					oldGroup.ledger[key] = vaneSwitchLedger{windowFrom: now, count: 1, lastSwitch: now, verifyNode: alpha.Name(), verifyAt: now}
+					oldGroup.ledger[key] = vaneSwitchLedger{lastSwitch: now, verifyNode: alpha.Name(), verifyAt: now}
+					oldGroup.budget[key] = vaneSwitchBudget{windowFrom: now, count: 1}
 					oldGroup.mu.Unlock()
 					oldGroup.penalizeSlowLanding(key, alpha.Name(), now, "slow-landing", 1_000_000, vaneVerifyPenaltyLowWindows)
 					oldGroup.settleTargetHandoff(&vaneHandoffToken{
@@ -129,8 +129,9 @@ func TestVaneFixFlowRetiredGroupDoesNotCoolSharedNode(t *testing.T) {
 			require.Zero(t, switchAway)
 			oldGroup.mu.Lock()
 			oldLedger := oldGroup.ledger[key]
+			oldBudget := oldGroup.budget[key]
 			oldGroup.mu.Unlock()
-			require.NotZero(t, oldLedger.count, "a retired group's settlement must not touch its ledger either")
+			require.NotZero(t, oldBudget.count, "a retired group's settlement must not touch its budget either")
 			require.False(t, oldLedger.lastSwitch.IsZero())
 		})
 	}
@@ -148,7 +149,7 @@ func TestVaneFixFlowSkipCooldownStillHonorsBudget(t *testing.T) {
 
 		// The observation window alone is still lifted by the exemption.
 		group.mu.Lock()
-		group.ledger[key] = vaneSwitchLedger{windowFrom: clock.Now(), count: 1, lastSwitch: clock.Now()}
+		group.ledger[key] = vaneSwitchLedger{lastSwitch: clock.Now()}
 		group.mu.Unlock()
 		_, reason := group.prepareReconnectForNodeDetailedSkipCooldown(key, host, 443, alpha.Name(), identity, epoch, 1_600_000, false)
 		require.Equal(t, "switch-observing", reason)
@@ -156,7 +157,9 @@ func TestVaneFixFlowSkipCooldownStillHonorsBudget(t *testing.T) {
 		require.Empty(t, reason, "a starving or valve plan skips the observation window")
 		require.Equal(t, beta.Name(), plan.challenger)
 
-		fixFlowFillBudget(group, key, clock.Now())
+		group.mu.Lock()
+		group.budget[budgetKeyForTarget(host, 443)] = vaneSwitchBudget{windowFrom: clock.Now().Add(-time.Minute), count: group.flow.budgetMax + vaneSwitchBudgetStarvingExtra}
+		group.mu.Unlock()
 		for _, skip := range []bool{false, true} {
 			_, reason = group.prepareReconnectForNodeDetailedSkipCooldown(key, host, 443, alpha.Name(), identity, epoch, 1, skip)
 			require.Equal(t, "target-budget", reason, "skip=%v must not bypass the budget", skip)
@@ -172,19 +175,21 @@ func TestVaneFixFlowSkipCooldownStillHonorsBudget(t *testing.T) {
 		require.Empty(t, reason)
 		require.True(t, plan.skipReconnectCooldown)
 
-		fixFlowFillBudget(group, key, clock.Now())
+		group.mu.Lock()
+		group.budget[budgetKeyForTarget("rr1.googlevideo.com", 443)] = vaneSwitchBudget{windowFrom: clock.Now().Add(-time.Minute), count: group.flow.budgetMax + vaneSwitchBudgetStarvingExtra}
+		group.mu.Unlock()
 		require.Equal(t, "target-budget", group.commitReconnectDetailed(plan))
 		group.mu.Lock()
-		ledger := group.ledger[key]
+		budget := group.budget[budgetKeyForTarget(plan.target, plan.port)]
 		group.mu.Unlock()
-		require.Equal(t, group.flow.budgetMax, ledger.count, "a rejected commit must not consume budget past the limit")
+		require.Equal(t, group.flow.budgetMax+vaneSwitchBudgetStarvingExtra, budget.count, "a rejected commit must not consume budget past the limit")
 	})
 
 	t.Run("target commit", func(t *testing.T) {
 		group, clock, _, beta, metadata := newTargetGroupForTest(t)
 		plan := prepareTargetHandoffForTest(t, group, metadata, beta)
 		plan.skipReconnectCooldown = true
-		fixFlowFillBudget(group, plan.targetKey, clock.Now())
+		fixFlowFillBudget(group, budgetKeyForTarget(plan.target, plan.port), clock.Now())
 		require.Equal(t, "target-budget", group.commitTargetHandoff(plan))
 	})
 }
@@ -201,11 +206,9 @@ func TestVaneFixFlowNoGainKeepsBudgetCount(t *testing.T) {
 	require.Empty(t, reason)
 	require.Empty(t, group.commitReconnectDetailed(plan))
 
-	// The target has spent its whole budget in this window.
+	// The target host has spent its whole budget in this window.
 	group.mu.Lock()
-	ledger := group.ledger[key]
-	ledger.count = group.flow.budgetMax
-	group.ledger[key] = ledger
+	group.budget[budgetKeyForTarget(plan.target, plan.port)] = vaneSwitchBudget{windowFrom: clock.Now(), count: group.flow.budgetMax}
 	group.mu.Unlock()
 
 	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
@@ -218,11 +221,11 @@ func TestVaneFixFlowNoGainKeepsBudgetCount(t *testing.T) {
 	now := clock.Now()
 	group.mu.Lock()
 	group.pruneFlowStateLocked(now)
-	after, present := group.ledger[key]
-	throttle := group.ledgerThrottleReasonLocked(key, false, now)
+	after := group.ledger[key]
+	afterBudget := group.budget[budgetKeyForTarget(plan.target, plan.port)]
+	throttle := group.ledgerThrottleReasonLocked(key, budgetKeyForTarget(plan.target, plan.port), false, false, now)
 	group.mu.Unlock()
-	require.True(t, present, "no-gain must keep the ledger record")
-	require.Equal(t, group.flow.budgetMax, after.count)
+	require.Equal(t, group.flow.budgetMax, afterBudget.count, "no-gain must keep the switch budget count")
 	require.True(t, after.lastSwitch.IsZero(), "no-gain lifts the observation window")
 	require.Empty(t, after.verifyNode, "the no-gain landing is already judged; its verify marker goes")
 	require.Equal(t, "target-budget", throttle, "the spent budget still applies after no-gain")

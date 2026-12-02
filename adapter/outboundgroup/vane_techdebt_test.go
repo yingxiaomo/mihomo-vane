@@ -245,9 +245,10 @@ func TestVaneNoGainReleasesReconnectCooldown(t *testing.T) {
 	// NO-GAIN-BUDGET: no-gain lifts only the observation window; the budget
 	// count survives so repeated no-gain landings cannot reset the budget.
 	ledger, ledgerPresent := group.ledger[metadataKey]
-	require.True(t, ledgerPresent, "no-gain keeps the ledger record for the budget")
+	budget := group.budget[budgetKeyForTarget(plan.target, plan.port)]
+	require.True(t, ledgerPresent, "no-gain keeps the ledger record")
 	require.True(t, ledger.lastSwitch.IsZero(), "no-gain must lift the observation window for this target")
-	require.Equal(t, 1, ledger.count, "no-gain must keep the switch budget count")
+	require.Equal(t, 1, budget.count, "no-gain must keep the switch budget count")
 	cooled := group.nodeCoolingLocked(beta.Name(), clock.Now())
 	group.mu.Unlock()
 	require.True(t, cooled, "the slow cooldown on the no-gain candidate stays")
@@ -834,7 +835,7 @@ func TestVaneLearningRegistryEvictingVictimNotHandedOut(t *testing.T) {
 func TestVaneStarvedFlowBypassesReconnectCooldown(t *testing.T) {
 	group, clock, flow := newVaneObservationRig(t, vaneSwitchLive)
 	group.mu.Lock()
-	group.noteSwitchLocked(flow.targetKey, flow.candidate, clock.Now())
+	group.noteSwitchLocked(flow.targetKey, budgetKeyForTarget(flow.target, flow.port), flow.candidate, clock.Now())
 	group.mu.Unlock()
 
 	// Credit stays above the guard: the streak reaches the line, and the armed

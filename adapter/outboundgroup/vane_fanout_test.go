@@ -103,10 +103,12 @@ func TestVaneNodeCooldownDoesNotFreezeTheTarget(t *testing.T) {
 		"the node cooldown expires on its own")
 
 	group.mu.Lock()
-	group.ledger[key] = vaneSwitchLedger{windowFrom: now, count: vaneSwitchBudgetMax, lastSwitch: now.Add(-vaneSwitchThrottle)}
-	reason := group.ledgerThrottleReasonLocked(key, false, now)
+	group.budget[budgetKeyForTarget(metadata.Host, metadata.DstPort)] = vaneSwitchBudget{windowFrom: now, count: vaneSwitchBudgetMax}
+	spent := group.ledgerThrottleReasonLocked(key, budgetKeyForTarget(metadata.Host, metadata.DstPort), false, false, now)
+	sibling := group.ledgerThrottleReasonLocked(key, budgetKeyForTarget("sibling.googlevideo.com", metadata.DstPort), false, false, now)
 	group.mu.Unlock()
-	require.Equal(t, "target-budget", reason, "the budget is shared by every node behind the target")
+	require.Equal(t, "target-budget", spent, "a host that spent its quota is braked")
+	require.Empty(t, sibling, "the quota is per host: a sibling shard keeps its own budget")
 }
 
 // PROBE-GAP-01: a race probe that reads far above a node's real throughput
