@@ -48,6 +48,7 @@ func configureVaneSwitchForTest(t *testing.T, group *Vane, mode vaneSwitchMode) 
 	config, err := newVaneRacingConfig(VaneOption{Vane: &enabled})
 	require.NoError(t, err)
 	group.racing = config
+	group.racing.preflight = nil
 	group.switchMode = mode
 }
 

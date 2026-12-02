@@ -50,6 +50,13 @@ const (
 	// nodes whose handshake was quick. The bytes still count toward the cap;
 	// only the measured window starts after the warmup.
 	vaneRacingProbeWarmup = int64(1024 * 1024)
+	// STAGED-PROBE: a wider, cheap preflight pool. Dial+TLS plus a bounded
+	// Range request tells "reachable and starting fast" for a few hundred KB,
+	// so a dead or slow-handshake candidate never reaches the full probe.
+	vaneRacingPreflightCandidates = 8
+	vaneRacingPreflightRangeBytes = int64(256 * 1024)
+	vaneRacingPreflightTimeout    = 4 * time.Second
+	vaneRacingPreflightMinBPS     = float64(2_000_000)
 )
 
 type vaneSwitchMode uint8
@@ -84,9 +91,21 @@ type vaneRacingConfig struct {
 	url             *url.URL
 	budgetBytesHour int64
 	probe           vaneProbeFunc
+	preflight       vanePreflightFunc
 }
 
 type vaneProbeFunc func(context.Context, C.Proxy, *url.URL, int64) vaneProbeResult
+
+// vanePreflightFunc is the cheap half of a probe: dial, TLS, and a bounded
+// Range request. It exists so a wide candidate pool can be filtered before the
+// full download probe spends its bytes.
+type vanePreflightFunc func(context.Context, C.Proxy, *url.URL) vanePreflightResult
+
+type vanePreflightResult struct {
+	ok     bool
+	reason string
+	bytes  int64
+}
 
 type vaneCapabilityRecord struct {
 	lowerBoundBPS float64
@@ -187,6 +206,7 @@ func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 	}
 	config.url = parsed
 	config.probe = probeVaneCapability
+	config.preflight = preflightVaneCandidate
 	return config, nil
 }
 
@@ -384,6 +404,11 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		}
 	}
 
+	candidates = a.preflightRaceCandidates(ctx, candidates)
+	if len(candidates) == 0 {
+		a.recordRaceNoWinner(request, "preflight-failed", taskID)
+		return
+	}
 	probeCandidates := a.selectRaceProbeCandidates(request.targetKey, candidates, a.clock.Now())
 	if len(probeCandidates) == 0 {
 		a.recordRaceNoWinner(request, "cached-below-required", taskID)
@@ -772,13 +797,25 @@ func (a *Vane) validateRaceWinner(request vaneRaceRequest, member vaneMemberLeas
 func (a *Vane) reserveRaceBudget(count int, now time.Time) []int64 {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
-	return a.reserveRaceBudgetLocked(count, now)
+	return a.reserveRaceBudgetBytesLocked(count, vaneRacingProbeByteCap, now)
+}
+
+// reserveRaceBudgetBytes reserves count reservations of per bytes each. The
+// preflight stage uses a much smaller reservation than a full probe.
+func (a *Vane) reserveRaceBudgetBytes(count int, per int64, now time.Time) []int64 {
+	a.racingRuntime.mu.Lock()
+	defer a.racingRuntime.mu.Unlock()
+	return a.reserveRaceBudgetBytesLocked(count, per, now)
 }
 
 // reserveRaceBudgetLocked is reserveRaceBudget for callers already holding
 // racingRuntime.mu.
 func (a *Vane) reserveRaceBudgetLocked(count int, now time.Time) []int64 {
-	if count <= 0 {
+	return a.reserveRaceBudgetBytesLocked(count, vaneRacingProbeByteCap, now)
+}
+
+func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time) []int64 {
+	if count <= 0 || per <= 0 {
 		return nil
 	}
 	budget := &a.racingRuntime.budget
@@ -788,7 +825,7 @@ func (a *Vane) reserveRaceBudgetLocked(count int, now time.Time) []int64 {
 	available := a.racing.budgetBytesHour - budget.used - budget.reserved
 	limits := make([]int64, 0, count)
 	for len(limits) < count && available >= vaneRacingMinimumReservation {
-		limit := vaneRacingProbeByteCap
+		limit := per
 		if available < limit {
 			limit = available
 		}
@@ -797,6 +834,47 @@ func (a *Vane) reserveRaceBudgetLocked(count int, now time.Time) []int64 {
 		available -= limit
 	}
 	return limits
+}
+
+// preflightRaceCandidates filters a wider candidate pool with the cheap
+// handshake+Range preflight, so the full probe only runs on nodes that proved
+// they can start a download. Each preflight reserves its own tiny slice of the
+// racing budget and settles with the bytes it actually read.
+func (a *Vane) preflightRaceCandidates(ctx context.Context, candidates []vaneRaceCandidate) []vaneRaceCandidate {
+	preflight := a.racing.preflight
+	if preflight == nil || len(candidates) == 0 {
+		return candidates
+	}
+	pool := candidates
+	if len(pool) > vaneRacingPreflightCandidates {
+		pool = pool[:vaneRacingPreflightCandidates]
+	}
+	limits := a.reserveRaceBudgetBytes(len(pool), vaneRacingPreflightRangeBytes, a.clock.Now())
+	if len(limits) == 0 {
+		return candidates
+	}
+	pool = pool[:len(limits)]
+	type outcome struct {
+		candidate vaneRaceCandidate
+		ok        bool
+	}
+	outcomes := make(chan outcome, len(pool))
+	for index, candidate := range pool {
+		limit := limits[index]
+		go func(c vaneRaceCandidate, limit int64) {
+			result := preflight(ctx, c.proxy, a.racing.url)
+			a.settleRaceBudget(limit, result.bytes)
+			outcomes <- outcome{candidate: c, ok: result.ok}
+		}(candidate, limit)
+	}
+	passed := make([]vaneRaceCandidate, 0, len(pool))
+	for range pool {
+		out := <-outcomes
+		if out.ok {
+			passed = append(passed, out.candidate)
+		}
+	}
+	return passed
 }
 
 func (a *Vane) settleRaceBudget(reserved, actual int64) {
@@ -918,6 +996,80 @@ func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.D
 	}
 	duration := vaneProbeBoundDuration(window)
 	return 8 * float64(total-warmupTotal) / duration.Seconds(), duration
+}
+
+// preflightVaneCandidate does the cheap half of a probe: dial, TLS handshake,
+// then one bounded Range request. A dead node, a slow handshake, or a node
+// whose download path returns no bytes is rejected here for a few hundred KB,
+// instead of paying the full probe byte cap to learn the same thing.
+func preflightVaneCandidate(ctx context.Context, proxy C.Proxy, endpoint *url.URL) vanePreflightResult {
+	if proxy == nil || endpoint == nil || endpoint.Scheme != "https" {
+		return vanePreflightResult{reason: "invalid-request"}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, vaneRacingPreflightTimeout)
+	defer cancel()
+	port := uint16(443)
+	if rawPort := endpoint.Port(); rawPort != "" {
+		parsed, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil || parsed == 0 {
+			return vanePreflightResult{reason: "invalid-port"}
+		}
+		port = uint16(parsed)
+	}
+	metadata := &C.Metadata{NetWork: C.TCP, Type: C.INNER}
+	if err := metadata.SetRemoteAddress(net.JoinHostPort(endpoint.Hostname(), strconv.Itoa(int(port)))); err != nil {
+		return vanePreflightResult{reason: "invalid-address"}
+	}
+	conn, err := proxy.DialContext(probeCtx, metadata)
+	if err != nil {
+		return vanePreflightResult{reason: "dial-error"}
+	}
+	if conn == nil {
+		return vanePreflightResult{reason: "nil-connection"}
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(vaneRacingPreflightTimeout))
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName: endpoint.Hostname(),
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
+		return vanePreflightResult{reason: "tls-error"}
+	}
+	if negotiated := tlsConn.ConnectionState().NegotiatedProtocol; negotiated != "" && negotiated != "http/1.1" {
+		return vanePreflightResult{reason: "alpn-mismatch"}
+	}
+	request, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return vanePreflightResult{reason: "request-error"}
+	}
+	request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", vaneRacingPreflightRangeBytes-1))
+	request.Header.Set("Accept-Encoding", "identity")
+	request.Header.Set("User-Agent", "mihomo-vane-racing/1")
+	request.Close = true
+	started := time.Now()
+	if err := request.Write(tlsConn); err != nil {
+		return vanePreflightResult{reason: "write-error"}
+	}
+	response, err := http.ReadResponse(bufio.NewReader(tlsConn), request)
+	if err != nil {
+		return vanePreflightResult{reason: "response-error"}
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return vanePreflightResult{reason: "non-2xx"}
+	}
+	read, _ := io.CopyN(io.Discard, response.Body, vaneRacingPreflightRangeBytes)
+	elapsed := time.Since(started)
+	if read <= 0 {
+		return vanePreflightResult{reason: "empty-body"}
+	}
+	bps := 8 * float64(read) / vaneProbeBoundDuration(elapsed).Seconds()
+	if bps < vaneRacingPreflightMinBPS {
+		return vanePreflightResult{reason: "slow-start", bytes: read}
+	}
+	return vanePreflightResult{ok: true, reason: "range", bytes: read}
 }
 
 func probeVaneCapability(ctx context.Context, proxy C.Proxy, endpoint *url.URL, byteLimit int64) vaneProbeResult {

@@ -160,6 +160,9 @@ func newVaneGroupForTest(clock vaneClock, maxStates int, stateTTL time.Duration,
 		clock,
 	)
 	installVaneEventRecorder(group)
+	// Tests drive racing through injected probes; the production preflight
+	// would dial the public speed-test URL from a fake candidate.
+	group.racing.preflight = nil
 	return group, provider
 }
 
