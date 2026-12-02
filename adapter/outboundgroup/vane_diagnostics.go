@@ -248,10 +248,10 @@ func vaneLogLine(record vaneDiagnosticRecord) string {
 		fields = append(fields, "lowWindows="+strconv.Itoa(record.lowWindows))
 	}
 	if record.scoreMicros > 0 {
-		fields = append(fields, "score="+strconv.FormatFloat(float64(record.scoreMicros)/1_000_000, 'f', 4, 64))
+		fields = append(fields, "score="+strconv.FormatFloat(float64(record.scoreMicros)/1_000_000, 'f', 2, 64))
 	}
 	if record.bestMicros > 0 {
-		fields = append(fields, "best="+strconv.FormatFloat(float64(record.bestMicros)/1_000_000, 'f', 4, 64))
+		fields = append(fields, "best="+strconv.FormatFloat(float64(record.bestMicros)/1_000_000, 'f', 2, 64))
 	}
 	if record.scoreParts != "" {
 		fields = append(fields, "parts="+record.scoreParts)

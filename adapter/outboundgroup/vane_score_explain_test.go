@@ -26,11 +26,16 @@ func TestVaneScorePartsExplain(t *testing.T) {
 		duration:   vaneMetricEstimate{value: 60, confidence: 1, valid: true},
 	}
 	{
-		parts := scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot)
+		cfg := vaneScoringFlat()
+		parts := scoreVaneMetricsPartsWith(cfg, snapshot)
 		require.Equal(t, scoreVaneMetricsFlat(snapshot), parts.total)
-		sum := parts.throughput + parts.latency + parts.loss + parts.failure +
-			parts.response + parts.jitter + parts.connect + parts.success +
-			parts.maxRate + parts.duration + parts.downloadTotal
+		// Dimension fields are 0-10 rates; the total is their weighted sum.
+		sum := cfg.throughputWeight*parts.throughput + cfg.latencyWeight*parts.latency +
+			cfg.lossWeight*parts.loss + cfg.failureWeight*parts.failure +
+			cfg.responseWeight*parts.response + cfg.jitterWeight*parts.jitter +
+			cfg.connectWeight*parts.connect + cfg.successWeight*parts.success +
+			cfg.maxRateWeight*parts.maxRate + cfg.durationWeight*parts.duration +
+			cfg.downloadTotalWeight*parts.downloadTotal
 		require.InDelta(t, float64(parts.total)/1_000_000, sum, 1e-6)
 	}
 	line := scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot).explain()
@@ -45,12 +50,12 @@ func TestVanePickScoredLogLine(t *testing.T) {
 	line := vaneLogLine(vaneDiagnosticRecord{
 		kind: "pick-scored", target: "rr1---sn-x.googlevideo.com", port: 443,
 		to: "node-a", transport: "tcp",
-		scoreMicros: 712345, bestMicros: 800000,
-		scoreParts: "tp=0.24 rtt=0.18 loss=0.00 fail=0.00 resp=0.03 jit=0.01 conn=0.02 succ=0.03 peak=0.02 dur=0.01 vol=0.01",
+		scoreMicros: 7_123_450, bestMicros: 8_000_000,
+		scoreParts: "tp=2.4 rtt=1.8 loss=0.0 fail=0.0 resp=0.3 jit=0.1 conn=0.2 succ=0.3 peak=0.2 dur=0.1 vol=0.1",
 	})
 	for _, want := range []string{
-		"kind=pick-scored", "to=node-a", "score=0.7123", "best=0.8000",
-		"parts=tp=0.24", "vol=0.01",
+		"kind=pick-scored", "to=node-a", "score=7.12", "best=8.00",
+		"parts=tp=2.4", "vol=0.1",
 	} {
 		require.Contains(t, line, want)
 	}
@@ -111,9 +116,9 @@ func TestVaneScoreExplainMarksMissingThroughput(t *testing.T) {
 		throughput: vaneMetricEstimate{value: 50_000_000, confidence: 1, valid: true},
 	})
 	require.False(t, measured.throughputMissing)
-	require.Contains(t, measured.explain(), "tp=0.00 ")
+	require.Contains(t, measured.explain(), "tp=10.0 ")
 
 	missing := scoreVaneMetricsPartsWith(vaneScoringFlat(), vaneMetricsSnapshot{})
 	require.True(t, missing.throughputMissing)
-	require.Contains(t, missing.explain(), "tp=0.18*")
+	require.Contains(t, missing.explain(), "tp=4.0*")
 }

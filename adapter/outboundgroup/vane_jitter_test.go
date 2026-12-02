@@ -92,7 +92,7 @@ func TestVaneJitterScoring(t *testing.T) {
 		require.InDelta(t, math.Log(10.0/3)/math.Log(100.0/3), vaneJitterCost(10, 3, 100), 1e-12)
 	})
 
-	t.Run("JITTER-07 jitter raises score monotonically", func(t *testing.T) {
+	t.Run("JITTER-07 jitter lowers the score monotonically", func(t *testing.T) {
 		base := vaneMetricsSnapshot{
 			failure:    vaneMetricEstimate{confidence: 1, valid: true},
 			connect:    vaneMetricEstimate{value: math.Log(20), confidence: 1, valid: true},
@@ -102,7 +102,7 @@ func TestVaneJitterScoring(t *testing.T) {
 		low, high := base, base
 		low.jitter = vaneMetricEstimate{value: 3, confidence: 1, valid: true}
 		high.jitter = vaneMetricEstimate{value: 30, confidence: 1, valid: true}
-		require.Less(t, scoreVaneMetricsFlat(low), scoreVaneMetricsFlat(high))
+		require.Greater(t, scoreVaneMetricsFlat(low), scoreVaneMetricsFlat(high))
 	})
 
 	t.Run("JITTER-08 equal mean stable connection ranks ahead", func(t *testing.T) {

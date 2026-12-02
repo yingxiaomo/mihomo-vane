@@ -24,7 +24,8 @@ import (
 )
 
 const (
-	vaneDefaultSwitchMargin  = 0.05
+	// 10-point scale: 0.5 here equals the old 0.05 cost margin.
+	vaneDefaultSwitchMargin  = 0.5
 	vaneDefaultCooldown      = 30 * time.Second
 	vaneDefaultStateTTL      = 24 * time.Hour
 	vaneDefaultMaxStates     = 1024
@@ -334,7 +335,7 @@ type Vane struct {
 	expectedStatus     string
 	rules              []vaneFamilyRule
 	hashRules          []vaneFamilyRule
-	switchMargin       int64
+	switchMargin       int64 // 10-point scale micro-units (2_000_000 == 2.0).
 	targetCooldown     time.Duration
 	stateTTL           time.Duration
 	maxStates          int
@@ -410,8 +411,8 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 	if switchMargin == 0 {
 		switchMargin = vaneDefaultSwitchMargin
 	}
-	if switchMargin < 0 || switchMargin > 1 || math.IsNaN(switchMargin) {
-		return nil, fmt.Errorf("switch-margin must be between 0 and 1")
+	if switchMargin < 0 || switchMargin > 10 || math.IsNaN(switchMargin) {
+		return nil, fmt.Errorf("switch-margin must be between 0 and 10")
 	}
 
 	targetCooldown, err := vaneDurationOption("target-cooldown", vaneOption.TargetCooldown, vaneDefaultCooldown)
@@ -1415,11 +1416,11 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			if candidate.name == stickyName && !candidate.cooldownUntil.After(now) &&
 				(stickyIdentity == "" || candidate.identity == stickyIdentity) {
 				// STICKY-SCORE: holding the host must not cost throughput. When
-				// the sticky node has fallen behind the best candidate by more
-				// than the margin, this pick follows the fastest node instead —
+				// the sticky node scores below the best candidate by more than
+				// the margin, this pick follows the fastest node instead —
 				// "last successful" alone would let a slow-but-alive node keep
 				// the stream indefinitely.
-				if candidate.scoreMicros-ranked[0].scoreMicros <= a.switchMargin {
+				if ranked[0].scoreMicros-candidate.scoreMicros <= a.switchMargin {
 					chosen = candidate
 				}
 				break

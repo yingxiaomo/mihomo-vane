@@ -689,7 +689,7 @@ type vaneScoringConfig struct {
 	durationBadSeconds  float64
 }
 
-// normalized keeps the ten weights summing to 1.0 while preserving their
+// normalized keeps the eleven weights summing to 1.0 while preserving their
 // relative sizes, so adding dimensions never inflates a score.
 func (c vaneScoringConfig) normalized() vaneScoringConfig {
 	total := c.failureWeight + c.connectWeight + c.responseWeight + c.throughputWeight + c.jitterWeight +
@@ -758,30 +758,33 @@ func vaneScoringFlat() vaneScoringConfig {
 }
 
 // scoreVaneMetricsFlat scores a snapshot with the single flat weight table.
+// The result is a 0-10 rate in micro-units: 10_000_000 is full marks.
 func scoreVaneMetricsFlat(snapshot vaneMetricsSnapshot) int64 {
 	return scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot).total
 }
 
-// vaneScoreParts keeps each dimension's weighted contribution so a pick can be
-// explained in the log; total is the only thing ranking compares.
+// vaneScoreParts keeps each dimension's 0-10 rate so a pick can be explained in
+// the log; total is the only thing ranking compares. Dimension fields are the
+// unweighted rate on a 0-10 scale (10 = best); total is the weighted sum in
+// micro-units of that scale: 10_000_000 = full marks.
 type vaneScoreParts struct {
 	total                                                         int64
 	throughput, latency, loss, failure, response, jitter, connect float64
 	success, maxRate, duration, downloadTotal                     float64
-	// throughputMissing marks that the throughput contribution is the neutral
+	// throughputMissing marks that the throughput rate came from the neutral
 	// missingCost fallback rather than a measured sample; explain() suffixes it
 	// with '*' so a log reader can tell "no sample" from "measured slow/fast".
 	throughputMissing bool
 }
 
-// explain renders the contributions in the scoring order, values in [0,1].
+// explain renders the dimension rates in the scoring order, values in [0,10].
 func (p vaneScoreParts) explain() string {
-	tp := fmt.Sprintf("%.2f", p.throughput)
+	tp := fmt.Sprintf("%.1f", p.throughput)
 	if p.throughputMissing {
 		tp += "*"
 	}
 	return fmt.Sprintf(
-		"tp=%s rtt=%.2f loss=%.2f fail=%.2f resp=%.2f jit=%.2f conn=%.2f succ=%.2f peak=%.2f dur=%.2f vol=%.2f",
+		"tp=%s rtt=%.1f loss=%.1f fail=%.1f resp=%.1f jit=%.1f conn=%.1f succ=%.1f peak=%.1f dur=%.1f vol=%.1f",
 		tp, p.latency, p.loss, p.failure, p.response, p.jitter,
 		p.connect, p.success, p.maxRate, p.duration, p.downloadTotal,
 	)
@@ -820,24 +823,29 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	})
 	downloadTotal := vaneMetricCost(snapshot.downloadTotal, vaneMetricDownloadTotal, vaneDownloadTotalCost)
 
+	// Every cost is in [0,1] with 0 best. The public score flips that to a
+	// 0-10 rate, so 10 is best and ranking sorts descending.
 	parts := vaneScoreParts{
-		throughput:        config.throughputWeight * throughput,
+		throughput:        10 * (1 - throughput),
 		throughputMissing: throughputMissing,
-		latency:           config.latencyWeight * latency,
-		loss:              config.lossWeight * loss,
-		failure:           config.failureWeight * failure,
-		response:          config.responseWeight * response,
-		jitter:            config.jitterWeight * jitter,
-		connect:           config.connectWeight * connect,
-		success:           config.successWeight * success,
-		maxRate:           config.maxRateWeight * maxRate,
-		duration:          config.durationWeight * duration,
-		downloadTotal:     config.downloadTotalWeight * downloadTotal,
+		latency:           10 * (1 - latency),
+		loss:              10 * (1 - loss),
+		failure:           10 * (1 - failure),
+		response:          10 * (1 - response),
+		jitter:            10 * (1 - jitter),
+		connect:           10 * (1 - connect),
+		success:           10 * (1 - success),
+		maxRate:           10 * (1 - maxRate),
+		duration:          10 * (1 - duration),
+		downloadTotal:     10 * (1 - downloadTotal),
 	}
-	score := parts.failure + parts.connect + parts.response + parts.throughput +
-		parts.jitter + parts.loss + parts.latency + parts.success + parts.maxRate +
-		parts.duration + parts.downloadTotal
-	parts.total = int64(math.Round(vaneClamp(score, 0, 1) * 1_000_000))
+	score := config.failureWeight*parts.failure + config.connectWeight*parts.connect +
+		config.responseWeight*parts.response + config.throughputWeight*parts.throughput +
+		config.jitterWeight*parts.jitter + config.lossWeight*parts.loss +
+		config.latencyWeight*parts.latency + config.successWeight*parts.success +
+		config.maxRateWeight*parts.maxRate + config.durationWeight*parts.duration +
+		config.downloadTotalWeight*parts.downloadTotal
+	parts.total = int64(math.Round(vaneClamp(score, 0, 10) * 1_000_000))
 	return parts
 }
 func vaneMetricCost(estimate vaneMetricEstimate, kind vaneMetricKind, observed func(float64) float64) float64 {
@@ -901,10 +909,11 @@ type vaneCandidateScore struct {
 }
 
 func compareVaneCandidateScores(left, right vaneCandidateScore) int {
-	if left.scoreMicros < right.scoreMicros {
+	// Scores are a 0-10 rate: higher wins, so the sort order is descending.
+	if left.scoreMicros > right.scoreMicros {
 		return -1
 	}
-	if left.scoreMicros > right.scoreMicros {
+	if left.scoreMicros < right.scoreMicros {
 		return 1
 	}
 	// SWITCH-SCORE: equal scores are common when most candidates have no

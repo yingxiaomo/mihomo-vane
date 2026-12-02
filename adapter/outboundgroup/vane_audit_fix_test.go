@@ -264,7 +264,7 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 			require.Equal(t, parts.total, scored[0].scoreMicros, "the pick must score throughput in log(bit/s), not raw bit/s")
 			require.Equal(t, parts.explain(), scored[0].scoreParts)
 			if test.wantCap {
-				require.Greater(t, parts.throughput, 0.0, "a sub-20M probe must not receive the maximum-throughput score")
+				require.Less(t, parts.throughput, 10.0, "a sub-20M probe must not receive the maximum-throughput score")
 			}
 
 			group.mu.Lock()

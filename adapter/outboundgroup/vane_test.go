@@ -169,7 +169,7 @@ func TestNewVaneOptions(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		group, err := NewVane(GroupCommonOption{Name: "vane"}, VaneOption{}, fallback, nil)
 		require.NoError(t, err)
-		require.Equal(t, int64(50_000), group.switchMargin)
+		require.Equal(t, int64(500_000), group.switchMargin)
 		require.Equal(t, vaneDefaultCooldown, group.targetCooldown)
 		require.Equal(t, vaneDefaultStateTTL, group.stateTTL)
 		require.Equal(t, vaneDefaultMaxStates, group.maxStates)
@@ -187,7 +187,7 @@ func TestNewVaneOptions(t *testing.T) {
 
 	t.Run("valid boundaries", func(t *testing.T) {
 		group, err := NewVane(GroupCommonOption{Name: "vane"}, VaneOption{
-			SwitchMargin:        1,
+			SwitchMargin:        10,
 			TargetCooldown:      vaneMaximumConfigSeconds,
 			StateTTL:            vaneMaximumConfigSeconds,
 			MaxStates:           1,
@@ -195,7 +195,7 @@ func TestNewVaneOptions(t *testing.T) {
 			ExplorationInterval: vaneMaximumExplorationInterval,
 		}, fallback, nil)
 		require.NoError(t, err)
-		require.Equal(t, int64(1_000_000), group.switchMargin)
+		require.Equal(t, int64(10_000_000), group.switchMargin)
 		require.Equal(t, time.Duration(vaneMaximumConfigSeconds)*time.Second, group.targetCooldown)
 		require.Equal(t, time.Duration(vaneMaximumConfigSeconds)*time.Second, group.stateTTL)
 		require.Equal(t, 1, group.maxStates)
@@ -207,7 +207,7 @@ func TestNewVaneOptions(t *testing.T) {
 		option VaneOption
 	}{
 		{"negative switch margin", VaneOption{SwitchMargin: -0.01}},
-		{"switch margin above one", VaneOption{SwitchMargin: 1.01}},
+		{"switch margin above ten", VaneOption{SwitchMargin: 10.01}},
 		{"negative target cooldown", VaneOption{TargetCooldown: -1}},
 		{"target cooldown too large", VaneOption{TargetCooldown: vaneMaximumConfigSeconds + 1}},
 		{"negative state ttl", VaneOption{StateTTL: -1}},
@@ -301,7 +301,7 @@ func TestParseVaneProxyGroup(t *testing.T) {
 			"proxies":                  []string{"beta", "alpha"},
 			"families":                 []string{"DOMAIN-SUFFIX,video.example"},
 			"empty-fallback":           "fallback",
-			"switch-margin":            0.2,
+			"switch-margin":            2.0,
 			"target-cooldown":          9,
 			"state-ttl":                60,
 			"max-states":               7,
@@ -325,7 +325,7 @@ func TestParseVaneProxyGroup(t *testing.T) {
 		require.Equal(t, "fallback", group.EmptyFallback().Name())
 		require.Equal(t, []string{"beta", "alpha"}, proxyNames(group.Proxies()))
 		require.True(t, vaneFamilyMatches(&C.Metadata{Host: "cdn.video.example"}, group.rules))
-		require.Equal(t, int64(200_000), group.switchMargin)
+		require.Equal(t, int64(2_000_000), group.switchMargin)
 		require.Equal(t, 9*time.Second, group.targetCooldown)
 		require.Equal(t, time.Minute, group.stateTTL)
 		require.Equal(t, 7, group.maxStates)
@@ -422,7 +422,7 @@ func TestParseVaneProxyGroup(t *testing.T) {
 		value any
 	}{
 		{"negative switch margin", "switch-margin", -0.1},
-		{"switch margin above one", "switch-margin", 1.1},
+		{"switch margin above ten", "switch-margin", 10.1},
 		{"negative target cooldown", "target-cooldown", -1},
 		{"target cooldown too large", "target-cooldown", vaneMaximumConfigSeconds + 1},
 		{"negative state ttl", "state-ttl", -1},

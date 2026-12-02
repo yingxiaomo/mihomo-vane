@@ -1260,8 +1260,8 @@ func TestVaneSuccessfulServicePaysBackTheDebt(t *testing.T) {
 }
 
 func TestVaneSwitchAwayBreaksOnlyRealTies(t *testing.T) {
-	fast := vaneCandidateScore{name: "alpha", scoreMicros: 100, switchAway: 0}
-	slower := vaneCandidateScore{name: "beta", scoreMicros: 200, switchAway: 9}
+	fast := vaneCandidateScore{name: "alpha", scoreMicros: 200, switchAway: 0}
+	slower := vaneCandidateScore{name: "beta", scoreMicros: 100, switchAway: 9}
 	require.Less(t, compareVaneCandidateScores(fast, slower), 0, "the score decides first")
 
 	// Ties must be a total order. A neighbour-only grace window ranked a=3

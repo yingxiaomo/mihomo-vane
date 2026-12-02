@@ -2016,7 +2016,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		}
 		if left.knownGood {
 			if left.scoreMicros != right.scoreMicros {
-				return left.scoreMicros < right.scoreMicros
+				return left.scoreMicros > right.scoreMicros
 			}
 			if left.throughputBPS != right.throughputBPS {
 				return left.throughputBPS > right.throughputBPS

@@ -41,13 +41,13 @@ func TestVaneRenameBehaviorReplay(t *testing.T) {
 		clock.Advance(time.Second)
 	}
 	scores = append(scores, scoreVaneMetricsFlat(metrics.snapshot(clock.Now())))
-	// D batch weight table: connect is 0.08 of interactive and 0.04 of default,
-	// and this fixture varies only connect latency (900ms vs 20ms). That is a
-	// ~2.9% score difference, below the 5% strict margin, so the anchor is kept.
-	// The fixture now pins that "better connect alone does not justify a switch".
+	// Connect carries 0.05 of the ten-point score, and this fixture varies only
+	// connect latency (900ms vs 20ms). That is a ~3.7% score difference, below
+	// the 5% strict margin, so the anchor is kept. The fixture now pins that
+	// "better connect alone does not justify a switch".
 	require.Equal(t, []string{"alpha", "alpha", "alpha", "beta"}, choices)
 	// Absolute scores shift by the neutral profile blend; the ordering is the contract.
-	require.Equal(t, []int64{346625}, scores)
+	require.Equal(t, []int64{6_533_752}, scores)
 }
 
 // TestVaneStickyYieldsToAFasterNode keeps the sticky window from turning into

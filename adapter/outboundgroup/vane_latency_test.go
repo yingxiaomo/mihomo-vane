@@ -78,8 +78,8 @@ func TestVaneLatencyMissingIsNeutral(t *testing.T) {
 		latency: vaneMetricEstimate{value: math.Log(40), confidence: 1, valid: true},
 	}
 	without := vaneMetricsSnapshot{}
-	// A healthy 40ms node must score strictly lower cost than an unknown node.
-	require.Less(t, scoreVaneMetricsFlat(withLatency), scoreVaneMetricsFlat(without))
+	// A healthy 40ms node must score strictly higher than an unknown node.
+	require.Greater(t, scoreVaneMetricsFlat(withLatency), scoreVaneMetricsFlat(without))
 }
 
 // LATENCY-04: latency actually moves the score, in the log-ms cost curve.
@@ -90,10 +90,11 @@ func TestVaneLatencyEntersScoring(t *testing.T) {
 		}
 	}
 	fast, slow, awful := scoreVaneMetricsFlat(snapshot(40)), scoreVaneMetricsFlat(snapshot(300)), scoreVaneMetricsFlat(snapshot(800))
-	require.Less(t, fast, slow)
-	require.Less(t, slow, awful)
-	// Weight is 0.18; a 40ms -> 800ms swing must move the cost by the full step.
-	require.InDelta(t, 170_000, float64(awful-fast), 5_000)
+	require.Greater(t, fast, slow)
+	require.Greater(t, slow, awful)
+	// Weight is 0.17; a 40ms -> 800ms swing must move the ten-point score by the
+	// full step (10 * 0.17 = 1.7 points).
+	require.InDelta(t, 1_700_000, float64(fast-awful), 50_000)
 }
 
 // LATENCY-05: a stale reading is dropped instead of being trusted forever.
