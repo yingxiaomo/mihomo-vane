@@ -726,8 +726,10 @@ type vaneWeightSet struct {
 	success, maxRate, duration, downloadTotal                     float64
 }
 
-// BANDWIDTH-FIRST: throughput > latency > loss > the rest, per the user goal.
-var vaneWeights = vaneWeightSet{0.55, 0.18, 0.12, 0.06, 0.03, 0.02, 0.02, 0.01, 0.005, 0.0025, 0.0025}
+// BANDWIDTH-FIRST but balanced: throughput (steady+peak) is still the largest
+// block at 40%, while latency/loss/failure keep real influence so a single
+// fast burst cannot outrank a healthy node forever.
+var vaneWeights = vaneWeightSet{0.30, 0.17, 0.12, 0.08, 0.06, 0.05, 0.05, 0.03, 0.10, 0.02, 0.02}
 
 func vaneScoringFlat() vaneScoringConfig {
 	const mbps = 1_000_000

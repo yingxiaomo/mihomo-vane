@@ -131,7 +131,7 @@ func TestVaneMetricsMissingCosts(t *testing.T) {
 		score := scoreVaneMetricsFlat(vaneMetricsSnapshot{})
 		// Eleven dimensions: latency and the five profile dimensions sit at their
 		// 0.5 neutral, so the whole table still reads "unknown = mediocre".
-		require.Equal(t, int64(549_500), score)
+		require.Equal(t, int64(526_000), score)
 		require.Greater(t, score, int64(0))
 	})
 
@@ -140,7 +140,7 @@ func TestVaneMetricsMissingCosts(t *testing.T) {
 			connect: vaneMetricEstimate{value: math.Log(1), confidence: 1, valid: true},
 		}
 		score := scoreVaneMetricsFlat(snapshot)
-		require.Equal(t, int64(538_500), score)
+		require.Equal(t, int64(498_500), score)
 		require.Greater(t, score, int64(0))
 	})
 }

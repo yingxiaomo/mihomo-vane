@@ -93,7 +93,7 @@ func TestVaneLatencyEntersScoring(t *testing.T) {
 	require.Less(t, fast, slow)
 	require.Less(t, slow, awful)
 	// Weight is 0.18; a 40ms -> 800ms swing must move the cost by the full step.
-	require.InDelta(t, 180_000, float64(awful-fast), 5_000)
+	require.InDelta(t, 170_000, float64(awful-fast), 5_000)
 }
 
 // LATENCY-05: a stale reading is dropped instead of being trusted forever.

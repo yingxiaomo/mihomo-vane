@@ -115,5 +115,5 @@ func TestVaneScoreExplainMarksMissingThroughput(t *testing.T) {
 
 	missing := scoreVaneMetricsPartsWith(vaneScoringFlat(), vaneMetricsSnapshot{})
 	require.True(t, missing.throughputMissing)
-	require.Contains(t, missing.explain(), "tp=0.33*")
+	require.Contains(t, missing.explain(), "tp=0.18*")
 }

@@ -355,13 +355,13 @@ func TestVaneEvidenceCoverageMatchesTransportObservability(t *testing.T) {
 		throughput: vaneMetricEstimate{valid: true, confidence: 1},
 	}
 	require.Zero(t, vaneEvidenceCoverageMicros(throughputOnly, vaneTransportUDP), "UDP cannot observe throughput")
-	require.Equal(t, int64(808_824), vaneEvidenceCoverageMicros(throughputOnly, vaneTransportTCP))
+	require.Equal(t, int64(555_556), vaneEvidenceCoverageMicros(throughputOnly, vaneTransportTCP))
 
 	udpObservable := vaneMetricsSnapshot{
 		failure: vaneMetricEstimate{valid: true, confidence: 1},
 		connect: vaneMetricEstimate{valid: true, confidence: 1},
 	}
-	require.Equal(t, int64(800_000), vaneEvidenceCoverageMicros(udpObservable, vaneTransportUDP))
+	require.Equal(t, int64(722_222), vaneEvidenceCoverageMicros(udpObservable, vaneTransportUDP))
 	udpObservable.jitter = vaneMetricEstimate{valid: true, confidence: 1}
 	require.Equal(t, int64(1_000_000), vaneEvidenceCoverageMicros(udpObservable, vaneTransportUDP))
 }
