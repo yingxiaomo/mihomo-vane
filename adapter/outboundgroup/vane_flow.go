@@ -21,18 +21,21 @@ const (
 	vaneDefaultLowThroughputBPS = int64(5_000_000)
 	vaneDefaultLowWindows       = 3
 	vaneDefaultMaxLowWindows    = 4
-	vaneDefaultMinAge           = 15 * time.Second
-	vaneDefaultMinBytes         = int64(2 * 1024 * 1024)
-	vaneDefaultDemandBPS        = int64(1_000_000)
-	vaneDefaultBufferGuard      = 5 * time.Second
-	vaneDefaultReconnectDelay   = 10 * time.Minute
-	vaneDefaultSlowCooldown     = 30 * time.Minute
-	vaneDefaultHintTTL          = 15 * time.Second
-	vaneDefaultChallengerRatio  = 1.25
-	vaneDefaultBudgetMax        = 20
-	vaneDefaultBudgetWindow     = 10 * time.Minute
-	vaneEvidenceMaxAge          = 10 * time.Minute
-	vaneMaximumThroughputBPS    = int64(1_000_000_000)
+	// vaneNoEvidenceSyntheticFloor: consecutive silent windows that may fund a
+	// probe when no measured low window exists (a dead node, not a paused one).
+	vaneNoEvidenceSyntheticFloor = 2
+	vaneDefaultMinAge            = 15 * time.Second
+	vaneDefaultMinBytes          = int64(2 * 1024 * 1024)
+	vaneDefaultDemandBPS         = int64(1_000_000)
+	vaneDefaultBufferGuard       = 5 * time.Second
+	vaneDefaultReconnectDelay    = 10 * time.Minute
+	vaneDefaultSlowCooldown      = 30 * time.Minute
+	vaneDefaultHintTTL           = 15 * time.Second
+	vaneDefaultChallengerRatio   = 1.25
+	vaneDefaultBudgetMax         = 20
+	vaneDefaultBudgetWindow      = 10 * time.Minute
+	vaneEvidenceMaxAge           = 10 * time.Minute
+	vaneMaximumThroughputBPS     = int64(1_000_000_000)
 	// B-part degradation lines. Loss reuses the 5% the loss EMA already
 	// treats as degraded (healthy paths retransmit < 1%); latency is where a
 	// video path is visibly unusable (production saw 800 ms), far above the
@@ -306,6 +309,10 @@ type vaneFlow struct {
 
 	mu         sync.Mutex
 	lowWindows int
+	// NO-EVIDENCE-PROBE: how many synthetic silence windows arrived in a row.
+	// A buffered player produces one and the next burst resets it; a dead node
+	// keeps producing them, which is the only silence that may fund a probe.
+	syntheticLowWindows int
 	// P1 grace: when the last non-low sample arrived (zero = never fast).
 	lastNonLowAt time.Time
 	// §2.4: the last real sample and when it arrived. A flow that has a
@@ -840,6 +847,11 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		// and then never switched. Still inside the flow lock here.
 		f.lowWindows = lowWindows
 	}
+	if sample.synthetic {
+		f.syntheticLowWindows++
+	} else {
+		f.syntheticLowWindows = 0
+	}
 	untrusted := sample.untrusted || graceReason != ""
 	var handoff *vaneHandoffToken
 	if !untrusted && !sample.synthetic && vaneVerdictWindow(sample) >= vaneMinVerdictWindow {
@@ -1064,6 +1076,29 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	}
 	if reason == "no-evidence-candidate" {
 		f.recordReconnectSuppressed(reason, sample, lowWindows)
+		// NO-EVIDENCE-PROBE: a probe buys evidence, and one synthetic silence
+		// window is a paused player, not a slow node. Spending the hourly
+		// allowance on that is how a buffered video burned it all. Only a
+		// measured low-window streak (>=2) or two consecutive silent windows
+		// may fund the probe that looks for a challenger.
+		f.mu.Lock()
+		syntheticStreak := f.syntheticLowWindows
+		lastBPS := f.lastSample.BitsPerSecond
+		f.mu.Unlock()
+		// NO-EVIDENCE-PROBE: a probe buys evidence. A silent window that
+		// follows a fast burst is a paused player, not a slow node, so the
+		// first one does not spend the hourly allowance. A silent window after
+		// a low sample, or a second silent window in a row, is a real stall.
+		if sample.synthetic && syntheticStreak < vaneNoEvidenceSyntheticFloor &&
+			lastBPS > 2*f.group.flow.lowThroughputBPS {
+			f.group.diagnostics.record(vaneDiagnosticRecord{
+				kind: "probe-skipped-no-evidence", reason: "weak-evidence",
+				target: f.target, bucket: f.targetKey.target, port: f.port,
+				from: f.candidate, bps: sample.BitsPerSecond,
+				totalBytes: sample.TotalBytes, lowWindows: lowWindows,
+			})
+			return nil
+		}
 	}
 	f.scheduleRace(sample, lowWindows)
 	return nil

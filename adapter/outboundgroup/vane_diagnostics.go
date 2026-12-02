@@ -59,6 +59,7 @@ type VaneDiagnosticCounters struct {
 	HandoffNoGain          uint64 `json:"handoffNoGain"`
 	HandoffFailed          uint64 `json:"handoffFailed"`
 	RaceBudgetDenied       uint64 `json:"raceBudgetDenied"`
+	ProbeSkippedNoEvidence uint64 `json:"probeSkippedNoEvidence"`
 	RaceNoWinner           uint64 `json:"raceNoWinner"`
 	RaceStaleGeneration    uint64 `json:"raceStaleGeneration"`
 	LossSamples            uint64 `json:"lossSamples"`
@@ -510,6 +511,8 @@ func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) {
 		d.snapshotData.Counters.HandoffFailed++
 	case "race-budget-denied":
 		d.snapshotData.Counters.RaceBudgetDenied++
+	case "probe-skipped-no-evidence":
+		d.snapshotData.Counters.ProbeSkippedNoEvidence++
 	case "race-no-winner":
 		d.snapshotData.Counters.RaceNoWinner++
 		if record.reason == "stale-generation" {
