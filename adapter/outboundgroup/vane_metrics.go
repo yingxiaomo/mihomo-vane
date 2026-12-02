@@ -748,7 +748,10 @@ func vaneScoringFlat() vaneScoringConfig {
 	scoring.downloadTotalWeight = weights.downloadTotal
 	scoring.connectGoodMillis, scoring.connectBadMillis = 50, 1500
 	scoring.responseGoodMillis, scoring.responseBadMillis = 200, 3000
-	scoring.throughputLowBPS, scoring.throughputHighBPS = 1*mbps, 20*mbps
+	// 5Mbps still plays 1080p and 100Mbps is a fast line; the ratio matches the
+	// old 1-20Mbps curve (ln 20), so the cost slope stays and only the position
+	// moves, which is what separates a 20Mbps node from a 90Mbps one.
+	scoring.throughputLowBPS, scoring.throughputHighBPS = 5*mbps, 100*mbps
 	scoring.jitterGoodMillis, scoring.jitterBadMillis = 3, 100
 	// 50ms is a healthy CDN path; 500ms is the high-latency line.
 	scoring.latencyGoodMillis, scoring.latencyBadMillis = 50, 500
