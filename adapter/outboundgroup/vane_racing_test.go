@@ -59,7 +59,7 @@ func TestVaneRacingConfig(t *testing.T) {
 	require.Equal(t, vaneSwitchLive, group.switchMode)
 	require.Equal(t, "unknown", vaneSwitchMode(255).String())
 	require.Equal(t, "https://speed.cloudflare.com/__down?bytes=4194304", group.racing.url.String())
-	require.Equal(t, int64(64*1024*1024), group.racing.budgetBytesHour)
+	require.Equal(t, vaneDefaultRacingBudgetMBHour*1024*1024, group.racing.budgetBytesHour)
 
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
@@ -67,7 +67,7 @@ func TestVaneRacingConfig(t *testing.T) {
 				Vane: &enabled, RacingURL: "https://example.com/download",
 			}, fallback, nil)
 			require.NoError(t, err)
-			require.Equal(t, int64(64*1024*1024), configured.racing.budgetBytesHour)
+			require.Equal(t, vaneDefaultRacingBudgetMBHour*1024*1024, configured.racing.budgetBytesHour)
 		})
 	}
 	for _, option := range []VaneOption{
@@ -90,7 +90,7 @@ func TestVaneRacingConfig(t *testing.T) {
 	}, proxyMap, map[string]P.ProxyProvider{}, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, vaneSwitchObserve, parsed.(*Vane).switchMode)
-	require.Equal(t, int64(64*1024*1024), parsed.(*Vane).racing.budgetBytesHour)
+	require.Equal(t, vaneDefaultRacingBudgetMBHour*1024*1024, parsed.(*Vane).racing.budgetBytesHour)
 }
 
 // RACE-PROBE-001: probe byte/time boundaries are repeatable and charge real bytes.

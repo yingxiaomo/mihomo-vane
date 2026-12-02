@@ -103,3 +103,17 @@ func TestVanePickScoredSnapshotRecord(t *testing.T) {
 	require.Greater(t, got[0].scoreMicros, int64(0))
 	require.Contains(t, got[0].scoreParts, "tp=")
 }
+
+// SCORE-EXPLAIN-03: the tp contribution carries a '*' when it is the neutral
+// missingCost fallback, so "no sample" is distinguishable from a measured value.
+func TestVaneScoreExplainMarksMissingThroughput(t *testing.T) {
+	measured := scoreVaneMetricsPartsWith(vaneScoringFlat(), vaneMetricsSnapshot{
+		throughput: vaneMetricEstimate{value: 50_000_000, confidence: 1, valid: true},
+	})
+	require.False(t, measured.throughputMissing)
+	require.Contains(t, measured.explain(), "tp=0.00 ")
+
+	missing := scoreVaneMetricsPartsWith(vaneScoringFlat(), vaneMetricsSnapshot{})
+	require.True(t, missing.throughputMissing)
+	require.Contains(t, missing.explain(), "tp=0.33*")
+}

@@ -1510,6 +1510,7 @@ func (a *Vane) recordPickScored(transport vaneTransport, target string, port uin
 		transport: transport.String(),
 		to:        chosen.name, scoreMicros: chosen.scoreMicros,
 		bestMicros: ranked[0].scoreMicros, scoreParts: chosen.parts.explain(),
+		throughputMissing: chosen.parts.throughputMissing,
 	})
 }
 

@@ -25,45 +25,46 @@ const (
 // config reload or process restart resets them. They are observations only
 // and never participate in selection.
 type VaneDiagnosticCounters struct {
-	Flows                 uint64 `json:"flows"`
-	ThroughputSamples     uint64 `json:"throughputSamples"`
-	LowThroughputSamples  uint64 `json:"lowThroughputSamples"`
-	LowWindowsByLoss      uint64 `json:"lowWindowsByLoss"`
-	LowWindowsByLatency   uint64 `json:"lowWindowsByLatency"`
-	BufferCreditDeferrals uint64 `json:"bufferCreditDeferrals"`
-	ReconnectSuppressed   uint64 `json:"reconnectSuppressed"`
-	ReconnectPrepared     uint64 `json:"reconnectPrepared"`
-	ReconnectCommitted    uint64 `json:"reconnectCommitted"`
-	ReconnectRejected     uint64 `json:"reconnectRejected"`
-	HandoffSelections     uint64 `json:"handoffSelections"`
-	HandoffMeasured       uint64 `json:"handoffMeasured"`
-	HandoffDialFailed     uint64 `json:"handoffDialFailed"`
-	ChurnCandidates       uint64 `json:"churnCandidates"`
-	ChurnSuspected        uint64 `json:"churnSuspected"`
-	ChurnResets           uint64 `json:"churnResets"`
-	ExplorationSelections uint64 `json:"explorationSelections"`
-	ExplorationSucceeded  uint64 `json:"explorationSucceeded"`
-	ExplorationFailed     uint64 `json:"explorationFailed"`
-	ExplorationNeutral    uint64 `json:"explorationNeutral"`
-	ProbeCount            uint64 `json:"probeCount"`
-	ProbeSuccess          uint64 `json:"probeSuccess"`
-	ProbeInvalid          uint64 `json:"probeInvalid"`
-	ProbeCanceled         uint64 `json:"probeCanceled"`
-	ProbeBytes            uint64 `json:"probeBytes"`
-	WouldHandoff          uint64 `json:"wouldHandoff"`
-	HandoffCommitted      uint64 `json:"handoffCommitted"`
-	ReconnectSelected     uint64 `json:"reconnectSelected"`
-	ReconnectPositive     uint64 `json:"reconnectPositive"`
-	HandoffImproved       uint64 `json:"handoffImproved"`
-	HandoffNoGain         uint64 `json:"handoffNoGain"`
-	HandoffFailed         uint64 `json:"handoffFailed"`
-	RaceBudgetDenied      uint64 `json:"raceBudgetDenied"`
-	RaceNoWinner          uint64 `json:"raceNoWinner"`
-	RaceStaleGeneration   uint64 `json:"raceStaleGeneration"`
-	LossSamples           uint64 `json:"lossSamples"`
-	LossUnsupported       uint64 `json:"lossUnsupported"`
-	StallSuspected        uint64 `json:"stallSuspected"`
-	StallAttempts         uint64 `json:"stallAttempts"`
+	Flows                  uint64 `json:"flows"`
+	ThroughputSamples      uint64 `json:"throughputSamples"`
+	ThroughputMissingPicks uint64 `json:"throughputMissingPicks"`
+	LowThroughputSamples   uint64 `json:"lowThroughputSamples"`
+	LowWindowsByLoss       uint64 `json:"lowWindowsByLoss"`
+	LowWindowsByLatency    uint64 `json:"lowWindowsByLatency"`
+	BufferCreditDeferrals  uint64 `json:"bufferCreditDeferrals"`
+	ReconnectSuppressed    uint64 `json:"reconnectSuppressed"`
+	ReconnectPrepared      uint64 `json:"reconnectPrepared"`
+	ReconnectCommitted     uint64 `json:"reconnectCommitted"`
+	ReconnectRejected      uint64 `json:"reconnectRejected"`
+	HandoffSelections      uint64 `json:"handoffSelections"`
+	HandoffMeasured        uint64 `json:"handoffMeasured"`
+	HandoffDialFailed      uint64 `json:"handoffDialFailed"`
+	ChurnCandidates        uint64 `json:"churnCandidates"`
+	ChurnSuspected         uint64 `json:"churnSuspected"`
+	ChurnResets            uint64 `json:"churnResets"`
+	ExplorationSelections  uint64 `json:"explorationSelections"`
+	ExplorationSucceeded   uint64 `json:"explorationSucceeded"`
+	ExplorationFailed      uint64 `json:"explorationFailed"`
+	ExplorationNeutral     uint64 `json:"explorationNeutral"`
+	ProbeCount             uint64 `json:"probeCount"`
+	ProbeSuccess           uint64 `json:"probeSuccess"`
+	ProbeInvalid           uint64 `json:"probeInvalid"`
+	ProbeCanceled          uint64 `json:"probeCanceled"`
+	ProbeBytes             uint64 `json:"probeBytes"`
+	WouldHandoff           uint64 `json:"wouldHandoff"`
+	HandoffCommitted       uint64 `json:"handoffCommitted"`
+	ReconnectSelected      uint64 `json:"reconnectSelected"`
+	ReconnectPositive      uint64 `json:"reconnectPositive"`
+	HandoffImproved        uint64 `json:"handoffImproved"`
+	HandoffNoGain          uint64 `json:"handoffNoGain"`
+	HandoffFailed          uint64 `json:"handoffFailed"`
+	RaceBudgetDenied       uint64 `json:"raceBudgetDenied"`
+	RaceNoWinner           uint64 `json:"raceNoWinner"`
+	RaceStaleGeneration    uint64 `json:"raceStaleGeneration"`
+	LossSamples            uint64 `json:"lossSamples"`
+	LossUnsupported        uint64 `json:"lossUnsupported"`
+	StallSuspected         uint64 `json:"stallSuspected"`
+	StallAttempts          uint64 `json:"stallAttempts"`
 	// ProbeInvalidReasons splits ProbeInvalid by probe failure reason, so a
 	// rotated event ring can no longer erase why probes failed.
 	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons,omitempty"`
@@ -312,9 +313,10 @@ type vaneDiagnosticRecord struct {
 	lossRate      float64
 	// pick-scored: winner score, the raw best score, and the dimension
 	// contributions that added up to it.
-	scoreMicros int64
-	bestMicros  int64
-	scoreParts  string
+	scoreMicros       int64
+	bestMicros        int64
+	scoreParts        string
+	throughputMissing bool
 }
 
 func newVaneDiagnostics(group string, clock vaneClock) *vaneDiagnostics {
@@ -443,6 +445,10 @@ func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) {
 		}
 	case "buffer-credit-deferred":
 		d.snapshotData.Counters.BufferCreditDeferrals++
+	case "pick-scored":
+		if record.throughputMissing {
+			d.snapshotData.Counters.ThroughputMissingPicks++
+		}
 	case "reconnect-suppressed":
 		d.snapshotData.Counters.ReconnectSuppressed++
 		d.snapshotData.Suppressions[record.reason]++

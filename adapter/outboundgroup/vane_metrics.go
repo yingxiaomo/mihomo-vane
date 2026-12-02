@@ -766,13 +766,21 @@ type vaneScoreParts struct {
 	total                                                         int64
 	throughput, latency, loss, failure, response, jitter, connect float64
 	success, maxRate, duration, downloadTotal                     float64
+	// throughputMissing marks that the throughput contribution is the neutral
+	// missingCost fallback rather than a measured sample; explain() suffixes it
+	// with '*' so a log reader can tell "no sample" from "measured slow/fast".
+	throughputMissing bool
 }
 
 // explain renders the contributions in the scoring order, values in [0,1].
 func (p vaneScoreParts) explain() string {
+	tp := fmt.Sprintf("%.2f", p.throughput)
+	if p.throughputMissing {
+		tp += "*"
+	}
 	return fmt.Sprintf(
-		"tp=%.2f rtt=%.2f loss=%.2f fail=%.2f resp=%.2f jit=%.2f conn=%.2f succ=%.2f peak=%.2f dur=%.2f vol=%.2f",
-		p.throughput, p.latency, p.loss, p.failure, p.response, p.jitter,
+		"tp=%s rtt=%.2f loss=%.2f fail=%.2f resp=%.2f jit=%.2f conn=%.2f succ=%.2f peak=%.2f dur=%.2f vol=%.2f",
+		tp, p.latency, p.loss, p.failure, p.response, p.jitter,
 		p.connect, p.success, p.maxRate, p.duration, p.downloadTotal,
 	)
 }
@@ -790,6 +798,7 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	throughput := vaneMetricCost(snapshot.throughput, vaneMetricThroughput, func(value float64) float64 {
 		return vaneThroughputCost(value, config.throughputLowBPS, config.throughputHighBPS)
 	})
+	throughputMissing := !snapshot.throughput.valid || snapshot.throughput.confidence <= 0
 	jitter := vaneMetricCost(snapshot.jitter, vaneMetricJitter, func(value float64) float64 {
 		return vaneJitterCost(value, config.jitterGoodMillis, config.jitterBadMillis)
 	})
@@ -810,17 +819,18 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	downloadTotal := vaneMetricCost(snapshot.downloadTotal, vaneMetricDownloadTotal, vaneDownloadTotalCost)
 
 	parts := vaneScoreParts{
-		throughput:    config.throughputWeight * throughput,
-		latency:       config.latencyWeight * latency,
-		loss:          config.lossWeight * loss,
-		failure:       config.failureWeight * failure,
-		response:      config.responseWeight * response,
-		jitter:        config.jitterWeight * jitter,
-		connect:       config.connectWeight * connect,
-		success:       config.successWeight * success,
-		maxRate:       config.maxRateWeight * maxRate,
-		duration:      config.durationWeight * duration,
-		downloadTotal: config.downloadTotalWeight * downloadTotal,
+		throughput:        config.throughputWeight * throughput,
+		throughputMissing: throughputMissing,
+		latency:           config.latencyWeight * latency,
+		loss:              config.lossWeight * loss,
+		failure:           config.failureWeight * failure,
+		response:          config.responseWeight * response,
+		jitter:            config.jitterWeight * jitter,
+		connect:           config.connectWeight * connect,
+		success:           config.successWeight * success,
+		maxRate:           config.maxRateWeight * maxRate,
+		duration:          config.durationWeight * duration,
+		downloadTotal:     config.downloadTotalWeight * downloadTotal,
 	}
 	score := parts.failure + parts.connect + parts.response + parts.throughput +
 		parts.jitter + parts.loss + parts.latency + parts.success + parts.maxRate +
