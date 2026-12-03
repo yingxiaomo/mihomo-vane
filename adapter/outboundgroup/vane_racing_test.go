@@ -700,8 +700,12 @@ func TestVaneRacingCapabilityPrune(t *testing.T) {
 	configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
 	configureVaneSwitchForTest(t, group, vaneSwitchLive)
 
-	t.Run("ttl expiry removes stale capability", func(t *testing.T) {
-		lease := vaneMemberLease{name: "stale", identity: "stale-id", epoch: 1}
+	t.Run("fade window retained past fresh TTL", func(t *testing.T) {
+		// CAPABILITY-FADE-WINDOW: a record one minute past the fresh TTL is
+		// inside the scoring fade window and must survive pruning — only the
+		// scorer consumes it (PROBE-EVIDENCE-PICK decays by age), never the
+		// admission path.
+		lease := vaneMemberLease{name: "fading", identity: "fading-id", epoch: 1}
 		group.racingRuntime.mu.Lock()
 		group.racingRuntime.capabilities[lease] = vaneCapabilityRecord{
 			lowerBoundBPS: 1000, bytes: 1000,
@@ -710,7 +714,20 @@ func TestVaneRacingCapabilityPrune(t *testing.T) {
 		group.pruneCapabilitiesLocked(clock.Now())
 		_, ok := group.racingRuntime.capabilities[lease]
 		group.racingRuntime.mu.Unlock()
-		require.False(t, ok, "stale capability must be pruned")
+		require.True(t, ok, "fade-window capability must survive pruning")
+	})
+
+	t.Run("ttl expiry removes stale capability", func(t *testing.T) {
+		lease := vaneMemberLease{name: "stale", identity: "stale-id", epoch: 1}
+		group.racingRuntime.mu.Lock()
+		group.racingRuntime.capabilities[lease] = vaneCapabilityRecord{
+			lowerBoundBPS: 1000, bytes: 1000,
+			observedAt: clock.Now().Add(-2*vaneRacingCapabilityTTL - time.Second),
+		}
+		group.pruneCapabilitiesLocked(clock.Now())
+		_, ok := group.racingRuntime.capabilities[lease]
+		group.racingRuntime.mu.Unlock()
+		require.False(t, ok, "capability past the fade window must be pruned")
 	})
 
 	t.Run("fresh capability retained", func(t *testing.T) {

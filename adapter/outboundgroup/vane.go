@@ -1064,6 +1064,10 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.CapabilityCache++
 		}
 	}
+	snapshot.Runtime.RacingBudgetStartedAt = a.racingRuntime.budget.startedAt
+	snapshot.Runtime.RacingBudgetUsedBytes = a.racingRuntime.budget.used
+	snapshot.Runtime.RacingBudgetReserved = a.racingRuntime.budget.reserved
+	snapshot.Runtime.RacingBudgetResets = a.racingRuntime.budgetResets
 	a.racingRuntime.mu.Unlock()
 	snapshot.Runtime.ActiveChurnStates = a.activeChurnStates(now)
 	snapshot.GrayFailure = a.gray.snapshot(snapshot.GrayFailure)
@@ -1144,7 +1148,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 
 	// PROBE-EVIDENCE-PICK: snapshot before a.mu — racingRuntime.mu must never
 	// be nested inside it (see snapshotFreshCapabilities).
-	capSnapshot := a.snapshotFreshCapabilities(now)
+	capSnapshot := a.snapshotCapabilitiesForScoring(now)
 	a.mu.Lock()
 	a.learning.mu.Lock()
 	ranked := make([]vaneRankedProxy, 0, len(compatible))
@@ -1203,7 +1207,14 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			// Throughput estimates use the same log(bit/s) scale as learned metrics.
 			logBPS := vaneLogClamp(latestCap.bps, 8_192, 1_000_000_000)
 			if !snapshot.throughput.valid || logBPS < snapshot.throughput.value {
-				snapshot.throughput = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
+				// PROBE-EVIDENCE-DECAY: the old cap switched off at the 10min
+				// TTL hard edge, so a proven node's score jumped the moment
+				// its record aged out and margin re-rankings oscillated
+				// (2026-12-03 evening: p10=35M node lost within 5min of its
+				// probe). Full strength through the fresh window, then a
+				// linear fade over the second TTL until gone.
+				confidence := vaneProbeEvidenceFreshness(now, latestCap.observedAt)
+				snapshot.throughput = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: confidence, valid: true}
 			}
 		}
 		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}

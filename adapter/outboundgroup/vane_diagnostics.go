@@ -112,6 +112,10 @@ type VaneDiagnosticRuntime struct {
 	ActiveSlowCooldowns     int                              `json:"activeSlowCooldowns"`
 	ActiveBudgets           int                              `json:"activeBudgets"`
 	ActiveChurnStates       int                              `json:"activeChurnStates"`
+	RacingBudgetStartedAt   time.Time                        `json:"racingBudgetStartedAt,omitempty"`
+	RacingBudgetUsedBytes   int64                            `json:"racingBudgetUsedBytes"`
+	RacingBudgetReserved    int64                            `json:"racingBudgetReservedBytes"`
+	RacingBudgetResets      int64                            `json:"racingBudgetResets"`
 	ExplorationSince        time.Time                        `json:"explorationSince,omitempty"`
 	ExplorationScopes       []VaneDiagnosticExplorationScope `json:"explorationScopes,omitempty"`
 	CapabilityCache         int                              `json:"capabilityCache"`

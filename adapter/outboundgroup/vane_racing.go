@@ -176,6 +176,7 @@ type vaneRacingBudget struct {
 	startedAt time.Time
 	used      int64
 	reserved  int64
+	resets    int64
 }
 
 type vaneRaceProbeCursor struct {
@@ -194,6 +195,7 @@ type vaneRacingRuntime struct {
 	noWinnerUntil map[vaneTargetKey]time.Time
 	probeCursors  map[vaneTargetKey]vaneRaceProbeCursor
 	budget        vaneRacingBudget
+	budgetResets  int64
 	closed        bool
 }
 
@@ -774,10 +776,13 @@ type vaneFreshCapability struct {
 }
 
 // snapshotFreshCapabilities copies the fresh capability records (TTL 10min).
-// It takes racingRuntime.mu only and MUST be called without holding a.mu or
-// learning.mu: no caller of prepare/commit may hold racingRuntime.mu when
-// calling in, and no path may ever take racingRuntime.mu before a.mu. The
-// order is racingRuntime.mu first (snapshot, released), then a.mu.
+// "Fresh" is the admission semantics: reconnect prepare/commit treat a record
+// inside the TTL as probe evidence that may skip a race. The pick scorer uses
+// snapshotCapabilitiesForScoring instead, which also returns fade-window
+// records. It takes racingRuntime.mu only and MUST be called without holding
+// a.mu or learning.mu: no caller of prepare/commit may hold racingRuntime.mu
+// when calling in, and no path may ever take racingRuntime.mu before a.mu.
+// The order is racingRuntime.mu first (snapshot, released), then a.mu.
 func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vaneFreshCapability {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
@@ -789,6 +794,45 @@ func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vane
 		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt, demoted: record.demoted}
 	}
 	return fresh
+}
+
+// snapshotCapabilitiesForScoring copies capability records inside the fade
+// window (two TTLs) for the pick scorer. Records older than the fresh TTL
+// carry observedAt in the fade range: PROBE-EVIDENCE-PICK grades them with
+// vaneProbeEvidenceFreshness, so their influence decays instead of dropping
+// at the TTL edge. Evidence admission (prepare/commit) must keep using
+// snapshotFreshCapabilities — an aged record may soften a score, never skip
+// a probe. Lock contract mirrors snapshotFreshCapabilities.
+func (a *Vane) snapshotCapabilitiesForScoring(now time.Time) map[vaneMemberLease]vaneFreshCapability {
+	a.racingRuntime.mu.Lock()
+	defer a.racingRuntime.mu.Unlock()
+	fresh := make(map[vaneMemberLease]vaneFreshCapability, len(a.racingRuntime.capabilities))
+	for member, record := range a.racingRuntime.capabilities {
+		if record.observedAt.IsZero() || now.Sub(record.observedAt) > 2*vaneRacingCapabilityTTL {
+			continue
+		}
+		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt, demoted: record.demoted}
+	}
+	return fresh
+}
+
+// vaneProbeEvidenceFreshness grades probe evidence age: 1 through the fresh
+// TTL, then a linear fade to 0 across one more TTL. The scoring path uses it
+// as the estimate confidence so a proven node's advantage decays instead of
+// vanishing at the TTL edge.
+func vaneProbeEvidenceFreshness(now, observedAt time.Time) float64 {
+	age := now.Sub(observedAt)
+	if age <= 0 {
+		return 1
+	}
+	if age <= vaneRacingCapabilityTTL {
+		return 1
+	}
+	fade := vaneRacingCapabilityTTL - (age - vaneRacingCapabilityTTL)
+	if fade <= 0 {
+		return 0
+	}
+	return float64(fade) / float64(vaneRacingCapabilityTTL)
 }
 
 func (a *Vane) validateRaceWinner(request vaneRaceRequest, member vaneMemberLease) bool {
@@ -822,13 +866,34 @@ func (a *Vane) reserveRaceBudgetBytes(count int, per int64, now time.Time) []int
 	return a.reserveRaceBudgetBytesLocked(count, per, now)
 }
 
+// vaneBudgetHourElapsed reports whether the calendar hour that startedAt
+// opened has lapsed by now. A window opened at 19:45 is spent when the clock
+// passes 20:00, so evening demand starts each hour with a full budget.
+func vaneBudgetHourElapsed(startedAt, now time.Time) bool {
+	if startedAt.IsZero() || !now.After(startedAt) {
+		return false
+	}
+	start, end := startedAt.Truncate(time.Hour), now.Truncate(time.Hour)
+	return end.After(start)
+}
+
 func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time) []int64 {
 	if count <= 0 || per <= 0 {
 		return nil
 	}
 	budget := &a.racingRuntime.budget
-	if budget.startedAt.IsZero() || (!budget.startedAt.Add(time.Hour).After(now) && budget.reserved == 0) {
-		*budget = vaneRacingBudget{startedAt: now}
+	// CALENDAR-HOUR WINDOW: the budget covers one calendar hour, not the first
+	// hour after process start. Evening demand used to inherit a window that
+	// idle-day exploration had already drained (2026-12-03: full at 20:30,
+	// 58min of evidence-blind switching), so a window whose hour has lapsed
+	// resets even with budget spent, as long as nothing is still reserved.
+	// The 64MB/h cap itself is unchanged: within any single calendar hour at
+	// most one window is live, so hourly spend still cannot exceed the cap.
+	if budget.startedAt.IsZero() || vaneBudgetHourElapsed(budget.startedAt, now) {
+		if budget.reserved == 0 {
+			a.racingRuntime.budgetResets++
+			*budget = vaneRacingBudget{startedAt: now}
+		}
 	}
 	available := a.racing.budgetBytesHour - budget.used - budget.reserved
 	limits := make([]int64, 0, count)
@@ -915,8 +980,14 @@ func (a *Vane) settleRaceBudget(reserved, actual int64) {
 }
 
 func (a *Vane) pruneCapabilitiesLocked(now time.Time) {
+	// CAPABILITY-FADE-WINDOW: records are kept for two TTLs so the pick
+	// scorer can fade probe evidence gradually instead of dropping it at the
+	// hard edge (2026-12-03 evening oscillation). Consumers that need "still
+	// fresh" semantics check the TTL themselves — race candidate capping and
+	// preflight unknown filtering do — so keeping fade-window records here
+	// changes memory only, not freshness decisions.
 	for key, record := range a.racingRuntime.capabilities {
-		if record.observedAt.IsZero() || now.Sub(record.observedAt) > vaneRacingCapabilityTTL {
+		if record.observedAt.IsZero() || now.Sub(record.observedAt) > 2*vaneRacingCapabilityTTL {
 			delete(a.racingRuntime.capabilities, key)
 		}
 	}
