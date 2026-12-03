@@ -730,25 +730,33 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 	}
 	candidates = available
 	sort.SliceStable(candidates, func(i, j int) bool {
-		left, right := candidates[i], candidates[j]
-		if left.targetFresh != right.targetFresh {
-			return left.targetFresh
-		}
-		if left.targetFresh && left.targetBPS != right.targetBPS {
-			return left.targetBPS > right.targetBPS
-		}
-		if left.capFresh != right.capFresh {
-			return left.capFresh
-		}
-		if left.capFresh && left.capabilityBPS != right.capabilityBPS {
-			return left.capabilityBPS > right.capabilityBPS
-		}
-		if left.scoreMicros != right.scoreMicros {
-			return left.scoreMicros < right.scoreMicros
-		}
-		return left.member.name < right.member.name
+		return orderRaceCandidatesLess(candidates[i], candidates[j])
 	})
 	return candidates, ""
+}
+
+// orderRaceCandidatesLess orders race candidates best-first. Scores are a
+// 0-10 rate where higher wins (compareVaneCandidateScores), so the score tie
+// break MUST be descending — an ascending order here puts the worst nodes at
+// the front of the pool, and the preflight/selection cuts then probe exactly
+// those worst nodes.
+func orderRaceCandidatesLess(left, right vaneRaceCandidate) bool {
+	if left.targetFresh != right.targetFresh {
+		return left.targetFresh
+	}
+	if left.targetFresh && left.targetBPS != right.targetBPS {
+		return left.targetBPS > right.targetBPS
+	}
+	if left.capFresh != right.capFresh {
+		return left.capFresh
+	}
+	if left.capFresh && left.capabilityBPS != right.capabilityBPS {
+		return left.capabilityBPS > right.capabilityBPS
+	}
+	if left.scoreMicros != right.scoreMicros {
+		return left.scoreMicros > right.scoreMicros
+	}
+	return left.member.name < right.member.name
 }
 
 // vaneFreshCapability is one fresh probe measurement. capHit marks a probe
@@ -808,12 +816,6 @@ func (a *Vane) reserveRaceBudgetBytes(count int, per int64, now time.Time) []int
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
 	return a.reserveRaceBudgetBytesLocked(count, per, now)
-}
-
-// reserveRaceBudgetLocked is reserveRaceBudget for callers already holding
-// racingRuntime.mu.
-func (a *Vane) reserveRaceBudgetLocked(count int, now time.Time) []int64 {
-	return a.reserveRaceBudgetBytesLocked(count, vaneRacingProbeByteCap, now)
 }
 
 func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time) []int64 {
@@ -1005,6 +1007,12 @@ func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.D
 // whose download path returns no bytes is rejected here for a few hundred KB,
 // instead of paying the full probe byte cap to learn the same thing.
 func preflightVaneCandidate(ctx context.Context, proxy C.Proxy, endpoint *url.URL) vanePreflightResult {
+	return preflightVaneCandidateWithTLSConfig(ctx, proxy, endpoint, nil)
+}
+
+// preflightVaneCandidateWithTLSConfig lets tests pin the TLS trust pool;
+// production callers pass nil for the default config.
+func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoint *url.URL, tlsConfig *tls.Config) vanePreflightResult {
 	if proxy == nil || endpoint == nil || endpoint.Scheme != "https" {
 		return vanePreflightResult{reason: "invalid-request"}
 	}
@@ -1031,11 +1039,14 @@ func preflightVaneCandidate(ctx context.Context, proxy C.Proxy, endpoint *url.UR
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(vaneRacingPreflightTimeout))
-	tlsConn := tls.Client(conn, &tls.Config{
-		ServerName: endpoint.Hostname(),
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
-	})
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{
+			ServerName: endpoint.Hostname(),
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"},
+		}
+	}
+	tlsConn := tls.Client(conn, tlsConfig)
 	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
 		return vanePreflightResult{reason: "tls-error"}
 	}
