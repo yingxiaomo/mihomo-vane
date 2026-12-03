@@ -171,3 +171,22 @@ func (r *byteSliceReader) Read(p []byte) (int, error) {
 	r.b = r.b[n:]
 	return n, nil
 }
+
+// PROBE-CAP: guard the probe and preflight byte budgets against accidental
+// regressions — the 8MB probe cap and the 512KB preflight window are the
+// flow-budget guarantees the racing design stands on.
+func TestVaneProbeCapConstants(t *testing.T) {
+	require.EqualValues(t, 8*1024*1024, vaneRacingProbeByteCap)
+	require.EqualValues(t, 512*1024, vaneRacingPreflightRangeBytes)
+}
+
+// A racing-url advertising fewer bytes than the preflight window must clamp
+// the Range, or every preflight would fail with an empty body.
+func TestVanePreflightRangeForClampsToEndpoint(t *testing.T) {
+	small, _ := url.Parse("https://speed.cloudflare.com/__down?bytes=131072")
+	require.EqualValues(t, 131072, vanePreflightRangeFor(small))
+	big, _ := url.Parse("https://speed.cloudflare.com/__down?bytes=33554432")
+	require.EqualValues(t, vaneRacingPreflightRangeBytes, vanePreflightRangeFor(big))
+	noQuery, _ := url.Parse("https://speed.cloudflare.com/__down")
+	require.EqualValues(t, vaneRacingPreflightRangeBytes, vanePreflightRangeFor(noQuery))
+}

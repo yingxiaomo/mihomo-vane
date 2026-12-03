@@ -56,9 +56,13 @@ const (
 	// Range request tells "reachable and starting fast" for a few hundred KB,
 	// so a dead or slow-handshake candidate never reaches the full probe.
 	vaneRacingPreflightCandidates = 8
-	vaneRacingPreflightRangeBytes = int64(256 * 1024)
-	vaneRacingPreflightTimeout    = 4 * time.Second
-	vaneRacingPreflightMinBPS     = float64(2_000_000)
+	vaneRacingPreflightRangeBytes = int64(512 * 1024)
+	// vaneRacingPreflightSlowHandshake: a slow TLS handshake usually means a
+	// long RTT, whose slow start needs more window than a fast link; halve the
+	// start-rate floor for those instead of dropping steady-fast nodes.
+	vaneRacingPreflightSlowHandshake = 200 * time.Millisecond
+	vaneRacingPreflightTimeout       = 4 * time.Second
+	vaneRacingPreflightMinBPS        = float64(2_000_000)
 )
 
 type vaneSwitchMode uint8
@@ -849,7 +853,19 @@ func (a *Vane) preflightRaceCandidates(ctx context.Context, candidates []vaneRac
 	if preflight == nil || len(candidates) == 0 {
 		return candidates
 	}
-	pool := candidates
+	// FRESH-FIRST: candidates with fresh capability evidence are settled by
+	// the fast paths long before this pool is consulted; preflighting them
+	// only spends budget to re-learn what is already known.
+	unknown := make([]vaneRaceCandidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if !candidate.capFresh {
+			unknown = append(unknown, candidate)
+		}
+	}
+	pool := unknown
+	if len(pool) == 0 {
+		return candidates
+	}
 	if len(pool) > vaneRacingPreflightCandidates {
 		pool = pool[:vaneRacingPreflightCandidates]
 	}
@@ -1047,9 +1063,11 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 		}
 	}
 	tlsConn := tls.Client(conn, tlsConfig)
+	handshakeStarted := time.Now()
 	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
 		return vanePreflightResult{reason: "tls-error"}
 	}
+	handshakeElapsed := time.Since(handshakeStarted)
 	if negotiated := tlsConn.ConnectionState().NegotiatedProtocol; negotiated != "" && negotiated != "http/1.1" {
 		return vanePreflightResult{reason: "alpn-mismatch"}
 	}
@@ -1057,7 +1075,8 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 	if err != nil {
 		return vanePreflightResult{reason: "request-error"}
 	}
-	request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", vaneRacingPreflightRangeBytes-1))
+	rangeBytes := vanePreflightRangeFor(endpoint)
+	request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", rangeBytes-1))
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", "mihomo-vane-racing/1")
 	request.Close = true
@@ -1073,16 +1092,35 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return vanePreflightResult{reason: "non-2xx"}
 	}
-	read, _ := io.CopyN(io.Discard, response.Body, vaneRacingPreflightRangeBytes)
+	read, _ := io.CopyN(io.Discard, response.Body, rangeBytes)
 	elapsed := time.Since(started)
 	if read <= 0 {
 		return vanePreflightResult{reason: "empty-body"}
 	}
+	minBPS := vaneRacingPreflightMinBPS
+	if handshakeElapsed >= vaneRacingPreflightSlowHandshake {
+		// A slow handshake means a long RTT: slow start needs a bigger
+		// window than a fast link gets, so judge the start rate leniently.
+		minBPS = vaneRacingPreflightMinBPS / 2
+	}
 	bps := 8 * float64(read) / vaneProbeBoundDuration(elapsed).Seconds()
-	if bps < vaneRacingPreflightMinBPS {
+	if bps < minBPS {
 		return vanePreflightResult{reason: "slow-start", bytes: read}
 	}
 	return vanePreflightResult{ok: true, reason: "range", bytes: read}
+}
+
+// vanePreflightRangeFor clamps the preflight Range to what the endpoint
+// advertises, so a racing-url smaller than the preflight window cannot make
+// every preflight fail with an empty body.
+func vanePreflightRangeFor(endpoint *url.URL) int64 {
+	limit := vaneRacingPreflightRangeBytes
+	if raw := endpoint.Query().Get("bytes"); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 && parsed < limit {
+			limit = parsed
+		}
+	}
+	return limit
 }
 
 func probeVaneCapability(ctx context.Context, proxy C.Proxy, endpoint *url.URL, byteLimit int64) vaneProbeResult {

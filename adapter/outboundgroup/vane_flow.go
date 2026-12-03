@@ -1075,20 +1075,16 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		return nil
 	}
 	if reason == "no-evidence-candidate" {
-		f.recordReconnectSuppressed(reason, sample, lowWindows)
-		// NO-EVIDENCE-PROBE: a probe buys evidence, and one synthetic silence
-		// window is a paused player, not a slow node. Spending the hourly
-		// allowance on that is how a buffered video burned it all. Only a
-		// measured low-window streak (>=2) or two consecutive silent windows
-		// may fund the probe that looks for a challenger.
-		f.mu.Lock()
-		syntheticStreak := f.syntheticLowWindows
-		lastBPS := f.lastSample.BitsPerSecond
-		f.mu.Unlock()
 		// NO-EVIDENCE-PROBE: a probe buys evidence. A silent window that
 		// follows a fast burst is a paused player, not a slow node, so the
 		// first one does not spend the hourly allowance. A silent window after
 		// a low sample, or a second silent window in a row, is a real stall.
+		// A skipped window records ONE diagnostic (the skip) — recording the
+		// suppression too made every skip look like two events.
+		f.mu.Lock()
+		syntheticStreak := f.syntheticLowWindows
+		lastBPS := f.lastSample.BitsPerSecond
+		f.mu.Unlock()
 		if sample.synthetic && syntheticStreak < vaneNoEvidenceSyntheticFloor &&
 			lastBPS > 2*f.group.flow.lowThroughputBPS {
 			f.group.diagnostics.record(vaneDiagnosticRecord{
@@ -1099,6 +1095,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			})
 			return nil
 		}
+		f.recordReconnectSuppressed(reason, sample, lowWindows)
 	}
 	f.scheduleRace(sample, lowWindows)
 	return nil
