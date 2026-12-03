@@ -812,12 +812,14 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	throughput := vaneMetricCost(snapshot.throughput, vaneMetricThroughput, func(value float64) float64 {
 		return vaneThroughputCost(value, config.throughputLowBPS, config.throughputHighBPS)
 	})
-	// Floor the throughput dimension at the passive profile's 10th percentile:
-	// a node that spikes to 90Mbps but sustains 2Mbps must not rank like a real
-	// fast line. Below the sample floor the percentile is too noisy, so the EMA
-	// stands alone.
+	// P10-SOFT-FLOOR: the passive percentile measures what the app happened
+	// to pull, not what the node can do, and with few samples it is the
+	// window minimum — one quiet read would pin the dimension at worst.
+	// Blend it by sample confidence, full weight only at
+	// vaneProfileP10FullSamples, instead of flooring at full strength.
 	if snapshot.p10Samples >= vaneProfileP10MinSamples && snapshot.p10BPS > 0 {
-		if floor := vaneThroughputCost(math.Log(snapshot.p10BPS), config.throughputLowBPS, config.throughputHighBPS); floor > throughput {
+		confidence := math.Min(1, float64(snapshot.p10Samples)/float64(vaneProfileP10FullSamples))
+		if floor := confidence * vaneThroughputCost(math.Log(snapshot.p10BPS), config.throughputLowBPS, config.throughputHighBPS); floor > throughput {
 			throughput = floor
 		}
 	}

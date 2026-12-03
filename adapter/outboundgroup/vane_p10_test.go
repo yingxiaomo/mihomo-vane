@@ -42,6 +42,26 @@ func TestVaneThroughputP10IgnoresSparseSamples(t *testing.T) {
 	require.Equal(t, scoreVaneMetricsFlat(without), scoreVaneMetricsFlat(sparse))
 }
 
+// P10-SCORE-04: the floor scales in with sample count — a handful of passive
+// reads must not pin the throughput dimension at the window minimum.
+func TestVaneThroughputP10FloorBlendsWithSamples(t *testing.T) {
+	spiky := vaneMetricsSnapshot{
+		throughput: vaneMetricEstimate{value: math.Log(90_000_000), confidence: 1, valid: true},
+		p10BPS:     2_000_000,
+	}
+	minimal := spiky
+	minimal.p10Samples = vaneProfileP10MinSamples
+	full := spiky
+	full.p10Samples = vaneProfileP10FullSamples
+	withoutP10 := spiky
+	withoutP10.p10BPS, withoutP10.p10Samples = 0, 0
+
+	require.Less(t, scoreVaneMetricsFlat(minimal), scoreVaneMetricsFlat(withoutP10),
+		"even a few samples must cost the spiky node something")
+	require.Greater(t, scoreVaneMetricsFlat(minimal), scoreVaneMetricsFlat(full),
+		"fewer samples must apply a weaker floor, not the full minimum")
+}
+
 // P10-SCORE-03: a snapshot of a node whose profile has enough samples carries
 // the percentile and its count, so the selector can floor on it.
 func TestVaneNodeSnapshotCarriesP10(t *testing.T) {

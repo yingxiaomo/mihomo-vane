@@ -23,7 +23,11 @@ const (
 	vaneThroughputProfileAlphaDecay = 0.05
 	// vaneProfileP10MinSamples is the floor below which the 10th percentile is
 	// too noisy to rank on; a node with fewer samples is scored on its EMA only.
-	vaneProfileP10MinSamples = 5
+	vaneProfileP10MinSamples = 10
+	// vaneProfileP10FullSamples is where the blended p10 floor reaches full
+	// weight; between the two floors the floor scales up linearly, so a
+	// handful of passive reads cannot pin the throughput dimension.
+	vaneProfileP10FullSamples = 12
 )
 
 type vaneThroughputProfileSample struct {
