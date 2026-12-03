@@ -23,12 +23,43 @@ const (
 	vaneThroughputProfileAlphaDecay = 0.05
 	// vaneProfileP10MinSamples is the floor below which the 10th percentile is
 	// too noisy to rank on; a node with fewer samples is scored on its EMA only.
-	vaneProfileP10MinSamples = 10
+	// It is 11 rather than 10 because the interpolated percentile needs a
+	// second sample to interpolate towards: with exactly 10 samples the
+	// nearest-rank index is 0 (the window minimum) and the interpolation
+	// fraction is still 0, so the floor would read as the minimum.
+	vaneProfileP10MinSamples = 11
 	// vaneProfileP10FullSamples is where the blended p10 floor reaches full
-	// weight; between the two floors the floor scales up linearly, so a
-	// handful of passive reads cannot pin the throughput dimension.
-	vaneProfileP10FullSamples = 12
+	// weight. The weight ramps CONTINUOUSLY from vaneProfileP10MinWeight at
+	// vaneProfileP10MinSamples to 1 here — a step at the minimum (the old
+	// samples>=10 gate) made the throughput cost jump within one sample.
+	vaneProfileP10FullSamples = 16
+	// vaneProfileP10MinWeight is the floor's weight at the sample minimum:
+	// high enough that the minimum is not a no-op, low enough that a couple
+	// of passive reads cannot pin the dimension.
+	vaneProfileP10MinWeight = 0.5
 )
+
+// vaneP10FloorConfidence is the blend weight of the passive p10 floor for a
+// node with the given number of window samples. It ramps CONTINUOUSLY from
+// vaneProfileP10MinSamples to vaneProfileP10FullSamples, so crossing the
+// minimum no longer switches the floor on in one step.
+//
+// The weight at the minimum is deliberately not zero: the minimum exists
+// because the percentile is meaningful from there on, so the floor must
+// already bite a little. A zero start would make the sample minimum
+// meaningless (a node with exactly the minimum samples would be scored as
+// if it had no percentile at all).
+func vaneP10FloorConfidence(samples int) float64 {
+	if samples < vaneProfileP10MinSamples {
+		return 0
+	}
+	if samples >= vaneProfileP10FullSamples {
+		return 1
+	}
+	span := float64(vaneProfileP10FullSamples - vaneProfileP10MinSamples)
+	progress := float64(samples-vaneProfileP10MinSamples) / span
+	return vaneProfileP10MinWeight + (1-vaneProfileP10MinWeight)*progress
+}
 
 type vaneThroughputProfileSample struct {
 	bps float64
@@ -111,7 +142,26 @@ func (p *vaneThroughputProfile) percentile10Samples(now time.Time) (float64, int
 		return 0, 0, false
 	}
 	sort.Float64s(samples)
-	return samples[(len(samples)-1)/10], len(samples), true
+	// P10-INTERPOLATED: the nearest-rank index samples[(len-1)/10] collapses
+	// to the window MINIMUM at n=10 (index 0) and stays a step function
+	// between ranks — one quiet read could pin the whole dimension at the
+	// worst value. Interpolate inside the rank instead: at n=10 that is
+	// samples[0] + 0.1*(samples[1]-samples[0]), a smooth position in the
+	// lower tail that no single sample can jump.
+	rank := 0.1 * float64(len(samples)-1)
+	lower := int(math.Floor(rank))
+	upper := int(math.Ceil(rank))
+	if lower < 0 {
+		lower = 0
+	}
+	if upper >= len(samples) {
+		upper = len(samples) - 1
+	}
+	if lower == upper {
+		return samples[lower], len(samples), true
+	}
+	fraction := rank - float64(lower)
+	return samples[lower] + (samples[upper]-samples[lower])*fraction, len(samples), true
 }
 
 // peak reads the rolling peak. A peak older than 24h reads as nonexistent.

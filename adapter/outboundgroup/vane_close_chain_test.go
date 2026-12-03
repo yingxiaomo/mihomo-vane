@@ -663,7 +663,7 @@ func TestVaneRaceTokenReleasedWhenEngineHasNoWinner(t *testing.T) {
 	flow.identity, flow.nodeEpoch = decision.identity, decision.nodeEpoch
 	flow.scheduleRace(vaneThroughputObservation{
 		BitsPerSecond: 1_000_000, TotalBytes: 4 * 1024 * 1024, Age: 20 * time.Second,
-	}, 3)
+	}, 3, false)
 	select {
 	case <-probeEntered:
 	case <-time.After(2 * time.Second):

@@ -258,7 +258,11 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 
 			expected := learned
 			if test.wantCap {
-				expected.throughput = vaneMetricEstimate{value: math.Log(test.probeBPS), evidence: 1, confidence: 1, valid: true}
+				// PROBE-HINT: a fresh probe (confidence 1) replaces the
+				// learned estimate in the throughput dimension, so the
+				// expected snapshot carries the probe reading as a hint
+				// with full confidence rather than as the estimate itself.
+				expected.probeHint = vaneMetricEstimate{value: math.Log(test.probeBPS), evidence: 1, confidence: 1, valid: true}
 			}
 			parts := scoreVaneMetricsPartsWith(vaneScoringFlat(), expected)
 			require.Equal(t, parts.total, scored[0].scoreMicros, "the pick must score throughput in log(bit/s), not raw bit/s")

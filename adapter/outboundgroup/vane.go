@@ -1214,7 +1214,25 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				// probe). Full strength through the fresh window, then a
 				// linear fade over the second TTL until gone.
 				confidence := vaneProbeEvidenceFreshness(now, latestCap.observedAt)
-				snapshot.throughput = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: confidence, valid: true}
+				// PROBE-HINT (not a replacement): the probe reading is stored
+				// as a HINT and the throughput dimension blends it with the
+				// learned estimate by confidence. Overwriting the estimate
+				// outright made the faded value decay towards the neutral
+				// missing cost (0.60 -> a middling 4.0/10) instead of back to
+				// what the node was learning, so an ageing slow probe washed
+				// a proven-fast node's score to the middle of the scale.
+				// A confidence of 0 means the record has no evidential value
+				// left: it must not touch the estimate at all.
+				//
+				// The hint only applies when the probe is WORSE than the
+				// learned estimate (logBPS < value): a probe that is faster
+				// than the app-limited learning says nothing new about the
+				// node's sustained rate, and letting it raise the dimension
+				// would let one lucky probe promote a node. With no learned
+				// estimate at all the probe is the only evidence there is.
+				if confidence > 0 && (!snapshot.throughput.valid || logBPS < snapshot.throughput.value) {
+					snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: confidence, valid: true}
+				}
 			}
 		}
 		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}

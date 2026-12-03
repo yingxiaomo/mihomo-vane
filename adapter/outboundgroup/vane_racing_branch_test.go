@@ -455,7 +455,7 @@ func TestVaneRaceRecoveredFlowIsNotClosed(t *testing.T) {
 	flow.mu.Lock()
 	flow.lowWindows = 3
 	flow.mu.Unlock()
-	flow.scheduleRace(sample, 3)
+	flow.scheduleRace(sample, 3, false)
 	require.Eventually(t, func() bool { return probes.Load() == 2 }, 2*time.Second, time.Millisecond,
 		"both challenger probes must be in flight while the flow is still low")
 
@@ -512,7 +512,7 @@ func TestVaneRaceLifecycleSharesOneIDAcrossHandoff(t *testing.T) {
 	flow.mu.Lock()
 	flow.lowWindows = 3
 	flow.mu.Unlock()
-	flow.scheduleRace(sample, 3)
+	flow.scheduleRace(sample, 3, false)
 	require.Eventually(t, func() bool { return probes.Load() == 2 }, 2*time.Second, time.Millisecond,
 		"both challenger probes must launch")
 	close(release)

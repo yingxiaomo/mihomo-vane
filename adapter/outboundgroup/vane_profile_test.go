@@ -21,7 +21,8 @@ func TestVaneThroughputProfilePercentile10(t *testing.T) {
 	_, ok := p.percentile10(now)
 	require.False(t, ok, "an empty ring has no percentile")
 
-	// 31 samples at 100..130 Mbps: p10 index floor(0.1*30) = 3 → 103.
+	// 31 samples at 100..130 Mbps: interpolated rank 0.1*(31-1) = 3.0 →
+	// exactly sample 3 → 103.
 	for index := 0; index < 31; index++ {
 		p.observe(now, float64(100+index)*1_000_000)
 	}
@@ -29,10 +30,12 @@ func TestVaneThroughputProfilePercentile10(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 103*1_000_000.0, p10)
 
-	// The 32nd sample evicts the oldest (100); p10 index floor(0.1*31) = 3 → 103 still.
+	// The 32nd sample evicts the oldest (100); the interpolated rank moves to
+	// 0.1*(32-1) = 3.1, i.e. one tenth of the way from 103 to 104.
 	p.observe(now, 131*1_000_000)
 	p10, _ = p.percentile10(now)
-	require.Equal(t, 103*1_000_000.0, p10)
+	require.InDelta(t, 103.1*1_000_000.0, p10, 1,
+		"the interpolated percentile moves inside the rank, not by a step")
 
 	// Reads are pure: a second read returns the same value.
 	again, _ := p.percentile10(now)

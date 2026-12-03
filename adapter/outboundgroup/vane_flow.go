@@ -1047,11 +1047,19 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 				bps: sample.BitsPerSecond, totalBytes: sample.TotalBytes, age: sample.Age,
 				lowWindows: lowWindows,
 			})
+		} else if reason == "no-evidence-candidate" && f.shouldSkipWeakEvidenceProbe(sample) {
+			// NO-EVIDENCE-PROBE (observe): the observe path reports what live
+			// mode would decide, but a probe it schedules spends the SAME
+			// hourly budget as one the live path schedules. The live path
+			// skips a paused player's silent window; the observe path must
+			// skip it too or it burns the budget while only reporting.
+			f.recordWeakEvidenceSkip(sample, lowWindows)
+			return nil
 		} else {
 			f.recordReconnectSuppressed(reason, sample, lowWindows)
 		}
 		if reason != "" || !plan.knownGood {
-			f.scheduleRace(sample, lowWindows)
+			f.scheduleRace(sample, lowWindows, reason != "")
 		}
 		return nil
 	}
@@ -1081,24 +1089,44 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		// a low sample, or a second silent window in a row, is a real stall.
 		// A skipped window records ONE diagnostic (the skip) — recording the
 		// suppression too made every skip look like two events.
-		f.mu.Lock()
-		syntheticStreak := f.syntheticLowWindows
-		lastBPS := f.lastSample.BitsPerSecond
-		f.mu.Unlock()
-		if sample.synthetic && syntheticStreak < vaneNoEvidenceSyntheticFloor &&
-			lastBPS > 2*f.group.flow.lowThroughputBPS {
-			f.group.diagnostics.record(vaneDiagnosticRecord{
-				kind: "probe-skipped-no-evidence", reason: "weak-evidence",
-				target: f.target, bucket: f.targetKey.target, port: f.port,
-				from: f.candidate, bps: sample.BitsPerSecond,
-				totalBytes: sample.TotalBytes, lowWindows: lowWindows,
-			})
+		if f.shouldSkipWeakEvidenceProbe(sample) {
+			f.recordWeakEvidenceSkip(sample, lowWindows)
 			return nil
 		}
 		f.recordReconnectSuppressed(reason, sample, lowWindows)
 	}
-	f.scheduleRace(sample, lowWindows)
+	f.scheduleRace(sample, lowWindows, true)
 	return nil
+}
+
+// shouldSkipWeakEvidenceProbe reports whether a silent window that follows a
+// fast burst should be treated as a paused player rather than a slow node.
+//
+// A probe buys evidence. A silent window that follows a fast burst is a
+// paused player, not a slow node, so the first one does not spend the hourly
+// allowance. A silent window after a low sample, or a second silent window
+// in a row, is a real stall.
+//
+// Both the live and the observe path must use this: the observe path only
+// reports what live mode would decide, and a probe it schedules burns the
+// same hourly budget as one the live path schedules.
+func (f *vaneFlow) shouldSkipWeakEvidenceProbe(sample vaneThroughputObservation) bool {
+	f.mu.Lock()
+	syntheticStreak := f.syntheticLowWindows
+	lastBPS := f.lastSample.BitsPerSecond
+	f.mu.Unlock()
+	return sample.synthetic && syntheticStreak < vaneNoEvidenceSyntheticFloor &&
+		lastBPS > 2*f.group.flow.lowThroughputBPS
+}
+
+// recordWeakEvidenceSkip records the one diagnostic a skipped window emits.
+func (f *vaneFlow) recordWeakEvidenceSkip(sample vaneThroughputObservation, lowWindows int) {
+	f.group.diagnostics.record(vaneDiagnosticRecord{
+		kind: "probe-skipped-no-evidence", reason: "weak-evidence",
+		target: f.target, bucket: f.targetKey.target, port: f.port,
+		from: f.candidate, bps: sample.BitsPerSecond,
+		totalBytes: sample.TotalBytes, lowWindows: lowWindows,
+	})
 }
 
 // smallFlow reports whether a flow has moved too few bytes for a probe to be
@@ -1169,7 +1197,10 @@ func (f *vaneFlow) raceRequest(sample vaneThroughputObservation, lowWindows int)
 	}
 }
 
-func (f *vaneFlow) scheduleRace(sample vaneThroughputObservation, lowWindows int) {
+// scheduleRace schedules the probe race for this flow. suppressionRecorded
+// says the caller already recorded a suppression for this window: recording a
+// second one here made a single skipped window look like two events.
+func (f *vaneFlow) scheduleRace(sample vaneThroughputObservation, lowWindows int, suppressionRecorded bool) {
 	token, ok := f.beginRaceToken()
 	if !ok {
 		return
@@ -1232,7 +1263,7 @@ func (f *vaneFlow) scheduleRace(sample vaneThroughputObservation, lowWindows int
 	})
 	if !scheduled {
 		f.clearRaceToken(token)
-		if reason != "race-in-flight" && reason != "no-winner-cooldown" {
+		if !suppressionRecorded && reason != "race-in-flight" && reason != "no-winner-cooldown" {
 			f.recordReconnectSuppressed(reason, sample, lowWindows)
 		}
 	}
