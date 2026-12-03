@@ -108,22 +108,22 @@ type VaneDiagnosticExplorationScope struct {
 }
 
 type VaneDiagnosticRuntime struct {
-	ActiveHints             int                              `json:"activeHints"`
-	ActiveSlowCooldowns     int                              `json:"activeSlowCooldowns"`
-	ActiveBudgets           int                              `json:"activeBudgets"`
-	ActiveChurnStates       int                              `json:"activeChurnStates"`
-	RacingBudgetStartedAt   time.Time                        `json:"racingBudgetStartedAt,omitempty"`
-	RacingBudgetUsedBytes   int64                            `json:"racingBudgetUsedBytes"`
-	RacingBudgetReserved    int64                            `json:"racingBudgetReservedBytes"`
-	RacingBudgetResets      int64                            `json:"racingBudgetResets"`
-	ExplorationSince        time.Time                        `json:"explorationSince,omitempty"`
-	ExplorationScopes       []VaneDiagnosticExplorationScope `json:"explorationScopes,omitempty"`
-	CapabilityCache         int                              `json:"capabilityCache"`
-	ActiveHandoffLeases     int                              `json:"activeHandoffLeases"`
-	ActiveTargetPreferences int                              `json:"activeTargetPreferences"`
-	ActiveTargetCooldowns   int                              `json:"activeTargetCooldowns"`
-	LossTargets             int                              `json:"lossTargets"`
-	StallTargets            int                              `json:"stallTargets"`
+	ActiveHints               int                              `json:"activeHints"`
+	ActiveSlowCooldowns       int                              `json:"activeSlowCooldowns"`
+	ActiveBudgets             int                              `json:"activeBudgets"`
+	ActiveChurnStates         int                              `json:"activeChurnStates"`
+	RacingBudgetStartedAt     time.Time                        `json:"racingBudgetStartedAt,omitempty"`
+	RacingBudgetUsedBytes     int64                            `json:"racingBudgetUsedBytes"`
+	RacingBudgetReservedBytes int64                            `json:"racingBudgetReservedBytes"`
+	RacingBudgetResets        int64                            `json:"racingBudgetResets"`
+	ExplorationSince          time.Time                        `json:"explorationSince,omitempty"`
+	ExplorationScopes         []VaneDiagnosticExplorationScope `json:"explorationScopes,omitempty"`
+	CapabilityCache           int                              `json:"capabilityCache"`
+	ActiveHandoffLeases       int                              `json:"activeHandoffLeases"`
+	ActiveTargetPreferences   int                              `json:"activeTargetPreferences"`
+	ActiveTargetCooldowns     int                              `json:"activeTargetCooldowns"`
+	LossTargets               int                              `json:"lossTargets"`
+	StallTargets              int                              `json:"stallTargets"`
 	// Step 3 guard-rail tallies: how many target/member pairs actually cross
 	// the loss and stall lines. All pairs over the line means the line is
 	// drawn wrong, which the two raw tallies above cannot answer.

@@ -22,6 +22,22 @@ func TestVaneNoEvidenceProbeSkipsBufferedBurst(t *testing.T) {
 	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.ProbeSkippedNoEvidence)
 }
 
+// NO-EVIDENCE-04: the observe path shares the same skip. It only reports, so
+// a wired-up regression that let it schedule a probe would burn the budget
+// while proving nothing — the exact case the live tests cannot catch.
+func TestVaneNoEvidenceProbeSkipsBufferedBurstObserve(t *testing.T) {
+	group, clock, flow := newVaneObservationRig(t, vaneSwitchObserve)
+	require.Nil(t, flow.observe(vaneThroughputObservation{
+		BitsPerSecond: 20_000_000, TotalBytes: 8 << 20, Age: 20 * time.Second,
+	}))
+	tol := stallToleranceForTest(t, flow)
+	clock.Advance(tol + time.Second)
+	group.runFlowWatchdogTick(clock.Now())
+	require.Zero(t, countVaneEvents(group, "race-scheduled", ""),
+		"observe mode must not schedule a probe for a paused player's first silent window")
+	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.ProbeSkippedNoEvidence)
+}
+
 // NO-EVIDENCE-02: a second consecutive silent window is a real stall and may
 // fund the probe that looks for a challenger.
 func TestVaneNoEvidenceProbeAfterTwoSilentWindows(t *testing.T) {

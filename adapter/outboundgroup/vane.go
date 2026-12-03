@@ -1066,7 +1066,7 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	}
 	snapshot.Runtime.RacingBudgetStartedAt = a.racingRuntime.budget.startedAt
 	snapshot.Runtime.RacingBudgetUsedBytes = a.racingRuntime.budget.used
-	snapshot.Runtime.RacingBudgetReserved = a.racingRuntime.budget.reserved
+	snapshot.Runtime.RacingBudgetReservedBytes = a.racingRuntime.budget.reserved
 	snapshot.Runtime.RacingBudgetResets = a.racingRuntime.budgetResets
 	a.racingRuntime.mu.Unlock()
 	snapshot.Runtime.ActiveChurnStates = a.activeChurnStates(now)
@@ -1972,7 +1972,7 @@ func (a *Vane) observeThroughputEpochIdentity(candidate, identity string, nodeEp
 	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	if demoteLease.name != "" {
-		a.demoteProbeCapabilityLease(demoteLease, bitsPerSecond)
+		a.demoteProbeCapabilityLease(demoteLease, bitsPerSecond, now)
 	}
 }
 
@@ -1986,7 +1986,7 @@ func (a *Vane) observeThroughputEpochIdentity(candidate, identity string, nodeEp
 // only. The record is marked demoted, which pick reads as "no fresh probe
 // evidence", and its observedAt is kept: the record still expires with the
 // original probe's TTL instead of being renewed by every slower window.
-func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS float64) {
+func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS float64, now time.Time) {
 	if a == nil || observedBPS <= 0 {
 		return
 	}
@@ -1996,6 +1996,12 @@ func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS flo
 	if !ok {
 		lease.epoch = 0
 		rec, ok = a.racingRuntime.capabilities[lease]
+	}
+	// AGE-GUARD: a record older than the fresh TTL is no longer probe
+	// evidence for admission, so real traffic must not rewrite it (that
+	// would keep a stale claim alive under a demoted flag).
+	if ok && !rec.observedAt.IsZero() && now.Sub(rec.observedAt) > vaneRacingCapabilityTTL {
+		return
 	}
 	if ok && rec.lowerBoundBPS > 2*observedBPS {
 		rec.lowerBoundBPS = observedBPS

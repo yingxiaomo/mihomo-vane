@@ -17,6 +17,7 @@ import (
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 )
 
 const (
@@ -73,6 +74,11 @@ const (
 	// by the round trip, so the measured bps would describe the window size
 	// rather than the line.
 	vaneRacingPreflightMinRateBytes = int64(64 * 1024)
+	// vaneRacingPreflightTransferCap bounds the RTT-scaled transfer budget:
+	// without it a 4s handshake would allow 32s of transfer, and the whole
+	// preflight pool (which must finish before the race can start) would
+	// stall for the better part of a minute.
+	vaneRacingPreflightTransferCap = 12 * time.Second
 )
 
 type vaneSwitchMode uint8
@@ -186,7 +192,6 @@ type vaneRacingBudget struct {
 	startedAt time.Time
 	used      int64
 	reserved  int64
-	resets    int64
 }
 
 type vaneRaceProbeCursor struct {
@@ -899,9 +904,13 @@ func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time)
 	// resets even with budget spent, as long as nothing is still reserved.
 	// The 64MB/h cap itself is unchanged: within any single calendar hour at
 	// most one window is live, so hourly spend still cannot exceed the cap.
-	if budget.startedAt.IsZero() || vaneBudgetHourElapsed(budget.startedAt, now) {
+	firstWindow := budget.startedAt.IsZero()
+	if firstWindow || vaneBudgetHourElapsed(budget.startedAt, now) {
 		if budget.reserved == 0 {
-			a.racingRuntime.budgetResets++
+			if !firstWindow {
+				// Count only real hour rollovers; the first window is not a reset.
+				a.racingRuntime.budgetResets++
+			}
 			*budget = vaneRacingBudget{startedAt: now}
 		}
 	}
@@ -1160,10 +1169,11 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 		return result
 	}
 	// A 416 body is not read. Retry at most once, on a fresh connection,
-	// with a smaller Range covered by the same reservation.
-	retryCtx, cancel := context.WithTimeout(ctx, vaneRacingPreflightTimeout)
-	defer cancel()
-	result, _ = preflightVaneRange(retryCtx, proxy, metadata, endpoint, retryBytes, tlsConfig)
+	// with a smaller Range covered by the same reservation. The retry runs
+	// on the parent ctx: each phase inside preflightVaneRange already has
+	// its own budget, and a flat 4s parent wrapped around them would defeat
+	// the high-RTT phase budgets and fail a good node that answered 416.
+	result, _ = preflightVaneRange(ctx, proxy, metadata, endpoint, retryBytes, tlsConfig)
 	return result
 }
 
@@ -1204,6 +1214,9 @@ func preflightVaneRange(ctx context.Context, proxy C.Proxy, metadata C.Metadata,
 	transferBudget := vaneRacingPreflightTimeout
 	if scaled := handshakeElapsed * vaneRacingPreflightTransferRTTFactor; scaled > transferBudget {
 		transferBudget = scaled
+	}
+	if transferBudget > vaneRacingPreflightTransferCap {
+		transferBudget = vaneRacingPreflightTransferCap
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, transferBudget)
 	defer cancel()
@@ -1269,10 +1282,19 @@ func preflightVaneRange(ctx context.Context, proxy C.Proxy, metadata C.Metadata,
 // every preflight fail with an empty body.
 func vanePreflightRangeFor(endpoint *url.URL) int64 {
 	limit := vaneRacingPreflightRangeBytes
-	if raw := endpoint.Query().Get("bytes"); raw != "" {
-		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 && parsed < limit {
-			limit = parsed
-		}
+	raw := endpoint.Query().Get("bytes")
+	if raw == "" {
+		return limit
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || parsed <= 0 {
+		// Tell a broken endpoint declaration apart from "no declaration":
+		// the fallback stays the full window either way.
+		log.Debugln("Vane: racing-url bytes=%q is not a positive integer, using the full preflight window", raw)
+		return limit
+	}
+	if parsed < limit {
+		limit = parsed
 	}
 	return limit
 }
