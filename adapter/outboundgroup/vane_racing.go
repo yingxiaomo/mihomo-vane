@@ -73,9 +73,6 @@ const (
 	// by the round trip, so the measured bps would describe the window size
 	// rather than the line.
 	vaneRacingPreflightMinRateBytes = int64(64 * 1024)
-	// vaneRacingPreflightMinRangeBytes is the floor for the 416 retry: a
-	// range smaller than this cannot be served by any endpoint.
-	vaneRacingPreflightMinRangeBytes = int64(16 * 1024)
 )
 
 type vaneSwitchMode uint8
@@ -118,7 +115,7 @@ type vaneProbeFunc func(context.Context, C.Proxy, *url.URL, int64) vaneProbeResu
 // vanePreflightFunc is the cheap half of a probe: dial, TLS, and a bounded
 // Range request. It exists so a wide candidate pool can be filtered before the
 // full download probe spends its bytes.
-type vanePreflightFunc func(context.Context, C.Proxy, *url.URL) vanePreflightResult
+type vanePreflightFunc func(context.Context, C.Proxy, *url.URL, int64) vanePreflightResult
 
 type vanePreflightResult struct {
 	ok     bool
@@ -909,8 +906,12 @@ func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time)
 		}
 	}
 	available := a.racing.budgetBytesHour - budget.used - budget.reserved
+	minimum := vaneRacingMinimumReservation
+	if per < minimum {
+		minimum = per // A small endpoint needs only its advertised size.
+	}
 	limits := make([]int64, 0, count)
-	for len(limits) < count && available >= vaneRacingMinimumReservation {
+	for len(limits) < count && available >= minimum {
 		limit := per
 		if available < limit {
 			limit = available
@@ -961,17 +962,16 @@ func (a *Vane) preflightRaceCandidates(ctx context.Context, candidates []vaneRac
 	}
 	pool = pool[:len(limits)]
 	type outcome struct {
-		index     int
-		candidate vaneRaceCandidate
-		ok        bool
+		index int
+		ok    bool
 	}
 	outcomes := make(chan outcome, len(pool))
 	for index, candidate := range pool {
 		limit := limits[index]
 		go func(index int, c vaneRaceCandidate, limit int64) {
-			result := preflight(ctx, c.proxy, a.racing.url)
+			result := preflight(ctx, c.proxy, a.racing.url, limit)
 			a.settleRaceBudget(limit, result.bytes)
-			outcomes <- outcome{index: index, candidate: c, ok: result.ok}
+			outcomes <- outcome{index: index, ok: result.ok}
 		}(index, candidate, limit)
 	}
 	// BEST-FIRST-ORDER: the outcomes arrive in completion order, but the
@@ -1121,18 +1121,14 @@ func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.D
 	return 8 * float64(total-warmupTotal) / duration.Seconds(), duration
 }
 
-// preflightVaneCandidate does the cheap half of a probe: dial, TLS handshake,
-// then one bounded Range request. A dead node, a slow handshake, or a node
-// whose download path returns no bytes is rejected here for a few hundred KB,
-// instead of paying the full probe byte cap to learn the same thing.
-func preflightVaneCandidate(ctx context.Context, proxy C.Proxy, endpoint *url.URL) vanePreflightResult {
-	return preflightVaneCandidateWithTLSConfig(ctx, proxy, endpoint, nil)
+func preflightVaneCandidate(ctx context.Context, proxy C.Proxy, endpoint *url.URL, byteLimit int64) vanePreflightResult {
+	return preflightVaneCandidateWithTLSConfig(ctx, proxy, endpoint, byteLimit, nil)
 }
 
 // preflightVaneCandidateWithTLSConfig lets tests pin the TLS trust pool;
 // production callers pass nil for the default config.
-func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoint *url.URL, tlsConfig *tls.Config) vanePreflightResult {
-	if proxy == nil || endpoint == nil || endpoint.Scheme != "https" {
+func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoint *url.URL, byteLimit int64, tlsConfig *tls.Config) vanePreflightResult {
+	if proxy == nil || endpoint == nil || endpoint.Scheme != "https" || byteLimit <= 0 {
 		return vanePreflightResult{reason: "invalid-request"}
 	}
 	port := uint16(443)
@@ -1143,24 +1139,10 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 		}
 		port = uint16(parsed)
 	}
-	metadata := &C.Metadata{NetWork: C.TCP, Type: C.INNER}
+	metadata := C.Metadata{NetWork: C.TCP, Type: C.INNER}
 	if err := metadata.SetRemoteAddress(net.JoinHostPort(endpoint.Hostname(), strconv.Itoa(int(port)))); err != nil {
 		return vanePreflightResult{reason: "invalid-address"}
 	}
-	// PREFLIGHT-DIAL-BUDGET: the dial gets its own share of the budget. A
-	// probe that has to dial, complete a TLS handshake and then transfer a
-	// window on a 500ms-RTT line cannot do it in one flat timeout.
-	dialBudget := vaneRacingPreflightTimeout
-	dialCtx, cancelDial := context.WithTimeout(ctx, dialBudget)
-	defer cancelDial()
-	conn, err := proxy.DialContext(dialCtx, metadata)
-	if err != nil {
-		return vanePreflightResult{reason: "dial-error"}
-	}
-	if conn == nil {
-		return vanePreflightResult{reason: "nil-connection"}
-	}
-	defer conn.Close()
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{
 			ServerName: endpoint.Hostname(),
@@ -1168,77 +1150,71 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 			NextProtos: []string{"http/1.1"},
 		}
 	}
-	// PREFLIGHT-HANDSHAKE-BUDGET: the handshake is measured separately from
-	// the transfer, and each gets its own deadline. A single flat timeout
-	// across dial + handshake + transfer killed every high-RTT node: a
-	// 500ms-RTT line needs ~1s just for the handshake, and a 512KB window
-	// over a slow start needs seconds more.
-	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, vaneRacingPreflightTimeout)
-	defer cancelHandshake()
-	_ = conn.SetDeadline(time.Now().Add(vaneRacingPreflightTimeout))
+
+	rangeBytes := vanePreflightRangeFor(endpoint)
+	if byteLimit < rangeBytes {
+		rangeBytes = byteLimit
+	}
+	result, retryBytes := preflightVaneRange(ctx, proxy, metadata, endpoint, rangeBytes, tlsConfig)
+	if retryBytes == 0 || ctx.Err() != nil {
+		return result
+	}
+	// A 416 body is not read. Retry at most once, on a fresh connection,
+	// with a smaller Range covered by the same reservation.
+	retryCtx, cancel := context.WithTimeout(ctx, vaneRacingPreflightTimeout)
+	defer cancel()
+	result, _ = preflightVaneRange(retryCtx, proxy, metadata, endpoint, retryBytes, tlsConfig)
+	return result
+}
+
+// preflightVaneRange owns one connection. A nonzero second result suggests a
+// smaller Range after a 416; the caller decides whether to retry.
+func preflightVaneRange(ctx context.Context, proxy C.Proxy, metadata C.Metadata, endpoint *url.URL, rangeBytes int64, tlsConfig *tls.Config) (vanePreflightResult, int64) {
+	dialCtx, cancelDial := context.WithTimeout(ctx, vaneRacingPreflightTimeout)
+	defer cancelDial()
+	conn, err := proxy.DialContext(dialCtx, &metadata)
+	if err != nil {
+		return vanePreflightResult{reason: "dial-error"}, 0
+	}
+	if conn == nil {
+		return vanePreflightResult{reason: "nil-connection"}, 0
+	}
+	var body io.ReadCloser
+	defer func() {
+		// Close the connection first so Body.Close cannot drain past the cap.
+		_ = conn.Close()
+		if body != nil {
+			_ = body.Close()
+		}
+	}()
+
 	tlsConn := tls.Client(conn, tlsConfig)
+	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, vaneRacingPreflightTimeout)
 	handshakeStarted := time.Now()
-	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
-		return vanePreflightResult{reason: "tls-error"}
+	err = tlsConn.HandshakeContext(handshakeCtx)
+	cancelHandshake()
+	if err != nil {
+		return vanePreflightResult{reason: "tls-error"}, 0
 	}
 	handshakeElapsed := time.Since(handshakeStarted)
-	// The transfer deadline scales with the measured handshake: a slow
-	// handshake is a long RTT, and a long RTT needs a bigger window before
-	// the transfer rate becomes meaningful.
+	if negotiated := tlsConn.ConnectionState().NegotiatedProtocol; negotiated != "" && negotiated != "http/1.1" {
+		return vanePreflightResult{reason: "alpn-mismatch"}, 0
+	}
+
 	transferBudget := vaneRacingPreflightTimeout
 	if scaled := handshakeElapsed * vaneRacingPreflightTransferRTTFactor; scaled > transferBudget {
 		transferBudget = scaled
 	}
-	_ = conn.SetDeadline(time.Now().Add(transferBudget))
 	probeCtx, cancel := context.WithTimeout(ctx, transferBudget)
 	defer cancel()
-	if negotiated := tlsConn.ConnectionState().NegotiatedProtocol; negotiated != "" && negotiated != "http/1.1" {
-		return vanePreflightResult{reason: "alpn-mismatch"}
-	}
-	rangeBytes := vanePreflightRangeFor(endpoint)
-	read, elapsed, rangeErr := vanePreflightFetchRange(probeCtx, tlsConn, endpoint, rangeBytes)
-	if rangeErr != nil {
-		return vanePreflightResult{reason: rangeErr.reason, bytes: read}
-	}
-	if read <= 0 {
-		return vanePreflightResult{reason: "empty-body"}
-	}
-	minBPS := vaneRacingPreflightMinBPS
-	if handshakeElapsed >= vaneRacingPreflightSlowHandshake {
-		// A slow handshake means a long RTT: slow start needs a bigger
-		// window than a fast link gets, so judge the start rate leniently.
-		minBPS = vaneRacingPreflightMinBPS / 2
-	}
-	if rangeBytes < vaneRacingPreflightMinRateBytes {
-		// SMALL-RANGE: too few bytes to measure a rate from — the transfer
-		// time is dominated by the round trip, so the computed bps would be
-		// an artefact of the window size rather than the line's speed. Judge
-		// reachability only.
-		return vanePreflightResult{ok: true, reason: "range", bytes: read}
-	}
-	bps := 8 * float64(read) / vaneProbeBoundDuration(elapsed).Seconds()
-	if bps < minBPS {
-		return vanePreflightResult{reason: "slow-start", bytes: read}
-	}
-	return vanePreflightResult{ok: true, reason: "range", bytes: read}
-}
+	deadline, _ := probeCtx.Deadline()
+	_ = conn.SetDeadline(deadline) // Some proxy connections rely on cancellation instead.
+	stop := context.AfterFunc(probeCtx, func() { _ = conn.Close() })
+	defer stop()
 
-// vanePreflightRangeError carries the reason a range request failed.
-type vanePreflightRangeError struct {
-	reason string
-}
-
-func (e *vanePreflightRangeError) Error() string { return e.reason }
-
-// vanePreflightFetchRange performs the Range request and reads the body. A
-// 416 (Range Not Satisfiable) means the endpoint is smaller than the window
-// we asked for — that is a property of the ENDPOINT, not of the node's
-// speed, so it is retried once with a smaller window instead of failing the
-// candidate.
-func vanePreflightFetchRange(ctx context.Context, tlsConn net.Conn, endpoint *url.URL, rangeBytes int64) (int64, time.Duration, *vanePreflightRangeError) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	request, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return 0, 0, &vanePreflightRangeError{reason: "request-error"}
+		return vanePreflightResult{reason: "request-error"}, 0
 	}
 	request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", rangeBytes-1))
 	request.Header.Set("Accept-Encoding", "identity")
@@ -1246,50 +1222,46 @@ func vanePreflightFetchRange(ctx context.Context, tlsConn net.Conn, endpoint *ur
 	request.Close = true
 	started := time.Now()
 	if err := request.Write(tlsConn); err != nil {
-		return 0, 0, &vanePreflightRangeError{reason: "write-error"}
+		return vanePreflightResult{reason: "write-error"}, 0
 	}
 	response, err := http.ReadResponse(bufio.NewReader(tlsConn), request)
 	if err != nil {
-		return 0, 0, &vanePreflightRangeError{reason: "response-error"}
+		return vanePreflightResult{reason: "response-error"}, 0
 	}
-	if response.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		// 416: the endpoint is smaller than the window we asked for. Retry
-		// once with a much smaller window instead of failing the candidate.
-		_ = response.Body.Close()
+	body = response.Body
+	if response.StatusCode == http.StatusRequestedRangeNotSatisfiable && rangeBytes > 1 {
 		smaller := rangeBytes / 4
-		if smaller < vaneRacingPreflightMinRangeBytes {
-			smaller = vaneRacingPreflightMinRangeBytes
+		if smaller == 0 {
+			smaller = 1
 		}
-		retry, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-		if err != nil {
-			return 0, 0, &vanePreflightRangeError{reason: "request-error"}
+		if rawSize, ok := strings.CutPrefix(response.Header.Get("Content-Range"), "bytes */"); ok {
+			if size, err := strconv.ParseInt(rawSize, 10, 64); err == nil && size >= 0 && size < rangeBytes {
+				smaller = size
+			}
 		}
-		retry.Header.Set("Range", fmt.Sprintf("bytes=0-%d", smaller-1))
-		retry.Header.Set("Accept-Encoding", "identity")
-		retry.Header.Set("User-Agent", "mihomo-vane-racing/1")
-		retry.Close = true
-		if err := retry.Write(tlsConn); err != nil {
-			return 0, 0, &vanePreflightRangeError{reason: "write-error"}
-		}
-		retryResponse, err := http.ReadResponse(bufio.NewReader(tlsConn), retry)
-		if err != nil {
-			return 0, 0, &vanePreflightRangeError{reason: "response-error"}
-		}
-		if retryResponse.StatusCode < 200 || retryResponse.StatusCode >= 300 {
-			_ = retryResponse.Body.Close()
-			return 0, 0, &vanePreflightRangeError{reason: "non-2xx"}
-		}
-		defer retryResponse.Body.Close()
-		read, _ := io.CopyN(io.Discard, retryResponse.Body, smaller)
-		return read, time.Since(started), nil
+		return vanePreflightResult{reason: "non-2xx"}, smaller
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_ = response.Body.Close()
-		return 0, 0, &vanePreflightRangeError{reason: "non-2xx"}
+		return vanePreflightResult{reason: "non-2xx"}, 0
 	}
-	defer response.Body.Close()
-	read, _ := io.CopyN(io.Discard, response.Body, rangeBytes)
-	return read, time.Since(started), nil
+	read, err := io.CopyN(io.Discard, body, rangeBytes)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return vanePreflightResult{reason: "read-error", bytes: read}, 0
+	}
+	if read == 0 {
+		return vanePreflightResult{reason: "empty-body"}, 0
+	}
+	// A short successful response proves reachability, not throughput.
+	if read >= vaneRacingPreflightMinRateBytes {
+		minBPS := vaneRacingPreflightMinBPS
+		if handshakeElapsed >= vaneRacingPreflightSlowHandshake {
+			minBPS /= 2
+		}
+		if 8*float64(read)/vaneProbeBoundDuration(time.Since(started)).Seconds() < minBPS {
+			return vanePreflightResult{reason: "slow-start", bytes: read}, 0
+		}
+	}
+	return vanePreflightResult{ok: true, reason: "range", bytes: read}, 0
 }
 
 // vanePreflightRangeFor clamps the preflight Range to what the endpoint

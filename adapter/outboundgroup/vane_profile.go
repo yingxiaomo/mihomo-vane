@@ -21,44 +21,15 @@ const (
 	// samples only nudge the estimate.
 	vaneThroughputProfileAlphaBase  = 0.4
 	vaneThroughputProfileAlphaDecay = 0.05
-	// vaneProfileP10MinSamples is the floor below which the 10th percentile is
-	// too noisy to rank on; a node with fewer samples is scored on its EMA only.
-	// It is 11 rather than 10 because the interpolated percentile needs a
-	// second sample to interpolate towards: with exactly 10 samples the
-	// nearest-rank index is 0 (the window minimum) and the interpolation
-	// fraction is still 0, so the floor would read as the minimum.
-	vaneProfileP10MinSamples = 11
-	// vaneProfileP10FullSamples is where the blended p10 floor reaches full
-	// weight. The weight ramps CONTINUOUSLY from vaneProfileP10MinWeight at
-	// vaneProfileP10MinSamples to 1 here — a step at the minimum (the old
-	// samples>=10 gate) made the throughput cost jump within one sample.
+	// The passive P10 has zero weight through 11 samples, then ramps up to
+	// full weight at 16 so a single extra sample cannot turn on a big penalty.
+	vaneProfileP10MinSamples  = 11
 	vaneProfileP10FullSamples = 16
-	// vaneProfileP10MinWeight is the floor's weight at the sample minimum:
-	// high enough that the minimum is not a no-op, low enough that a couple
-	// of passive reads cannot pin the dimension.
-	vaneProfileP10MinWeight = 0.5
 )
 
-// vaneP10FloorConfidence is the blend weight of the passive p10 floor for a
-// node with the given number of window samples. It ramps CONTINUOUSLY from
-// vaneProfileP10MinSamples to vaneProfileP10FullSamples, so crossing the
-// minimum no longer switches the floor on in one step.
-//
-// The weight at the minimum is deliberately not zero: the minimum exists
-// because the percentile is meaningful from there on, so the floor must
-// already bite a little. A zero start would make the sample minimum
-// meaningless (a node with exactly the minimum samples would be scored as
-// if it had no percentile at all).
 func vaneP10FloorConfidence(samples int) float64 {
-	if samples < vaneProfileP10MinSamples {
-		return 0
-	}
-	if samples >= vaneProfileP10FullSamples {
-		return 1
-	}
 	span := float64(vaneProfileP10FullSamples - vaneProfileP10MinSamples)
-	progress := float64(samples-vaneProfileP10MinSamples) / span
-	return vaneProfileP10MinWeight + (1-vaneProfileP10MinWeight)*progress
+	return vaneClamp(float64(samples-vaneProfileP10MinSamples)/span, 0, 1)
 }
 
 type vaneThroughputProfileSample struct {

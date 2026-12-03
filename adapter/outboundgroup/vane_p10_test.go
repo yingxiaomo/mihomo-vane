@@ -14,7 +14,7 @@ func TestVaneThroughputP10Floor(t *testing.T) {
 	spiky := vaneMetricsSnapshot{
 		throughput: vaneMetricEstimate{value: math.Log(90_000_000), confidence: 1, valid: true},
 		p10BPS:     2_000_000,
-		p10Samples: vaneProfileP10MinSamples,
+		p10Samples: vaneProfileP10MinSamples + 1,
 	}
 	withoutP10 := spiky
 	withoutP10.p10BPS, withoutP10.p10Samples = 0, 0
@@ -24,22 +24,23 @@ func TestVaneThroughputP10Floor(t *testing.T) {
 	sustained := vaneMetricsSnapshot{
 		throughput: vaneMetricEstimate{value: math.Log(90_000_000), confidence: 1, valid: true},
 		p10BPS:     90_000_000,
-		p10Samples: vaneProfileP10MinSamples,
+		p10Samples: vaneProfileP10MinSamples + 1,
 	}
 	require.Greater(t, scoreVaneMetricsFlat(sustained), scoreVaneMetricsFlat(spiky),
 		"a node that sustains its peak keeps the high score")
 }
 
-// P10-SCORE-02: fewer than the sample floor is not evidence; the EMA stands alone.
+// At and below the ramp's start, even a very low P10 must not change the score.
 func TestVaneThroughputP10IgnoresSparseSamples(t *testing.T) {
 	sparse := vaneMetricsSnapshot{
 		throughput: vaneMetricEstimate{value: math.Log(90_000_000), confidence: 1, valid: true},
 		p10BPS:     1_000_000,
-		p10Samples: vaneProfileP10MinSamples - 1,
 	}
-	without := sparse
-	without.p10BPS, without.p10Samples = 0, 0
-	require.Equal(t, scoreVaneMetricsFlat(without), scoreVaneMetricsFlat(sparse))
+	withoutP10 := scoreVaneMetricsFlat(sparse)
+	for _, count := range []int{vaneProfileP10MinSamples - 1, vaneProfileP10MinSamples} {
+		sparse.p10Samples = count
+		require.Equal(t, withoutP10, scoreVaneMetricsFlat(sparse), "samples=%d", count)
+	}
 }
 
 // P10-SCORE-04: the floor scales in with sample count — a handful of passive
@@ -49,39 +50,36 @@ func TestVaneThroughputP10FloorBlendsWithSamples(t *testing.T) {
 		throughput: vaneMetricEstimate{value: math.Log(90_000_000), confidence: 1, valid: true},
 		p10BPS:     2_000_000,
 	}
-	minimal := spiky
-	minimal.p10Samples = vaneProfileP10MinSamples
-	full := spiky
-	full.p10Samples = vaneProfileP10FullSamples
-	withoutP10 := spiky
-	withoutP10.p10BPS, withoutP10.p10Samples = 0, 0
-
-	require.Less(t, scoreVaneMetricsFlat(minimal), scoreVaneMetricsFlat(withoutP10),
-		"even a few samples must cost the spiky node something")
-	require.Greater(t, scoreVaneMetricsFlat(minimal), scoreVaneMetricsFlat(full),
-		"fewer samples must apply a weaker floor, not the full minimum")
+	spiky.p10Samples = vaneProfileP10MinSamples
+	start := scoreVaneMetricsFlat(spiky)
+	spiky.p10Samples++
+	first := scoreVaneMetricsFlat(spiky)
+	spiky.p10Samples = vaneProfileP10FullSamples
+	full := scoreVaneMetricsFlat(spiky)
+	require.Greater(t, start, first)
+	require.Greater(t, first, full)
+	require.InDelta(t, float64(start-full)/5, start-first, 1,
+		"the first contributing window should apply one fifth of the full penalty")
 }
 
-// P10-SCORE-05: the floor weight ramps CONTINUOUSLY. The old gate switched the
-// floor on in one step at the sample minimum (a single extra passive read
-// moved the throughput cost by 0.8), so the ramp must be checked numerically.
 func TestVaneP10FloorConfidenceRampsContinuously(t *testing.T) {
-	require.Equal(t, 0.0, vaneP10FloorConfidence(vaneProfileP10MinSamples-1),
-		"below the minimum the floor carries no weight")
-	require.Equal(t, vaneProfileP10MinWeight, vaneP10FloorConfidence(vaneProfileP10MinSamples),
-		"at the minimum the floor already bites")
-	require.Equal(t, 1.0, vaneP10FloorConfidence(vaneProfileP10FullSamples),
-		"at the full sample count the floor is applied at full weight")
-	require.Equal(t, 1.0, vaneP10FloorConfidence(vaneProfileP10FullSamples+50),
-		"beyond the full sample count the floor stays at full weight")
-	mid := vaneP10FloorConfidence(vaneProfileP10MinSamples + 1)
-	require.Greater(t, mid, vaneProfileP10MinWeight, "the ramp must start moving above the minimum")
-	require.Less(t, mid, 1.0, "the ramp must not jump to full weight")
-	// One sample must not be able to move the weight by a step.
-	span := float64(vaneProfileP10FullSamples - vaneProfileP10MinSamples)
-	expected := vaneProfileP10MinWeight + (1-vaneProfileP10MinWeight)/span
-	require.InDelta(t, expected, mid, 1e-9,
-		"the ramp is linear: one sample above the minimum adds one step of the remaining weight")
+	for i, want := range []float64{0, 0, .2, .4, .6, .8, 1, 1} {
+		samples := 10 + i
+		require.InDelta(t, want, vaneP10FloorConfidence(samples), 1e-9, "samples=%d", samples)
+	}
+}
+
+func TestVaneMissingThroughputReflectsEvidenceUsed(t *testing.T) {
+	snapshot := vaneMetricsSnapshot{p10BPS: 2_000_000, p10Samples: vaneProfileP10MinSamples}
+	parts := func() vaneScoreParts { return scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot) }
+	require.True(t, parts().throughputMissing, "a zero-weight P10 is not scoring evidence")
+	snapshot.p10Samples++
+	require.False(t, parts().throughputMissing)
+	snapshot.p10Samples = 0
+	snapshot.probeHint = vaneMetricEstimate{value: math.Log(12_000_000), confidence: .5, valid: true}
+	require.False(t, parts().throughputMissing, "a probe can be the only scoring evidence")
+	snapshot.probeHint.confidence = 0
+	require.True(t, parts().throughputMissing)
 }
 
 // P10-SCORE-06: the blended floor must not vanish when the learned estimate is

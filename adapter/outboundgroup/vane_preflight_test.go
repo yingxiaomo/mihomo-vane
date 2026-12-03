@@ -26,7 +26,7 @@ func TestVanePreflightFiltersFailedCandidates(t *testing.T) {
 	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
 	group.racing.budgetBytesHour = 64 * 1024 * 1024
 	var calls atomic.Int64
-	group.racing.preflight = func(_ context.Context, proxy C.Proxy, _ *url.URL) vanePreflightResult {
+	group.racing.preflight = func(_ context.Context, proxy C.Proxy, _ *url.URL, _ int64) vanePreflightResult {
 		calls.Add(1)
 		if proxy.Name() == "beta" {
 			return vanePreflightResult{reason: "slow-start", bytes: 16 * 1024}
@@ -48,8 +48,8 @@ func TestVanePreflightFallsBackWhenBudgetExhausted(t *testing.T) {
 	beta := newVaneTestProxy("beta", true, true)
 	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
 	group.racing.budgetBytesHour = vaneRacingMinimumReservation - 1
-	group.racing.preflight = func(context.Context, C.Proxy, *url.URL) vanePreflightResult {
-		t.Fatal("preflight must not run without budget")
+	group.racing.preflight = func(context.Context, C.Proxy, *url.URL, int64) vanePreflightResult {
+		t.Error("preflight must not run without budget")
 		return vanePreflightResult{}
 	}
 

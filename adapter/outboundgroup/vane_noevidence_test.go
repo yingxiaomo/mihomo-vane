@@ -39,6 +39,34 @@ func TestVaneNoEvidenceProbeAfterTwoSilentWindows(t *testing.T) {
 		"the second silent window funds the probe")
 }
 
+func TestVaneLiveRaceScheduleFailureRecordsOneSuppression(t *testing.T) {
+	for _, hasChallenger := range []bool{false, true} {
+		name, wantReason := "without-challenger", "group-closed"
+		if hasChallenger {
+			name, wantReason = "without-evidence", "no-evidence-candidate"
+		}
+		t.Run(name, func(t *testing.T) {
+			group, clock, flow := newVaneObservationRig(t, vaneSwitchLive)
+			if !hasChallenger {
+				alternate := "beta"
+				if flow.candidate == alternate {
+					alternate = "alpha"
+				}
+				group.mu.Lock()
+				group.coolNodeLocked(alternate, clock.Now().Add(time.Hour), false)
+				group.mu.Unlock()
+			}
+			group.stopRacing() // Make scheduling fail without closing the flow or selector.
+			for i := 0; i < 3; i++ {
+				clock.Advance(5 * time.Second)
+				require.Nil(t, flow.observe(vaneObservationLowSample()))
+			}
+			require.Equal(t, 1, countVaneEvents(group, "reconnect-suppressed", ""))
+			require.Equal(t, 1, countVaneEvents(group, "reconnect-suppressed", wantReason))
+		})
+	}
+}
+
 // NO-EVIDENCE-03: a silent window after a low sample is a stall even on the
 // first tick; only the fast-burst case waits for a second window.
 func TestVaneNoEvidenceProbeAfterLowSample(t *testing.T) {

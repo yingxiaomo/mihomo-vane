@@ -1082,7 +1082,8 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		f.noteStallVerdict(sample)
 		return nil
 	}
-	if reason == "no-evidence-candidate" {
+	suppressionRecorded := reason == "no-evidence-candidate"
+	if suppressionRecorded {
 		// NO-EVIDENCE-PROBE: a probe buys evidence. A silent window that
 		// follows a fast burst is a paused player, not a slow node, so the
 		// first one does not spend the hourly allowance. A silent window after
@@ -1095,7 +1096,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		}
 		f.recordReconnectSuppressed(reason, sample, lowWindows)
 	}
-	f.scheduleRace(sample, lowWindows, true)
+	f.scheduleRace(sample, lowWindows, suppressionRecorded)
 	return nil
 }
 

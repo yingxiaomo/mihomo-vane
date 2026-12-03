@@ -828,7 +828,8 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	// and for throughput missing is 0.60 (a middling 4.0/10), so a stale
 	// slow probe used to wash a proven-fast node down to the middle of the
 	// scale (PROBE-EVIDENCE-DECAY regression, 2026-12-03).
-	if snapshot.probeHint.valid && snapshot.probeHint.confidence > 0 {
+	hasProbeHint := snapshot.probeHint.valid && snapshot.probeHint.confidence > 0
+	if hasProbeHint {
 		hintCost := vaneClamp(vaneThroughputCost(snapshot.probeHint.value, config.throughputLowBPS, config.throughputHighBPS), 0, 1)
 		confidence := vaneClamp(snapshot.probeHint.confidence, 0, 1)
 		// A fresh probe is a direct steady-rate measurement and may move the
@@ -836,26 +837,17 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 		// the learned estimate takes over again.
 		throughput = vaneClamp(throughput+(hintCost-throughput)*confidence, 0, 1)
 	}
-	// P10-SOFT-FLOOR: the passive percentile measures what the app happened
-	// to pull, not what the node can do, and with few samples it is the
-	// window minimum — one quiet read would pin the dimension at worst.
-	// Blend it by sample confidence, full weight only at
-	// vaneProfileP10FullSamples, instead of flooring at full strength.
-	if snapshot.p10Samples >= vaneProfileP10MinSamples && snapshot.p10BPS > 0 {
-		confidence := vaneP10FloorConfidence(snapshot.p10Samples)
+	// Passive samples can be limited by the player. Blend in P10 gradually,
+	// and let it lower a score but never promote a node.
+	p10Confidence := vaneP10FloorConfidence(snapshot.p10Samples)
+	hasP10Floor := p10Confidence > 0 && snapshot.p10BPS > 0
+	if hasP10Floor {
 		floorCost := vaneClamp(vaneThroughputCost(math.Log(snapshot.p10BPS), config.throughputLowBPS, config.throughputHighBPS), 0, 1)
-		// Interpolate between the learned cost and the floor cost. A
-		// multiplicative floor (confidence*floorCost) scaled the floor
-		// towards ZERO — i.e. towards "best" — so when the learned estimate
-		// was already worse than the scaled floor the floor vanished
-		// entirely instead of damping the dimension.
-		blended := throughput + (floorCost-throughput)*confidence
-		if blended > throughput {
-			throughput = vaneClamp(blended, 0, 1)
+		if floorCost > throughput {
+			throughput += (floorCost - throughput) * p10Confidence
 		}
 	}
-	throughputMissing := (!snapshot.throughput.valid || snapshot.throughput.confidence <= 0) &&
-		snapshot.p10Samples < vaneProfileP10MinSamples
+	throughputMissing := (!snapshot.throughput.valid || snapshot.throughput.confidence <= 0) && !hasProbeHint && !hasP10Floor
 	jitter := vaneMetricCost(snapshot.jitter, vaneMetricJitter, func(value float64) float64 {
 		return vaneJitterCost(value, config.jitterGoodMillis, config.jitterBadMillis)
 	})

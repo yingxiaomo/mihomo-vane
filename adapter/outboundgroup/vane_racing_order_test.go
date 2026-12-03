@@ -65,28 +65,6 @@ func (p *vanePreflightDialProxy) DialContext(ctx context.Context, _ *C.Metadata)
 	return outbound.NewConn(raw, p), nil
 }
 
-// vaneThrottledWriter dribbles ~85KB/s so a 256KB Range read takes ~3s:
-// well below the 2Mbps preflight floor but inside the 4s timeout.
-type vaneThrottledWriter struct {
-	w http.ResponseWriter
-}
-
-func (t *vaneThrottledWriter) Write(p []byte) (int, error) {
-	for len(p) > 0 {
-		chunk := 1024
-		if len(p) < chunk {
-			chunk = len(p)
-		}
-		time.Sleep(12 * time.Millisecond)
-		n, err := t.w.Write(p[:chunk])
-		p = p[n:]
-		if err != nil {
-			return n, err
-		}
-	}
-	return len(p), nil
-}
-
 func newVanePreflightTLSEndpoint(t *testing.T, handler http.Handler) (*httptest.Server, *url.URL, *tls.Config) {
 	t.Helper()
 	server := httptest.NewTLSServer(handler)
@@ -120,7 +98,7 @@ func TestVanePreflightVaneCandidateRealEndpointPasses(t *testing.T) {
 	}))
 	proxy := newVanePreflightProxyFor(t, server)
 
-	result := preflightVaneCandidateWithTLSConfig(t.Context(), proxy, endpoint, tlsConfig)
+	result := preflightVaneCandidateWithTLSConfig(t.Context(), proxy, endpoint, vaneRacingPreflightRangeBytes, tlsConfig)
 	require.True(t, result.ok, "reason=%s", result.reason)
 	require.EqualValues(t, vaneRacingPreflightRangeBytes, result.bytes)
 }
@@ -132,29 +110,57 @@ func TestVanePreflightVaneCandidateRealEndpointRejectsNon2xx(t *testing.T) {
 	}))
 	proxy := newVanePreflightProxyFor(t, server)
 
-	result := preflightVaneCandidateWithTLSConfig(t.Context(), proxy, endpoint, tlsConfig)
+	result := preflightVaneCandidateWithTLSConfig(t.Context(), proxy, endpoint, vaneRacingPreflightRangeBytes, tlsConfig)
 	require.False(t, result.ok)
 	require.Equal(t, "non-2xx", result.reason)
 }
 
-// A node whose download path dribbles below the 2Mbps start floor is rejected
-// as slow-start even though it eventually serves the bytes.
 func TestVanePreflightVaneCandidateRealEndpointRejectsSlowStart(t *testing.T) {
-	payload := make([]byte, 256*1024)
 	server, endpoint, tlsConfig := newVanePreflightTLSEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		w.Header().Set("Content-Range", "bytes 0-262143/262144")
+		w.Header().Set("Content-Range", "bytes 0-65535/65536")
 		w.WriteHeader(http.StatusPartialContent)
-		_, _ = io.Copy(&vaneThrottledWriter{w: w}, bytesReader(payload))
+		chunk := make([]byte, 8<<10)
+		for i := 0; i < 8; i++ {
+			// 64 KiB in 800ms is slow even with the relaxed high-RTT floor.
+			time.Sleep(100 * time.Millisecond)
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
 	}))
 	proxy := newVanePreflightProxyFor(t, server)
 
-	result := preflightVaneCandidateWithTLSConfig(t.Context(), proxy, endpoint, tlsConfig)
-	require.False(t, result.ok, "slow payload must not pass the 2Mbps floor")
+	result := preflightVaneCandidateWithTLSConfig(t.Context(), proxy, endpoint, vaneRacingPreflightRangeBytes, tlsConfig)
+	require.False(t, result.ok)
 	require.Equal(t, "slow-start", result.reason)
+	require.EqualValues(t, 64<<10, result.bytes, "must judge a completed slow transfer, not a truncated one")
+}
+
+func TestVanePreflightRetries416AfterConnectionClose(t *testing.T) {
+	server, endpoint, tlsConfig := newVanePreflightTLSEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Range") {
+		case "bytes=0-524287":
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Content-Range", "bytes */8192")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		case "bytes=0-8191":
+			w.Header().Set("Content-Range", "bytes 0-8191/8192")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(make([]byte, 8<<10))
+		default:
+			t.Errorf("unexpected Range: %q", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	proxy := newVanePreflightProxyFor(t, server)
+
+	result := preflightVaneCandidateWithTLSConfig(t.Context(), proxy, endpoint, vaneRacingPreflightRangeBytes, tlsConfig)
+	require.True(t, result.ok, "reason=%s", result.reason)
+	require.EqualValues(t, 8<<10, result.bytes)
 }
 
 func bytesReader(b []byte) io.Reader { return &byteSliceReader{b: b} }

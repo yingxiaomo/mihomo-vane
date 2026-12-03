@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"testing"
 	"time"
@@ -44,22 +45,54 @@ func TestVanePreflightRangeClamp(t *testing.T) {
 // over-reserves the budget and can deny a concurrent race.
 func TestVanePreflightReservesTheActualRange(t *testing.T) {
 	clock := newVaneConnTestClock()
-	alpha := newVaneTestProxy("alpha", true, true)
-	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha)
-	group.racing.budgetBytesHour = 64 * 1024 * 1024
-	endpoint, err := url.Parse("https://example.test/down?bytes=131072")
+	alpha, beta := newVaneTestProxy("alpha", true, true), newVaneTestProxy("beta", true, true)
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
+	t.Cleanup(func() { _ = group.Close() })
+	const window = int64(8 << 10)
+	group.racing.budgetBytesHour = 2 * window
+	endpoint, err := url.Parse("https://example.test/down?bytes=8192")
 	require.NoError(t, err)
 	group.racing.url = endpoint
-	group.racing.preflight = func(context.Context, C.Proxy, *url.URL) vanePreflightResult {
-		return vanePreflightResult{ok: true, reason: "range", bytes: 131072}
+	group.racing.preflight = func(_ context.Context, _ C.Proxy, _ *url.URL, limit int64) vanePreflightResult {
+		if limit != window {
+			t.Errorf("preflight limit = %d, want %d", limit, window)
+		}
+		return vanePreflightResult{ok: true, reason: "range", bytes: window}
 	}
 
-	passed := group.preflightRaceCandidates(t.Context(), newVanePreflightTestCandidates(alpha))
+	passed := group.preflightRaceCandidates(t.Context(), newVanePreflightTestCandidates(alpha, beta))
+	require.Len(t, passed, 2, "two small ranges fit in the remaining budget")
+	require.Equal(t, 2*window, group.racingRuntime.budget.used)
+	require.Zero(t, group.racingRuntime.budget.reserved)
+}
+
+func TestVanePreflightReadsOnlyItsReservation(t *testing.T) {
+	const remaining = int64(128 << 10)
+	ranges := make(chan string, 1)
+	server, endpoint, tlsConfig := newVanePreflightTLSEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges <- r.Header.Get("Range")
+		// Some endpoints ignore Range. Reading the response must still stop at the reservation.
+		_, _ = w.Write(make([]byte, vaneRacingPreflightRangeBytes))
+	}))
+	proxy := newVanePreflightProxyFor(t, server)
+	clock := newVaneConnTestClock()
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, proxy)
+	t.Cleanup(func() { _ = group.Close() })
+	group.racing.url = endpoint
+	group.racing.budgetBytesHour = 64 << 20
+	group.racingRuntime.budget = vaneRacingBudget{startedAt: clock.Now(), used: group.racing.budgetBytesHour - remaining}
+	var result vanePreflightResult
+	group.racing.preflight = func(ctx context.Context, proxy C.Proxy, endpoint *url.URL, limit int64) vanePreflightResult {
+		result = preflightVaneCandidateWithTLSConfig(ctx, proxy, endpoint, limit, tlsConfig)
+		return result
+	}
+
+	passed := group.preflightRaceCandidates(t.Context(), newVanePreflightTestCandidates(proxy))
 	require.Len(t, passed, 1)
-	require.EqualValues(t, 131072, group.racingRuntime.budget.used,
-		"the budget must record what the endpoint served")
-	require.Zero(t, group.racingRuntime.budget.reserved,
-		"the reservation must be released after the settle")
+	require.EqualValues(t, remaining, result.bytes, "bound the read, not just the accounting")
+	require.Equal(t, "bytes=0-131071", <-ranges)
+	require.Equal(t, group.racing.budgetBytesHour, group.racingRuntime.budget.used)
+	require.Zero(t, group.racingRuntime.budget.reserved)
 }
 
 // PREFLIGHT-ORDER-01: the candidates that pass the preflight must keep the
@@ -74,7 +107,7 @@ func TestVanePreflightKeepsTheScoredOrder(t *testing.T) {
 	group, _ := newVaneGroupForTest(clock, 10, time.Hour, first, second, third)
 	group.racing.budgetBytesHour = 64 * 1024 * 1024
 	// The last candidate finishes first, the first candidate finishes last.
-	group.racing.preflight = func(_ context.Context, proxy C.Proxy, _ *url.URL) vanePreflightResult {
+	group.racing.preflight = func(_ context.Context, proxy C.Proxy, _ *url.URL, _ int64) vanePreflightResult {
 		switch proxy.Name() {
 		case "first":
 			time.Sleep(30 * time.Millisecond)
@@ -101,7 +134,7 @@ func TestVanePreflightSettleAccounting(t *testing.T) {
 	beta := newVaneTestProxy("beta", true, true)
 	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
 	group.racing.budgetBytesHour = 64 * 1024 * 1024
-	group.racing.preflight = func(_ context.Context, proxy C.Proxy, _ *url.URL) vanePreflightResult {
+	group.racing.preflight = func(_ context.Context, proxy C.Proxy, _ *url.URL, _ int64) vanePreflightResult {
 		if proxy.Name() == "alpha" {
 			return vanePreflightResult{ok: true, reason: "range", bytes: 4096}
 		}
@@ -121,7 +154,6 @@ func TestVanePreflightSettleAccounting(t *testing.T) {
 func TestVanePreflightConstants(t *testing.T) {
 	require.Equal(t, int64(512*1024), vaneRacingPreflightRangeBytes)
 	require.Equal(t, int64(64*1024), vaneRacingPreflightMinRateBytes)
-	require.Equal(t, int64(16*1024), vaneRacingPreflightMinRangeBytes)
 	require.Equal(t, 8, vaneRacingPreflightCandidates)
 	require.Equal(t, 8, vaneRacingPreflightTransferRTTFactor)
 	require.Greater(t, vaneRacingPreflightTimeout, time.Duration(0))
