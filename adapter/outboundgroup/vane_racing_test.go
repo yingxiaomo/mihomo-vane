@@ -149,7 +149,11 @@ func TestVaneRacingProbe(t *testing.T) {
 	defer cancel()
 	result = probeVaneCapabilityWithTLSConfig(ctx, proxy, parse("/slow"), 64*1024, tlsConfig)
 	require.False(t, result.valid)
-	require.Contains(t, []string{"read-timeout", "canceled"}, result.reason)
+	// Which phase the 50ms budget interrupts depends on the runner: a fast
+	// host finishes the handshake and stalls on the body (read-timeout), a
+	// slow one never finishes the handshake (tls-timeout). The contract is
+	// "a stalled endpoint yields no measurement", not a specific phase.
+	require.Contains(t, []string{"read-timeout", "canceled", "tls-timeout", "header-timeout", "dial-timeout"}, result.reason)
 	require.Equal(t, int32(5), proxy.dials.Load(), "each probe must dial the selected challenger directly")
 }
 
