@@ -1059,7 +1059,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			f.recordReconnectSuppressed(reason, sample, lowWindows)
 		}
 		if reason != "" || !plan.knownGood {
-			f.scheduleRace(sample, lowWindows, reason != "")
+			f.scheduleRaceWithCooldown(sample, lowWindows, reason != "", starving)
 		}
 		return nil
 	}
@@ -1096,7 +1096,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		}
 		f.recordReconnectSuppressed(reason, sample, lowWindows)
 	}
-	f.scheduleRace(sample, lowWindows, suppressionRecorded)
+	f.scheduleRaceWithCooldown(sample, lowWindows, suppressionRecorded, starving)
 	return nil
 }
 
@@ -1201,7 +1201,7 @@ func (f *vaneFlow) raceRequest(sample vaneThroughputObservation, lowWindows int)
 // scheduleRace schedules the probe race for this flow. suppressionRecorded
 // says the caller already recorded a suppression for this window: recording a
 // second one here made a single skipped window look like two events.
-func (f *vaneFlow) scheduleRace(sample vaneThroughputObservation, lowWindows int, suppressionRecorded bool) {
+func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lowWindows int, suppressionRecorded, skipReconnectCooldown bool) {
 	token, ok := f.beginRaceToken()
 	if !ok {
 		return
@@ -1250,6 +1250,7 @@ func (f *vaneFlow) scheduleRace(sample vaneThroughputObservation, lowWindows int
 			challenger: result.winner.name, challengerIdentity: result.winner.identity, challengerEpoch: result.winner.epoch,
 			generation: result.request.generation, raceID: result.taskID, currentBPS: sample.BitsPerSecond,
 			preparedAt: f.group.clock.Now(), totalBytes: sample.TotalBytes, age: sample.Age, lowWindows: lowWindows,
+			skipReconnectCooldown: skipReconnectCooldown,
 		}
 		f.group.diagnostics.record(vaneDiagnosticRecord{
 			kind: "handoff-would-commit", reason: result.source, handoffID: result.taskID,

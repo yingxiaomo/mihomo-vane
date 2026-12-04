@@ -427,12 +427,13 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		}
 	}
 
-	candidates = a.preflightRaceCandidates(ctx, candidates)
+	candidates = a.rotateRaceCandidates(request.targetKey, candidates, a.clock.Now())
+	candidates, lastProbed = a.preflightRaceCandidatesWithCursor(ctx, candidates)
 	if len(candidates) == 0 {
 		a.recordRaceNoWinner(request, "preflight-failed", taskID)
 		return
 	}
-	probeCandidates := a.selectRaceProbeCandidates(request.targetKey, candidates, a.clock.Now())
+	probeCandidates := firstRaceProbeCandidates(candidates)
 	if len(probeCandidates) == 0 {
 		a.recordRaceNoWinner(request, "cached-below-required", taskID)
 		return
@@ -550,11 +551,10 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 	a.recordRaceNoWinner(request, "no-qualified-challenger", taskID)
 }
 
-// selectRaceProbeCandidates rotates only paid probes, after real-target and
-// capability proofs have had their chance. Each target keeps its own bounded,
-// identity-bound cursor because target evidence can filter different
-// candidate pools. Probe failures never become business-health evidence.
-func (a *Vane) selectRaceProbeCandidates(target vaneTargetKey, candidates []vaneRaceCandidate, now time.Time) []vaneRaceCandidate {
+// rotateRaceCandidates applies the target's identity-bound paid-probe cursor
+// before preflight truncates the pool. Evidence fast paths run first, and the
+// surviving full probes must not rotate a second time.
+func (a *Vane) rotateRaceCandidates(target vaneTargetKey, candidates []vaneRaceCandidate, now time.Time) []vaneRaceCandidate {
 	a.racingRuntime.mu.Lock()
 	a.pruneRaceStateLocked(now)
 	cursor, ok := a.racingRuntime.probeCursors[target]
@@ -572,11 +572,22 @@ func (a *Vane) selectRaceProbeCandidates(target vaneTargetKey, candidates []vane
 			}
 		}
 	}
+	if start == 0 || start == len(candidates) {
+		return candidates
+	}
+	rotated := make([]vaneRaceCandidate, 0, len(candidates))
+	rotated = append(rotated, candidates[start:]...)
+	return append(rotated, candidates[:start]...)
+}
+
+func firstRaceProbeCandidates(candidates []vaneRaceCandidate) []vaneRaceCandidate {
 	selected := make([]vaneRaceCandidate, 0, vaneRacingMaxChallengers)
-	for offset := 0; offset < len(candidates) && len(selected) < vaneRacingMaxChallengers; offset++ {
-		candidate := candidates[(start+offset)%len(candidates)]
+	for _, candidate := range candidates {
 		if !candidate.capFresh {
 			selected = append(selected, candidate)
+			if len(selected) == vaneRacingMaxChallengers {
+				break
+			}
 		}
 	}
 	return selected
@@ -892,28 +903,25 @@ func vaneBudgetHourElapsed(startedAt, now time.Time) bool {
 	return end.After(start)
 }
 
+// Preserve outstanding reservations across rollover and conservatively charge
+// a probe's entire result to its settlement hour, including any carry-in bytes.
+func (a *Vane) rolloverRaceBudgetLocked(now time.Time) {
+	budget := &a.racingRuntime.budget
+	if budget.startedAt.IsZero() {
+		budget.startedAt = now
+	} else if vaneBudgetHourElapsed(budget.startedAt, now) {
+		budget.startedAt = now
+		budget.used = 0
+		a.racingRuntime.budgetResets++
+	}
+}
+
 func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time) []int64 {
 	if count <= 0 || per <= 0 {
 		return nil
 	}
+	a.rolloverRaceBudgetLocked(now)
 	budget := &a.racingRuntime.budget
-	// CALENDAR-HOUR WINDOW: the budget covers one calendar hour, not the first
-	// hour after process start. Evening demand used to inherit a window that
-	// idle-day exploration had already drained (2026-12-03: full at 20:30,
-	// 58min of evidence-blind switching), so a window whose hour has lapsed
-	// resets even with budget spent, as long as nothing is still reserved.
-	// The 64MB/h cap itself is unchanged: within any single calendar hour at
-	// most one window is live, so hourly spend still cannot exceed the cap.
-	firstWindow := budget.startedAt.IsZero()
-	if firstWindow || vaneBudgetHourElapsed(budget.startedAt, now) {
-		if budget.reserved == 0 {
-			if !firstWindow {
-				// Count only real hour rollovers; the first window is not a reset.
-				a.racingRuntime.budgetResets++
-			}
-			*budget = vaneRacingBudget{startedAt: now}
-		}
-	}
 	available := a.racing.budgetBytesHour - budget.used - budget.reserved
 	minimum := vaneRacingMinimumReservation
 	if per < minimum {
@@ -932,14 +940,13 @@ func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time)
 	return limits
 }
 
-// preflightRaceCandidates filters a wider candidate pool with the cheap
-// handshake+Range preflight, so the full probe only runs on nodes that proved
-// they can start a download. Each preflight reserves its own tiny slice of the
-// racing budget and settles with the bytes it actually read.
-func (a *Vane) preflightRaceCandidates(ctx context.Context, candidates []vaneRaceCandidate) []vaneRaceCandidate {
+// preflightRaceCandidatesWithCursor returns passing candidates in input order
+// and the last funded member, so failed preflights also advance the next round.
+// Each preflight reserves and settles its own bounded slice of the budget.
+func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates []vaneRaceCandidate) ([]vaneRaceCandidate, vaneMemberLease) {
 	preflight := a.racing.preflight
 	if preflight == nil || len(candidates) == 0 {
-		return candidates
+		return candidates, vaneMemberLease{}
 	}
 	// FRESH-FIRST: candidates with fresh capability evidence are settled by
 	// the fast paths long before this pool is consulted; preflighting them
@@ -952,7 +959,7 @@ func (a *Vane) preflightRaceCandidates(ctx context.Context, candidates []vaneRac
 	}
 	pool := unknown
 	if len(pool) == 0 {
-		return candidates
+		return candidates, vaneMemberLease{}
 	}
 	if len(pool) > vaneRacingPreflightCandidates {
 		pool = pool[:vaneRacingPreflightCandidates]
@@ -967,7 +974,7 @@ func (a *Vane) preflightRaceCandidates(ctx context.Context, candidates []vaneRac
 	}
 	limits := a.reserveRaceBudgetBytes(len(pool), rangeBytes, a.clock.Now())
 	if len(limits) == 0 {
-		return candidates
+		return candidates, vaneMemberLease{}
 	}
 	pool = pool[:len(limits)]
 	type outcome struct {
@@ -1000,7 +1007,7 @@ func (a *Vane) preflightRaceCandidates(ctx context.Context, candidates []vaneRac
 			passed = append(passed, candidate)
 		}
 	}
-	return passed
+	return passed, pool[len(pool)-1].member
 }
 
 func (a *Vane) settleRaceBudget(reserved, actual int64) {
@@ -1011,6 +1018,7 @@ func (a *Vane) settleRaceBudget(reserved, actual int64) {
 		actual = reserved
 	}
 	a.racingRuntime.mu.Lock()
+	a.rolloverRaceBudgetLocked(a.clock.Now())
 	if a.racingRuntime.budget.reserved >= reserved {
 		a.racingRuntime.budget.reserved -= reserved
 	} else {
@@ -1343,7 +1351,14 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 	if conn == nil {
 		return vaneProbeResult{reason: "nil-connection"}
 	}
-	defer conn.Close()
+	var body io.ReadCloser
+	defer func() {
+		// Stop network reads before Body.Close can drain an unaccounted tail.
+		_ = conn.Close()
+		if body != nil {
+			_ = body.Close()
+		}
+	}()
 	stopCancel := context.AfterFunc(probeCtx, func() { _ = conn.Close() })
 	defer stopCancel()
 	_ = conn.SetDeadline(time.Now().Add(vaneRacingProbeTimeout))
@@ -1391,7 +1406,7 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 		}
 		return vaneProbeResult{reason: "response-error"}
 	}
-	defer response.Body.Close()
+	body = response.Body
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		return vaneProbeResult{reason: "redirect-disallowed"}
 	}
