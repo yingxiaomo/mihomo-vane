@@ -49,6 +49,10 @@ type lockProbeRule struct {
 	proceed chan struct{}
 	once    sync.Once
 	seen    map[string]bool
+	// proxyName makes the probe resolve a proxy by name inside Match, the
+	// way a rule-match DNS lookup through a "#proxy" nameserver does.
+	proxyName string
+	proxySeen bool
 }
 
 func (r *lockProbeRule) RuleType() C.RuleType { return C.MATCH }
@@ -60,6 +64,9 @@ func (r *lockProbeRule) Match(*C.Metadata, C.RuleMatchHelper) (bool, string) {
 		for name := range RuleProviders() {
 			r.seen[name] = true
 		}
+	}
+	if r.proxyName != "" {
+		_, r.proxySeen = ProxyByName(r.proxyName)
 	}
 	return false, ""
 }
@@ -156,6 +163,56 @@ func TestRuleProvidersNestedUnderMatchDoesNotDeadlock(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("UpdateRules did not finish after match released configMux")
 	}
+}
+
+// TestProxyLookupNestedUnderMatchDoesNotDeadlock is LOCK-04: a rule that
+// resolves a domain through a nameserver behind "#proxy" looks the proxy up
+// while match holds configMux.RLock. The lookup must not re-enter configMux
+// once a writer is queued.
+func TestProxyLookupNestedUnderMatchDoesNotDeadlock(t *testing.T) {
+	previousProxies, previousProviders := Proxies(), Providers()
+	t.Cleanup(func() { UpdateProxies(previousProxies, previousProviders) })
+	snapshotTunnelRules(t)
+	UpdateProxies(map[string]C.Proxy{"dns-proxy": nil}, map[string]P.ProxyProvider{})
+	probe := &lockProbeRule{
+		entered:   make(chan struct{}),
+		proceed:   make(chan struct{}),
+		proxyName: "dns-proxy",
+	}
+	setTunnelRulesForTest([]C.Rule{probe}, nil)
+
+	matchDone := make(chan struct{})
+	go func() {
+		defer close(matchDone)
+		_, _, _ = match(&C.Metadata{Host: "lock-probe.example"}, C.RuleMatchHelper{})
+	}()
+	select {
+	case <-probe.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("match did not reach the probe rule")
+	}
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		UpdateProxies(map[string]C.Proxy{"dns-proxy": nil, "new": nil}, map[string]P.ProxyProvider{})
+	}()
+	waitForQueuedRuleWriter(t)
+
+	close(probe.proceed)
+	select {
+	case <-matchDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("match deadlocked in a nested proxy lookup")
+	}
+	require.True(t, probe.proxySeen, "the probe must actually resolve the proxy")
+	select {
+	case <-writerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateProxies did not finish after match released configMux")
+	}
+	_, published := ProxyByName("new")
+	require.True(t, published, "the queued writer must still publish")
 }
 
 // TestRuleProvidersSnapshotStaysConsistentAcrossQueuedUpdate is LOCK-03: while

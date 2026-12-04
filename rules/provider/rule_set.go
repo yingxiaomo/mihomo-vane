@@ -60,6 +60,12 @@ func (rs *RuleSet) ProviderNames() []string {
 }
 
 func (rs *RuleSet) getProvider() (P.RuleProvider, bool) {
+	// The single-entry lookup skips cloning the whole registry per connection.
+	if lookup, ok := tunnel.(interface {
+		RuleProviderByName(string) (P.RuleProvider, bool)
+	}); ok {
+		return lookup.RuleProviderByName(rs.ruleProviderName)
+	}
 	pp, ok := tunnel.RuleProviders()[rs.ruleProviderName]
 	return pp, ok
 }

@@ -37,3 +37,15 @@ func TestProxyByName(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, C.Proxy(relay), got)
 }
+
+// Rule matching asks for one provider by name on every connection; the
+// single-entry lookup must see the same registry RuleProviders clones.
+func TestRuleProviderByName(t *testing.T) {
+	snapshotTunnelRules(t)
+	setTunnelRulesForTest(nil, map[string]P.RuleProvider{"geo": nil})
+
+	_, ok := RuleProviderByName("geo")
+	require.True(t, ok)
+	_, ok = RuleProviderByName("absent")
+	require.False(t, ok)
+}

@@ -54,6 +54,11 @@ var (
 	// RuleProviders while match already holds configMux.RLock; sharing one lock
 	// would self-deadlock as soon as a writer queues.
 	ruleProvidersMu sync.RWMutex
+	// proxiesMu guards proxies and providers for the same reason: a rule that
+	// resolves a domain through a nameserver behind "#proxy" looks the proxy
+	// up inside match, which holds configMux.RLock. The writer takes both
+	// locks (configMux first) because match also reads proxies directly.
+	proxiesMu sync.RWMutex
 
 	// for compatibility, lazy init
 	tcpQueue  chan C.ConnContext
@@ -135,6 +140,10 @@ func (t tunnel) Providers() map[string]P.ProxyProvider {
 
 func (t tunnel) RuleProviders() map[string]P.RuleProvider {
 	return RuleProviders()
+}
+
+func (t tunnel) RuleProviderByName(name string) (P.RuleProvider, bool) {
+	return RuleProviderByName(name)
 }
 
 func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
@@ -229,8 +238,8 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[strin
 
 // Proxies return all proxies
 func Proxies() map[string]C.Proxy {
-	configMux.RLock()
-	defer configMux.RUnlock()
+	proxiesMu.RLock()
+	defer proxiesMu.RUnlock()
 	return maps.Clone(proxies)
 }
 
@@ -238,16 +247,16 @@ func Proxies() map[string]C.Proxy {
 // that resolve a dialer-proxy by name call it on every dial, where cloning
 // Proxies() each time would cost O(table) per connection.
 func ProxyByName(name string) (C.Proxy, bool) {
-	configMux.RLock()
-	defer configMux.RUnlock()
+	proxiesMu.RLock()
+	defer proxiesMu.RUnlock()
 	proxy, ok := proxies[name]
 	return proxy, ok
 }
 
 // Providers return all compatible providers
 func Providers() map[string]P.ProxyProvider {
-	configMux.RLock()
-	defer configMux.RUnlock()
+	proxiesMu.RLock()
+	defer proxiesMu.RUnlock()
 	return maps.Clone(providers)
 }
 
@@ -258,20 +267,33 @@ func RuleProviders() map[string]P.RuleProvider {
 	return maps.Clone(ruleProviders)
 }
 
+// RuleProviderByName looks up one rule provider without copying the whole
+// registry. Rule matching asks for a provider by name on every connection.
+func RuleProviderByName(name string) (P.RuleProvider, bool) {
+	ruleProvidersMu.RLock()
+	defer ruleProvidersMu.RUnlock()
+	provider, ok := ruleProviders[name]
+	return provider, ok
+}
+
 // UpdateProxies handle update proxies.
 func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
 	UpdateProxiesWithCommit(newProxies, newProviders, nil)
 }
 
 // UpdateProxiesWithCommit runs commit at the proxy-map publication linearization
-// point. commit must be bounded and must not perform persistence I/O.
+// point. commit must be bounded, must not perform persistence I/O, and must not
+// read the proxy table back.
 func UpdateProxiesWithCommit(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider, commit func()) {
 	configMux.Lock()
+	// Lock order is configMux -> proxiesMu everywhere.
+	proxiesMu.Lock()
 	if commit != nil {
 		commit()
 	}
 	proxies = newProxies
 	providers = newProviders
+	proxiesMu.Unlock()
 	configMux.Unlock()
 }
 
