@@ -11,7 +11,7 @@ import (
 
 func TestVaneJitterTracker(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	t.Run("JITTER-01 online mean squared deviation and ratio", func(t *testing.T) {
+	t.Run("JITTER-01 online mean squared deviation", func(t *testing.T) {
 		var tracker vaneJitterTracker
 		tracker.observeLatency(now, 10)
 		require.False(t, tracker.estimate(now).valid, "one sample cannot define jitter")
@@ -25,14 +25,12 @@ func TestVaneJitterTracker(t *testing.T) {
 		estimate := tracker.estimate(now)
 		require.True(t, estimate.valid)
 		require.InDelta(t, math.Sqrt(variance), estimate.value, 1e-12)
-		require.InDelta(t, estimate.value/mean, tracker.ratio(now), 1e-12)
 	})
 
 	t.Run("JITTER-02 one sample has no estimate", func(t *testing.T) {
 		var tracker vaneJitterTracker
 		tracker.observeLatency(now, 20)
 		require.False(t, tracker.estimate(now).valid)
-		require.Zero(t, tracker.ratio(now))
 	})
 
 	t.Run("JITTER-03 only connect observations contribute", func(t *testing.T) {

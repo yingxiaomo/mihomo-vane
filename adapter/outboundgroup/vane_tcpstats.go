@@ -60,6 +60,25 @@ func (s *vaneTCPStats) lossRate() (float64, bool) {
 	return 0, false
 }
 
+// vaneLossMinSegments is how many segments must back a live window's
+// retransmission ratio before a low-window verdict may read it: on a fresh
+// socket the cumulative ratio is noise (one handshake retransmission in a
+// dozen segments reads as heavy loss).
+const vaneLossMinSegments = 100
+
+// windowLossRate is lossRate for a live window, held back until enough
+// segments back it. The close-time read keeps lossRate: settlement books the
+// raw counters, where every socket counts.
+func (s *vaneTCPStats) windowLossRate() (float64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	if segments, _ := s.lossCounters(); segments < vaneLossMinSegments {
+		return 0, false
+	}
+	return s.lossRate()
+}
+
 // vaneTCPUnwrapDepth bounds the wrapper walk so a malicious or buggy wrapper
 // chain cannot spin the reader.
 const vaneTCPUnwrapDepth = 256

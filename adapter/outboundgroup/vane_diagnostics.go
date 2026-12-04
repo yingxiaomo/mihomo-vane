@@ -66,6 +66,15 @@ type VaneDiagnosticCounters struct {
 	LossUnsupported        uint64 `json:"lossUnsupported"`
 	StallSuspected         uint64 `json:"stallSuspected"`
 	StallAttempts          uint64 `json:"stallAttempts"`
+	// VERIFY-STALL: liveness handshakes behind a silent flow and their
+	// verdicts. VERIFY-PACED: capacity checks behind a low window; "paced"
+	// means the node had headroom and the client was pacing itself.
+	LivenessChecks  uint64 `json:"livenessChecks"`
+	LivenessAlive   uint64 `json:"livenessAlive"`
+	LivenessDead    uint64 `json:"livenessDead"`
+	CapacityChecks  uint64 `json:"capacityChecks"`
+	CapacityPaced   uint64 `json:"capacityPaced"`
+	CapacityLimited uint64 `json:"capacityLimited"`
 	// ProbeInvalidReasons splits ProbeInvalid by probe failure reason, so a
 	// rotated event ring can no longer erase why probes failed.
 	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons,omitempty"`
@@ -534,6 +543,20 @@ func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) {
 		d.snapshotData.Counters.StallAttempts++
 	case "stall-suspected":
 		d.snapshotData.Counters.StallSuspected++
+	case "liveness-check":
+		d.snapshotData.Counters.LivenessChecks++
+		if record.reason == "alive" {
+			d.snapshotData.Counters.LivenessAlive++
+		} else {
+			d.snapshotData.Counters.LivenessDead++
+		}
+	case "capacity-check":
+		d.snapshotData.Counters.CapacityChecks++
+		if record.reason == "paced" {
+			d.snapshotData.Counters.CapacityPaced++
+		} else {
+			d.snapshotData.Counters.CapacityLimited++
+		}
 	case "gray-attempt-succeeded":
 		d.snapshotData.GrayFailure.Counters.AttemptEligible++
 		d.snapshotData.GrayFailure.Counters.AttemptSucceeded++

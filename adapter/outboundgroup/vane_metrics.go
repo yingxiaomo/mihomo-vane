@@ -332,7 +332,7 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 		// Looked up from the tunnel registry on every match, mirroring the
 		// main engine's RuleSet.getProvider: registration, updates and
 		// removals are all reflected without rebuilding the group.
-		provider, ok := tunnel.RuleProviders()[r.value]
+		provider, ok := tunnel.RuleProviderByName(r.value)
 		if !ok {
 			return false
 		}
@@ -530,15 +530,6 @@ func (t vaneJitterTracker) estimate(now time.Time) vaneMetricEstimate {
 		confidence: 1 - math.Exp(-evidence/vaneSpec(vaneMetricJitter).confidenceK), valid: true}
 }
 
-func (t vaneJitterTracker) ratio(now time.Time) float64 {
-	estimate := t.estimate(now)
-	mean := t.mean.estimate(vaneMetricJitter, now)
-	if !estimate.valid || !mean.valid || mean.value <= 0 {
-		return 0
-	}
-	return estimate.value / mean.value
-}
-
 func (m *vaneDualMetric) observe(kind vaneMetricKind, now time.Time, value, quality float64) {
 	spec := vaneSpec(kind)
 	m.fast.observe(now, spec.fastHalfLife, value, quality)
@@ -651,19 +642,13 @@ type vaneMetricsSnapshot struct {
 	maxRate       vaneMetricEstimate
 	duration      vaneMetricEstimate
 	downloadTotal vaneMetricEstimate
-	// p10BPS and p10Samples carry the passive profile's 10th percentile. The
-	// throughput dimension is floored by it once the profile has enough
-	// samples: a node that spikes to 90Mbps but sustains 2Mbps must not rank
-	// like a real 90Mbps line.
-	p10BPS     float64
-	p10Samples int
 	// probeHint carries a racing-probe throughput reading with the probe
 	// evidence confidence (1 = inside the TTL, fading to 0 over the second
-	// TTL). It is a HINT, not a replacement for the learned estimate: the
-	// throughput dimension blends it with the learned cost by confidence so
-	// that an ageing probe decays back to what the node was learning, not to
-	// the neutral missing cost (which would let a stale slow probe wash a
-	// proven-fast node's score down to the middle of the scale).
+	// TTL). The throughput dimension blends it with the learned cost by
+	// confidence so that an ageing probe decays back to what the node was
+	// learning, not to the neutral missing cost (which would let a stale
+	// slow probe wash a proven-fast node's score down to the middle of the
+	// scale).
 	probeHint vaneMetricEstimate
 }
 
@@ -832,22 +817,15 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	if hasProbeHint {
 		hintCost := vaneClamp(vaneThroughputCost(snapshot.probeHint.value, config.throughputLowBPS, config.throughputHighBPS), 0, 1)
 		confidence := vaneClamp(snapshot.probeHint.confidence, 0, 1)
-		// A fresh probe is a direct steady-rate measurement and may move the
-		// dimension in either direction; as it fades the weight drops and
-		// the learned estimate takes over again.
+		// As the probe fades the weight drops and the learned estimate takes
+		// over again.
 		throughput = vaneClamp(throughput+(hintCost-throughput)*confidence, 0, 1)
 	}
-	// Passive samples can be limited by the player. Blend in P10 gradually,
-	// and let it lower a score but never promote a node.
-	p10Confidence := vaneP10FloorConfidence(snapshot.p10Samples)
-	hasP10Floor := p10Confidence > 0 && snapshot.p10BPS > 0
-	if hasP10Floor {
-		floorCost := vaneClamp(vaneThroughputCost(math.Log(snapshot.p10BPS), config.throughputLowBPS, config.throughputHighBPS), 0, 1)
-		if floorCost > throughput {
-			throughput += (floorCost - throughput) * p10Confidence
-		}
-	}
-	throughputMissing := (!snapshot.throughput.valid || snapshot.throughput.confidence <= 0) && !hasProbeHint && !hasP10Floor
+	// CAPACITY-FROM-PROBES: the passive percentile used to floor this
+	// dimension. It measured what the client asked for (2026-12-02: 92% of
+	// all windows under 5Mbps, a 5s median), so it floored every node that
+	// carried ordinary traffic and erased the difference between nodes.
+	throughputMissing := (!snapshot.throughput.valid || snapshot.throughput.confidence <= 0) && !hasProbeHint
 	jitter := vaneMetricCost(snapshot.jitter, vaneMetricJitter, func(value float64) float64 {
 		return vaneJitterCost(value, config.jitterGoodMillis, config.jitterBadMillis)
 	})

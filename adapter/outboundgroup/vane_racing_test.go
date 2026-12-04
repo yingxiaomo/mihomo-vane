@@ -48,7 +48,12 @@ func configureVaneSwitchForTest(t *testing.T, group *Vane, mode vaneSwitchMode) 
 	config, err := newVaneRacingConfig(VaneOption{Vane: &enabled})
 	require.NoError(t, err)
 	group.racing = config
+	// Like the preflight, the production liveness handshake and capacity
+	// probe would dial out from a fake node; tests that exercise them inject
+	// their own.
 	group.racing.preflight = nil
+	group.racing.liveness = nil
+	group.racing.capacity = nil
 	group.switchMode = mode
 }
 
@@ -155,6 +160,53 @@ func TestVaneRacingProbe(t *testing.T) {
 	// "a stalled endpoint yields no measurement", not a specific phase.
 	require.Contains(t, []string{"read-timeout", "canceled", "tls-timeout", "header-timeout", "dial-timeout"}, result.reason)
 	require.Equal(t, int32(5), proxy.dials.Load(), "each probe must dial the selected challenger directly")
+}
+
+// PROBE-LIMIT-01: a racing endpoint whose body is shorter than the probe
+// window caps the probe and its reservation at that size. The fixed window
+// read every such body to an early-eof and still reserved the full 8MB for it.
+func TestVaneRacingProbeLimitFollowsEndpointSize(t *testing.T) {
+	parse := func(raw string) *url.URL {
+		endpoint, err := url.Parse(raw)
+		require.NoError(t, err)
+		return endpoint
+	}
+	for _, test := range []struct {
+		raw   string
+		limit int64
+	}{
+		{raw: "https://speed.example/__down?bytes=1048576", limit: 1 << 20},
+		{raw: "https://speed.example/__down?bytes=33554432", limit: vaneRacingProbeByteCap},
+		{raw: "https://speed.example/__down", limit: vaneRacingProbeByteCap},
+		{raw: "https://speed.example/__down?bytes=abc", limit: vaneRacingProbeByteCap},
+	} {
+		require.Equal(t, test.limit, vaneProbeLimitFor(parse(test.raw)), test.raw)
+	}
+	require.Equal(t, int64(256*1024), vanePreflightRangeFor(parse("https://speed.example/__down?bytes=262144")))
+	require.Equal(t, vaneRacingPreflightRangeBytes, vanePreflightRangeFor(parse("https://speed.example/__down?bytes=1048576")))
+
+	// The reservation follows: two probes on a 1MB endpoint hold 2MB, not 16MB.
+	clock := newVaneConnTestClock()
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, newVaneTestProxy("alpha", true, true))
+	t.Cleanup(func() { _ = group.Close() })
+	group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour << 20
+	group.racing.url = parse("https://speed.example/__down?bytes=1048576")
+	require.Equal(t, []int64{1 << 20, 1 << 20}, group.reserveRaceBudget(2, clock.Now()))
+
+	// And a real probe of a short body now ends in a valid cap-hit.
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write(make([]byte, 32*1024))
+	}))
+	server.EnableHTTP2 = false
+	server.StartTLS()
+	defer server.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	endpoint := parse(server.URL + "/__down?bytes=32768")
+	result := probeVaneCapabilityWithTLSConfig(t.Context(), newVaneNetworkTestProxy("probe"), endpoint, vaneProbeLimitFor(endpoint), &tls.Config{RootCAs: pool})
+	require.True(t, result.valid, result.reason)
+	require.True(t, result.capHit)
+	require.Equal(t, int64(32*1024), result.bytes)
 }
 
 // PROBE-BOUND-001: the measurement floor keeps a tiny body-read window from
@@ -419,6 +471,73 @@ func TestVaneRacingEngineFirstQualifiedWinsAndCancelsPeer(t *testing.T) {
 		defer group.racingRuntime.mu.Unlock()
 		return !group.racingRuntime.inFlight && len(group.racingRuntime.activeTasks) == 0
 	}, time.Second, time.Millisecond)
+}
+
+// RACE-COMPARE-01: two time-bounded probes finish at the same two seconds, so
+// completion order is handshake order, not speed. The faster lower bound wins;
+// a cap-hit still decides at once, and a stuck peer only costs one window.
+func TestVaneRacingTimeHitsCompareThroughput(t *testing.T) {
+	type probePlan struct {
+		delay  time.Duration
+		result vaneProbeResult
+	}
+	run := func(t *testing.T, plans map[string]probePlan) vaneRaceResult {
+		t.Helper()
+		clock := newVaneConnTestClock()
+		alpha, beta, gamma := newVaneTestProxy("alpha", true, true), newVaneTestProxy("beta", true, true), newVaneTestProxy("gamma", true, true)
+		group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta, gamma)
+		configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
+		configureVaneSwitchForTest(t, group, vaneSwitchLive)
+		group.racing.probe = func(ctx context.Context, proxy C.Proxy, _ *url.URL, _ int64) vaneProbeResult {
+			plan := plans[proxy.Name()]
+			select {
+			case <-time.After(plan.delay):
+				return plan.result
+			case <-ctx.Done():
+				return vaneProbeResult{reason: "canceled", bytes: 1024}
+			}
+		}
+		request := newVaneRaceRequestForTest(t, group, &C.Metadata{Host: "rr.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+		resultCh := make(chan vaneRaceResult, 1)
+		scheduled, reason := group.scheduleReconnectRace(request, func(result vaneRaceResult) { resultCh <- result })
+		require.True(t, scheduled, reason)
+		select {
+		case result := <-resultCh:
+			return result
+		case <-time.After(2*vaneRacingProbeDuration + time.Second):
+			t.Fatal("race did not decide within one compare window")
+			return vaneRaceResult{}
+		}
+	}
+	timeHit := func(mbps float64) vaneProbeResult {
+		return vaneProbeResult{valid: true, reason: "time-hit", bytes: int64(mbps * 1e6 / 8 * vaneRacingProbeDuration.Seconds()), duration: vaneRacingProbeDuration, lowerBoundBPS: mbps * 1e6}
+	}
+	capHit := func(mbps float64) vaneProbeResult {
+		return vaneProbeResult{valid: true, reason: "cap-hit", bytes: vaneRacingProbeByteCap, duration: time.Second, lowerBoundBPS: mbps * 1e6, capHit: true}
+	}
+
+	t.Run("faster window result wins", func(t *testing.T) {
+		result := run(t, map[string]probePlan{"beta": {result: timeHit(12)}, "gamma": {delay: 150 * time.Millisecond, result: timeHit(25)}})
+		require.Equal(t, "gamma", result.winner.name)
+		require.Equal(t, 25_000_000.0, result.lowerBoundBPS)
+	})
+	t.Run("invalid peer landing last keeps the winner", func(t *testing.T) {
+		// The winner qualifies first and waits for its peer; the peer then
+		// fails. That last outcome must not turn the round into "no winner".
+		tooSlow := vaneProbeResult{reason: "read-timeout", bytes: 512 * 1024, duration: vaneRacingProbeTimeout}
+		result := run(t, map[string]probePlan{"beta": {result: timeHit(20)}, "gamma": {delay: 150 * time.Millisecond, result: tooSlow}})
+		require.Equal(t, "beta", result.winner.name)
+		require.Equal(t, 20_000_000.0, result.lowerBoundBPS)
+	})
+	t.Run("cap-hit decides at once", func(t *testing.T) {
+		result := run(t, map[string]probePlan{"beta": {result: capHit(40)}, "gamma": {delay: 150 * time.Millisecond, result: capHit(90)}})
+		require.Equal(t, "beta", result.winner.name)
+	})
+	t.Run("stuck peer costs one window", func(t *testing.T) {
+		result := run(t, map[string]probePlan{"beta": {result: timeHit(12)}, "gamma": {delay: time.Minute, result: timeHit(25)}})
+		require.Equal(t, "beta", result.winner.name)
+		require.Equal(t, 12_000_000.0, result.lowerBoundBPS)
+	})
 }
 
 // RACE-IDENTITY-001: a same-name replacement must not inherit probe results.

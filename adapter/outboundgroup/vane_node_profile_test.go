@@ -200,6 +200,22 @@ func TestVaneNodeRecordMaxRate(t *testing.T) {
 	require.Equal(t, 50_000_000.0, state.maxDownloadRate)
 }
 
+// MAX-RATE-AGE-01: the stamp belongs to the peak. Restamping it on every
+// window kept a one-off peak alive for as long as the node carried traffic.
+func TestVaneNodeMaxRateAgesOut(t *testing.T) {
+	now := time.Now()
+	var state vaneNodeState
+	state.recordMaxRate(now, 50_000_000)
+	state.recordMaxRate(now.Add(vaneProfileAgeReset-time.Minute), 10_000_000)
+	require.Equal(t, 50_000_000.0, state.maxDownloadRate, "inside the window the peak only rises")
+	require.Equal(t, now, state.maxRateAt, "a slower window does not restamp the peak")
+	expired := now.Add(vaneProfileAgeReset + time.Minute)
+	state.recordMaxRate(expired, 5_000_000)
+	require.Equal(t, 5_000_000.0, state.maxDownloadRate, "an expired peak restarts from the current sample")
+	require.Equal(t, expired, state.maxRateAt)
+	require.True(t, state.maxRateEstimate(expired).valid)
+}
+
 // PERSIST-C-06: the real persist builder carries the profile counters, not just
 // a hand-built payload.
 func TestVanePersistProfileRoundTrip(t *testing.T) {

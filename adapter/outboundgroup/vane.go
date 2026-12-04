@@ -153,10 +153,13 @@ func (s *vaneNodeState) recordMaxRate(now time.Time, bitsPerSecond float64) {
 	if bitsPerSecond <= 0 || math.IsNaN(bitsPerSecond) || math.IsInf(bitsPerSecond, 0) {
 		return
 	}
-	if bitsPerSecond > s.maxDownloadRate {
+	// MAX-RATE-AGE: the stamp belongs to the peak, not to the latest window.
+	// Restamping it on every sample kept a one-off peak alive for as long as
+	// the node carried traffic, so the 7-day reset never fired.
+	if !s.profileFresh(now, s.maxRateAt) || bitsPerSecond > s.maxDownloadRate {
 		s.maxDownloadRate = bitsPerSecond
+		s.maxRateAt = now
 	}
-	s.maxRateAt = now
 }
 
 func (s *vaneNodeState) profileFresh(now time.Time, at time.Time) bool {
@@ -205,10 +208,6 @@ func (s vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMetr
 	snapshot.maxRate = s.maxRateEstimate(now)
 	snapshot.duration = s.durationEstimate(now)
 	snapshot.downloadTotal = s.downloadTotalEstimate(now)
-	if p10, samples, ok := s.metrics(transport).profile.percentile10Samples(now); ok {
-		snapshot.p10BPS = p10
-		snapshot.p10Samples = samples
-	}
 	return snapshot
 }
 
@@ -297,10 +296,9 @@ type vaneAnchor struct {
 // (v3): one 60s stickiness so a burst of connections to the same host keeps
 // one exit. Switch throttling lives in the ledger, not here.
 type vaneStickyChoice struct {
-	name       string
-	identity   string
-	expiresAt  time.Time
-	lastSwitch time.Time
+	name      string
+	identity  string
+	expiresAt time.Time
 }
 
 type vaneCooldownKey struct {
@@ -395,6 +393,9 @@ type Vane struct {
 	// stops with racingRuntime.ctx on Close.
 	flowSet      map[*vaneFlow]struct{}
 	watchdogOnce sync.Once
+	// livenessThisTick counts the VERIFY-STALL handshakes of the current
+	// watchdog tick. Only the watchdog goroutine touches it.
+	livenessThisTick int
 }
 
 func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Vane, error) {
@@ -1182,14 +1183,19 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// PROBE-EVIDENCE-PICK: a node that went bad keeps its 7-day learning
 		// score because every flow left it and no fresh samples arrive — the
 		// 2026-11-28 outage (probe 0.15Mbps, pick tp=0.42, twice in a row).
-		// A fresh non-cap-hit probe is the newest steady-rate measurement;
-		// cap the estimate at it. A cap-hit record only proves a floor, so it
-		// never demotes. Match by name+identity: the probed epoch goes stale
-		// after an innocent promotion. Newer evidence supersedes older epochs,
+		// CAPACITY-FROM-PROBES: a probe is the only throughput evidence that
+		// measures the node. The passive estimate measures what the client
+		// asked for (2026-12-02: 92% of all windows under 5Mbps), so it can
+		// neither clear a node that went bad nor rank one that was never
+		// picked for a big transfer. A timed probe measured the steady rate
+		// and replaces the estimate in either direction; a cap-hit record only
+		// proves a floor, so it may raise the estimate and never lower it.
+		// Match by name+identity: the probed epoch goes stale after an
+		// innocent promotion. Newer evidence supersedes older epochs,
 		// including a cap-hit result that must not inherit an old demotion.
 		// PROBE-GAP-DEMOTE: a record real traffic demoted is admission
 		// evidence only — the app-limited window that lowered it is not a
-		// steady-rate measurement — so it never caps the pick; the learned
+		// steady-rate measurement — so it never sets the pick; the learned
 		// estimate stands as if no fresh probe existed.
 		var latestCap vaneFreshCapability
 		var latestEpoch uint64
@@ -1203,17 +1209,17 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				latestCap, latestEpoch, capFound = capRec, capLease.epoch, true
 			}
 		}
-		if capFound && !latestCap.capHit && !latestCap.demoted {
+		if capFound && !latestCap.demoted {
 			// Throughput estimates use the same log(bit/s) scale as learned metrics.
 			logBPS := vaneLogClamp(latestCap.bps, 8_192, 1_000_000_000)
-			if !snapshot.throughput.valid || logBPS < snapshot.throughput.value {
+			if !latestCap.capHit || !snapshot.throughput.valid || logBPS > snapshot.throughput.value {
 				// PROBE-EVIDENCE-DECAY: the old cap switched off at the 10min
 				// TTL hard edge, so a proven node's score jumped the moment
 				// its record aged out and margin re-rankings oscillated
 				// (2026-12-03 evening: p10=35M node lost within 5min of its
 				// probe). Full strength through the fresh window, then a
 				// linear fade over the second TTL until gone.
-				confidence := vaneProbeEvidenceFreshness(now, latestCap.observedAt)
+				//
 				// PROBE-HINT (not a replacement): the probe reading is stored
 				// as a HINT and the throughput dimension blends it with the
 				// learned estimate by confidence. Overwriting the estimate
@@ -1223,14 +1229,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				// a proven-fast node's score to the middle of the scale.
 				// A confidence of 0 means the record has no evidential value
 				// left: it must not touch the estimate at all.
-				//
-				// The hint only applies when the probe is WORSE than the
-				// learned estimate (logBPS < value): a probe that is faster
-				// than the app-limited learning says nothing new about the
-				// node's sustained rate, and letting it raise the dimension
-				// would let one lucky probe promote a node. With no learned
-				// estimate at all the probe is the only evidence there is.
-				if confidence > 0 && (!snapshot.throughput.valid || logBPS < snapshot.throughput.value) {
+				if confidence := vaneProbeEvidenceFreshness(now, latestCap.observedAt); confidence > 0 {
 					snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: confidence, valid: true}
 				}
 			}

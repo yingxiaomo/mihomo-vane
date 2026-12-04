@@ -31,6 +31,10 @@ const (
 	// fills a small byte cap in a fraction of a second, which cannot measure
 	// 50-100Mbps. Two seconds of sustained transfer is enough to rank speeds.
 	vaneRacingProbeDuration = 2 * time.Second
+	// vaneRacingCompareWait is how long a qualifying time-hit waits for its
+	// peer before the race decides. Both probes start together, so a peer
+	// still running one window later is slower or stuck in its handshake.
+	vaneRacingCompareWait = vaneRacingProbeDuration
 	// Allow dial/TLS setup and the bounded download to finish within one probe.
 	vaneRacingProbeTimeout       = 8 * time.Second
 	vaneRacingMaxChallengers     = 2
@@ -114,6 +118,8 @@ type vaneRacingConfig struct {
 	budgetBytesHour int64
 	probe           vaneProbeFunc
 	preflight       vanePreflightFunc
+	liveness        vaneLivenessFunc
+	capacity        vaneProbeFunc
 }
 
 type vaneProbeFunc func(context.Context, C.Proxy, *url.URL, int64) vaneProbeResult
@@ -209,6 +215,7 @@ type vaneRacingRuntime struct {
 	capabilities  map[vaneMemberLease]vaneCapabilityRecord
 	noWinnerUntil map[vaneTargetKey]time.Time
 	probeCursors  map[vaneTargetKey]vaneRaceProbeCursor
+	liveness      map[string]vaneLivenessState
 	budget        vaneRacingBudget
 	budgetResets  int64
 	closed        bool
@@ -228,8 +235,15 @@ func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 		return vaneRacingConfig{}, fmt.Errorf("racing-url must not contain a fragment")
 	}
 	config.url = parsed
+	// A short body caps what a probe can measure however fast the line is:
+	// N bytes over the probe window is at most N*8/window bit/s.
+	if size := vaneEndpointBytes(parsed); size > 0 && size < vaneRacingProbeByteCap {
+		log.Warnln("Vane: racing-url bytes=%d caps every probe at about %.0f Mbps", size, float64(size*8)/vaneRacingProbeDuration.Seconds()/1e6)
+	}
 	config.probe = probeVaneCapability
 	config.preflight = preflightVaneCandidate
+	config.liveness = livenessVanePath
+	config.capacity = probeVaneCapability
 	return config, nil
 }
 
@@ -242,6 +256,7 @@ func newVaneRacingRuntime() vaneRacingRuntime {
 		capabilities:  make(map[vaneMemberLease]vaneCapabilityRecord),
 		noWinnerUntil: make(map[vaneTargetKey]time.Time),
 		probeCursors:  make(map[vaneTargetKey]vaneRaceProbeCursor),
+		liveness:      make(map[string]vaneLivenessState),
 	}
 }
 
@@ -470,83 +485,129 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 	}
 
 	remaining := len(probeCandidates)
+	// RACE-COMPARE: a time-bounded probe says nothing about a peer that is
+	// still inside its own window — two time-hits finish at the same two
+	// seconds, so completion order is handshake order, not speed. Hold the
+	// first qualifying window result for one more window and keep the faster
+	// lower bound. A cap-hit already outran what a window can measure, so it
+	// decides at once.
+	var best outcome
+	bestSet := false
+	var compare *time.Timer
+	var compareC <-chan time.Time
+	decide := false
+	// absorb books one finished probe and reports whether the race can decide.
+	absorb := func(probed outcome) bool {
+		result := probed.result
+		kind := "race-probe-invalid"
+		if result.valid {
+			kind = "race-probe-success"
+		} else if errors.Is(probeCtx.Err(), context.Canceled) && result.reason == "canceled" {
+			kind = "race-probe-canceled"
+		}
+		a.diagnostics.record(vaneDiagnosticRecord{
+			kind:       kind,
+			reason:     result.reason,
+			handoffID:  taskID,
+			target:     request.target,
+			bucket:     request.targetKey.targetScope,
+			port:       request.port,
+			from:       request.current.name,
+			to:         probed.candidate.member.name,
+			bps:        result.lowerBoundBPS,
+			totalBytes: result.bytes,
+			age:        result.duration,
+		})
+		if result.valid && a.validateRaceWinner(request, probed.candidate.member) {
+			a.racingRuntime.mu.Lock()
+			a.racingRuntime.capabilities[probed.candidate.member] = vaneCapabilityRecord{
+				lowerBoundBPS: result.lowerBoundBPS, bytes: result.bytes, capHit: result.capHit, observedAt: a.clock.Now(),
+			}
+			a.pruneCapabilitiesLocked(a.clock.Now())
+			a.racingRuntime.mu.Unlock()
+		}
+		// The last outcome to land closes the race on whatever qualified before
+		// it: an invalid peer arriving after a valid time-hit must not turn
+		// that winner into "no qualified challenger".
+		last := remaining == 0
+		if !result.valid || result.lowerBoundBPS < request.requiredBPS {
+			return last && bestSet
+		}
+		if !a.validateRaceWinner(request, probed.candidate.member) {
+			stale = true
+			a.recordRaceDiscardedStale(request, probed.candidate.member.name, taskID)
+			return last && bestSet
+		}
+		if !bestSet || result.lowerBoundBPS > best.result.lowerBoundBPS {
+			best, bestSet = probed, true
+		}
+		if remaining > 0 && !result.capHit && compare == nil {
+			compare = time.NewTimer(vaneRacingCompareWait)
+			compareC = compare.C
+		}
+		return last || result.capHit
+	}
 	for remaining > 0 {
 		select {
 		case <-ctx.Done():
 			a.diagnostics.record(vaneDiagnosticRecord{kind: "race-canceled", reason: "group-canceled", handoffID: taskID, target: request.target, bucket: request.targetKey.targetScope, port: request.port, from: request.current.name})
 			return
-		case outcome := <-outcomes:
+		case <-compareC:
+			// The window closed; a peer landing on this very tick still counts.
+			for remaining > 0 {
+				select {
+				case probed := <-outcomes:
+					remaining--
+					absorb(probed)
+					continue
+				default:
+				}
+				break
+			}
+			decide = true
+		case probed := <-outcomes:
 			remaining--
-			result := outcome.result
-			kind := "race-probe-invalid"
-			if result.valid {
-				kind = "race-probe-success"
-			} else if errors.Is(probeCtx.Err(), context.Canceled) && result.reason == "canceled" {
-				kind = "race-probe-canceled"
+			decide = absorb(probed)
+		}
+		if !decide {
+			continue
+		}
+		if compare != nil {
+			compare.Stop()
+		}
+		probeCancel()
+		noWinner = false
+		a.recordRaceQualified(request, taskID, best.candidate.member, best.result.lowerBoundBPS, "probe")
+		callback(vaneRaceResult{request: request, taskID: taskID, winner: best.candidate.member, lowerBoundBPS: best.result.lowerBoundBPS, source: "probe"})
+		for remaining > 0 {
+			drained := <-outcomes
+			remaining--
+			drainedKind := "race-probe-invalid"
+			if drained.result.valid {
+				// A probe that completed (cap-hit) before the winner fired
+				// is a paid measurement: bank its capability instead of
+				// re-probing the same node next round.
+				drainedKind = "race-probe-surplus"
+			} else if errors.Is(probeCtx.Err(), context.Canceled) && drained.result.reason == "canceled" {
+				drainedKind = "race-probe-canceled"
 			}
 			a.diagnostics.record(vaneDiagnosticRecord{
-				kind:       kind,
-				reason:     result.reason,
-				handoffID:  taskID,
-				target:     request.target,
-				bucket:     request.targetKey.targetScope,
-				port:       request.port,
-				from:       request.current.name,
-				to:         outcome.candidate.member.name,
-				bps:        result.lowerBoundBPS,
-				totalBytes: result.bytes,
-				age:        result.duration,
+				kind: drainedKind, reason: drained.result.reason, handoffID: taskID,
+				target: request.target, bucket: request.targetKey.targetScope, port: request.port,
+				from: request.current.name, to: drained.candidate.member.name,
+				bps:        drained.result.lowerBoundBPS,
+				totalBytes: drained.result.bytes, age: drained.result.duration,
 			})
-			if result.valid && a.validateRaceWinner(request, outcome.candidate.member) {
+			if drained.result.valid && a.validateRaceWinner(request, drained.candidate.member) {
 				a.racingRuntime.mu.Lock()
-				a.racingRuntime.capabilities[outcome.candidate.member] = vaneCapabilityRecord{
-					lowerBoundBPS: result.lowerBoundBPS, bytes: result.bytes, capHit: result.capHit, observedAt: a.clock.Now(),
+				a.racingRuntime.capabilities[drained.candidate.member] = vaneCapabilityRecord{
+					lowerBoundBPS: drained.result.lowerBoundBPS, bytes: drained.result.bytes, capHit: drained.result.capHit, observedAt: a.clock.Now(),
 				}
 				a.pruneCapabilitiesLocked(a.clock.Now())
 				a.racingRuntime.mu.Unlock()
 			}
-			if !result.valid || result.lowerBoundBPS < request.requiredBPS {
-				continue
-			}
-			if !a.validateRaceWinner(request, outcome.candidate.member) {
-				stale = true
-				a.recordRaceDiscardedStale(request, outcome.candidate.member.name, taskID)
-				continue
-			}
-			probeCancel()
-			noWinner = false
-			a.recordRaceQualified(request, taskID, outcome.candidate.member, result.lowerBoundBPS, "probe")
-			callback(vaneRaceResult{request: request, taskID: taskID, winner: outcome.candidate.member, lowerBoundBPS: result.lowerBoundBPS, source: "probe"})
-			for remaining > 0 {
-				drained := <-outcomes
-				remaining--
-				drainedKind := "race-probe-invalid"
-				if drained.result.valid {
-					// A probe that completed (cap-hit) before the winner fired
-					// is a paid measurement: bank its capability instead of
-					// re-probing the same node next round.
-					drainedKind = "race-probe-surplus"
-				} else if errors.Is(probeCtx.Err(), context.Canceled) && drained.result.reason == "canceled" {
-					drainedKind = "race-probe-canceled"
-				}
-				a.diagnostics.record(vaneDiagnosticRecord{
-					kind: drainedKind, reason: drained.result.reason, handoffID: taskID,
-					target: request.target, bucket: request.targetKey.targetScope, port: request.port,
-					from: request.current.name, to: drained.candidate.member.name,
-					bps:        drained.result.lowerBoundBPS,
-					totalBytes: drained.result.bytes, age: drained.result.duration,
-				})
-				if drained.result.valid && a.validateRaceWinner(request, drained.candidate.member) {
-					a.racingRuntime.mu.Lock()
-					a.racingRuntime.capabilities[drained.candidate.member] = vaneCapabilityRecord{
-						lowerBoundBPS: drained.result.lowerBoundBPS, bytes: drained.result.bytes, capHit: drained.result.capHit, observedAt: a.clock.Now(),
-					}
-					a.pruneCapabilitiesLocked(a.clock.Now())
-					a.racingRuntime.mu.Unlock()
-				}
-			}
-			return
 		}
+		return
 	}
 	a.recordRaceNoWinner(request, "no-qualified-challenger", taskID)
 }
@@ -881,7 +942,7 @@ func (a *Vane) validateRaceWinner(request vaneRaceRequest, member vaneMemberLeas
 func (a *Vane) reserveRaceBudget(count int, now time.Time) []int64 {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
-	return a.reserveRaceBudgetBytesLocked(count, vaneRacingProbeByteCap, now)
+	return a.reserveRaceBudgetBytesLocked(count, vaneProbeLimitFor(a.racing.url), now)
 }
 
 // reserveRaceBudgetBytes reserves count reservations of per bytes each. The
@@ -1118,16 +1179,17 @@ func vaneProbeBoundDuration(duration time.Duration) time.Duration {
 
 // vaneProbeSteadyRate turns a body read into a throughput lower bound measured
 // over the post-warmup window. A probe that read its full byte limit (the
-// normal 4 MiB case) always clears twice the warmup and is timed over the
+// normal 8 MiB case) always clears twice the warmup and is timed over the
 // post-warmup window only, so slow start does not drag it down.
 //
-// A partial read that stopped short of twice the warmup — the 8s probe timeout
-// fired, or the remaining budget left only a small byte limit — is
-// deliberately timed over the whole read, slow start included, and therefore
-// errs low, matching vaneProbeBoundDuration. The bytes left after the warmup
-// on such a read are only one or two RTTs of burst; timing them alone would
-// overstate the rate, and an overstated rate moves traffic onto a node that
-// cannot sustain it, which is worse than understating a node's rate.
+// A partial read that stopped short of twice the warmup — the 2s probe window
+// or the 8s probe timeout fired, or the remaining budget or a short endpoint
+// left only a small byte limit — is deliberately timed over the whole read,
+// slow start included, and therefore errs low, matching vaneProbeBoundDuration.
+// The bytes left after the warmup on such a read are only one or two RTTs of
+// burst; timing them alone would overstate the rate, and an overstated rate
+// moves traffic onto a node that cannot sustain it, which is worse than
+// understating a node's rate.
 func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.Duration) (float64, time.Duration) {
 	window := elapsed - warmupElapsed
 	if warmupTotal <= 0 || total < 2*warmupTotal || window < vaneRacingProbeMinDuration {
@@ -1285,24 +1347,43 @@ func preflightVaneRange(ctx context.Context, proxy C.Proxy, metadata C.Metadata,
 	return vanePreflightResult{ok: true, reason: "range", bytes: read}, 0
 }
 
-// vanePreflightRangeFor clamps the preflight Range to what the endpoint
-// advertises, so a racing-url smaller than the preflight window cannot make
-// every preflight fail with an empty body.
-func vanePreflightRangeFor(endpoint *url.URL) int64 {
-	limit := vaneRacingPreflightRangeBytes
+// vaneEndpointBytes is the body size a racing endpoint declares through its
+// `bytes` query parameter; 0 when it declares nothing usable.
+func vaneEndpointBytes(endpoint *url.URL) int64 {
+	if endpoint == nil {
+		return 0
+	}
 	raw := endpoint.Query().Get("bytes")
 	if raw == "" {
-		return limit
+		return 0
 	}
 	parsed, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || parsed <= 0 {
 		// Tell a broken endpoint declaration apart from "no declaration":
 		// the fallback stays the full window either way.
-		log.Debugln("Vane: racing-url bytes=%q is not a positive integer, using the full preflight window", raw)
-		return limit
+		log.Debugln("Vane: racing-url bytes=%q is not a positive integer, using the full windows", raw)
+		return 0
 	}
-	if parsed < limit {
-		limit = parsed
+	return parsed
+}
+
+// vaneProbeLimitFor caps a full probe at what the endpoint can serve. A body
+// shorter than the window used to end every probe in early-eof, which reads as
+// a failed node, while its reservation still held the full window.
+func vaneProbeLimitFor(endpoint *url.URL) int64 {
+	if size := vaneEndpointBytes(endpoint); size > 0 && size < vaneRacingProbeByteCap {
+		return size
+	}
+	return vaneRacingProbeByteCap
+}
+
+// vanePreflightRangeFor clamps the preflight Range to what the endpoint
+// advertises, so a racing-url smaller than the preflight window cannot make
+// every preflight fail with an empty body.
+func vanePreflightRangeFor(endpoint *url.URL) int64 {
+	limit := vaneProbeLimitFor(endpoint)
+	if limit > vaneRacingPreflightRangeBytes {
+		limit = vaneRacingPreflightRangeBytes
 	}
 	return limit
 }

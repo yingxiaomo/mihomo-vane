@@ -50,10 +50,10 @@ const (
 	vaneValveThrottle     = 10 * time.Minute
 	// P1 (background mis-close): the observed rate is the delivery rate
 	// (min(node, client)), so a client that throttles briefly (background
-	// tab) looks like a slow node. A low window within this window of the
-	// last non-low sample is graced — not counted toward the trigger. It
-	// only delays a genuine collapse (by up to the grace plus the remaining
-	// windows), never cancels it.
+	// tab) looks like a slow node. A low sample within this window of the
+	// last non-low sample is too recent to blame the node, so it writes no
+	// target evidence. It still counts toward the trigger (STALL-STREAK): a
+	// bursty node must not refresh the grace forever.
 	vaneFastGrace = 30 * time.Second
 	// §2.4 stall watchdog: a flow that delivered samples and then went fully
 	// silent (open connection, zero reads) produces no windows at all, so the
@@ -315,6 +315,21 @@ type vaneFlow struct {
 	syntheticLowWindows int
 	// P1 grace: when the last non-low sample arrived (zero = never fast).
 	lastNonLowAt time.Time
+	// IDLE-SOCKET: when the last trusted low real window arrived (zero =
+	// never). A synthetic window with nothing behind it is as likely an idle
+	// client as a stalled node, so the switch it triggers is charged lightly
+	// until a reconnect confirms it (weakTrigger).
+	lastTrustedLowAt time.Time
+	// VERIFY-STALL: when the node last failed the liveness handshake (zero =
+	// never). Silence plus a dead path is strong evidence, unlike silence
+	// alone.
+	pathDeadAt time.Time
+	// VERIFY-PACED: the last capacity check that found headroom and how many
+	// said so in a row, the last that did not, and whether one is running.
+	pacedAt     time.Time
+	pacedChecks int
+	limitedAt   time.Time
+	verifying   bool
 	// §2.4: the last real sample and when it arrived. A flow that has a
 	// sample but then goes silent is a stall candidate; a flow that never
 	// sampled is just starting and is left alone.
@@ -485,6 +500,8 @@ func (a *Vane) flowWatchdogLoop() {
 // watchdog only makes "fully stalled" visible to a trigger that is otherwise
 // sample-driven.
 func (a *Vane) runFlowWatchdogTick(now time.Time) {
+	// Only this goroutine touches the per-tick liveness allowance.
+	a.livenessThisTick = 0
 	a.flowsMu.Lock()
 	flows := make([]*vaneFlow, 0, len(a.flowSet))
 	for flow := range a.flowSet {
@@ -543,6 +560,16 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		if now.Sub(since) < threshold || stallAlreadyJudged(verdictAt, since, now) {
 			return
 		}
+		if f.group.siblingDelivering(f, now) {
+			return
+		}
+		dead, verified := f.group.nodePathDead(f, now)
+		if !dead {
+			return
+		}
+		if verified {
+			f.markPathDead(now)
+		}
 		synthetic := vaneThroughputObservation{
 			BitsPerSecond: 1,
 			untrusted:     true,
@@ -575,6 +602,16 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 	if silence < tolerance || stallAlreadyJudged(verdictAt, lastRead, now) {
 		return
 	}
+	if f.group.siblingDelivering(f, now) {
+		return
+	}
+	dead, verified := f.group.nodePathDead(f, now)
+	if !dead {
+		return
+	}
+	if verified {
+		f.markPathDead(now)
+	}
 	// BPS must stay positive: observe() treats <= 0 as "no sample". The byte
 	// total is the last real cumulative total (nothing arrived since), and
 	// the age advances by the silence so the age/min-bytes gates see truth.
@@ -591,6 +628,42 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 	if action := f.observe(synthetic); action != nil {
 		f.submitPolicyAction(action, vaneActionIsImmediate(synthetic))
 	}
+}
+
+// vaneSiblingLiveness is how recently another flow to the same bucket on the
+// same node must have delivered a healthy window for a silent flow to read as
+// an idle client rather than a stalled node.
+const vaneSiblingLiveness = vaneFastGrace
+
+// IDLE-SOCKET: the watchdog cannot tell a finished transfer that sits in
+// keep-alive from a node that stopped delivering — both are an open socket
+// with no reads. What it can tell is whether the node still serves the
+// bucket: a stalled node stops every flow it carries, so a sibling that
+// delivered a healthy window just now rules the node out, and the silent
+// flow is left alone. The match is by node as well as bucket on purpose: a
+// switch splits the bucket across two nodes, and a flow stalled on the old
+// one must not be excused by the new one serving it.
+func (a *Vane) siblingDelivering(exclude *vaneFlow, now time.Time) bool {
+	for _, sibling := range a.siblingFlows(exclude.targetKey, exclude.candidate, exclude) {
+		sibling.mu.Lock()
+		at, done := sibling.lastNonLowAt, sibling.closed || sibling.aborted
+		sibling.mu.Unlock()
+		if !done && !at.IsZero() && now.Sub(at) < vaneSiblingLiveness {
+			return true
+		}
+	}
+	return false
+}
+
+// weakTrigger reports whether the flow has no trusted low real window behind
+// its silence. Only such a switch is charged lightly at commit.
+func (f *vaneFlow) weakTrigger() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pathDeadAt.After(f.lastTrustedLowAt) {
+		return false
+	}
+	return f.lastTrustedLowAt.IsZero() || f.group.clock.Now().Sub(f.lastTrustedLowAt) > vaneEvidenceMaxAge
 }
 
 // stallToleranceLocked is how long this flow may stay silent before the
@@ -771,9 +844,9 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	if low {
 		// P1 grace: the measured rate is the delivery rate, so a brief client
 		// throttle (background tab) can dip below the line while the node is
-		// fine. A low sample within vaneFastGrace of the last non-low
-		// sample only delays the streak — it never cancels a genuine collapse,
-		// which keeps accumulating once the grace is over.
+		// fine. A low sample within vaneFastGrace of the last non-low sample
+		// is too recent to blame the node, so it writes no evidence; the
+		// streak still counts it.
 		//
 		// §6 backlog: unwritten bytes on the connection are direct proof the
 		// client is behind, which is stronger than "it was fast recently", so
@@ -802,6 +875,12 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			// rate; the watchdog only synthesizes one after the flow outlived
 			// its buffered playback time. It must not touch the streak.
 			graceReason = ""
+		case lowSignal == "throughput" && f.pacedVerifiedLocked(now):
+			// VERIFY-PACED: a capacity check measured the node with headroom
+			// over this flow, so the client is pacing itself: the window says
+			// nothing about the node and starts no streak.
+			graceReason = "verified-paced"
+			f.lowWindows = 0
 		case !f.lastNonLowAt.IsZero() && now.Sub(f.lastNonLowAt) < vaneFastGrace:
 			graceReason = "recently-fast"
 			f.lowWindows++
@@ -817,6 +896,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			f.lowWindows--
 		}
 		f.lastNonLowAt = now
+		f.resetCapacityVerdictLocked()
 		// A recovered flow invalidates any in-flight race: its result belongs
 		// to the previous low-window streak, not the next one (RACE-06).
 		f.raceToken = 0
@@ -853,6 +933,9 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		f.syntheticLowWindows = 0
 	}
 	untrusted := sample.untrusted || graceReason != ""
+	if low && !untrusted {
+		f.lastTrustedLowAt = now
+	}
 	var handoff *vaneHandoffToken
 	if !untrusted && !sample.synthetic && vaneVerdictWindow(sample) >= vaneMinVerdictWindow {
 		handoff = f.handoff
@@ -860,6 +943,11 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	}
 	f.mu.Unlock()
 
+	// VERIFY-PACED: before a throughput-low streak reaches the trigger, ask
+	// the node whether it is really the limit.
+	if !sample.synthetic && low && lowSignal == "throughput" {
+		f.group.verifyFlowCapacity(f, sample, now)
+	}
 	// Family rules still control per-sample diagnostics. Host-scoped rescue
 	// leases and preferences use the same evidence and settlement path.
 	targetScopedFlow := f.targetScoped
@@ -1170,6 +1258,7 @@ func (f *vaneFlow) completeReconnectPlan(plan *vaneReconnectPlan, sample vaneThr
 	plan.totalBytes = sample.TotalBytes
 	plan.age = sample.Age
 	plan.lowWindows = lowWindows
+	plan.weakTrigger = sample.synthetic && f.weakTrigger()
 	f.group.diagnostics.record(vaneDiagnosticRecord{
 		kind: "reconnect-prepared", target: f.target, bucket: f.targetKey.target, port: f.port,
 		from: f.candidate, to: plan.challenger, bps: sample.BitsPerSecond, totalBytes: sample.TotalBytes,
@@ -1251,6 +1340,7 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 			generation: result.request.generation, raceID: result.taskID, currentBPS: sample.BitsPerSecond,
 			preparedAt: f.group.clock.Now(), totalBytes: sample.TotalBytes, age: sample.Age, lowWindows: lowWindows,
 			skipReconnectCooldown: skipReconnectCooldown,
+			weakTrigger:           sample.synthetic && f.weakTrigger(),
 		}
 		f.group.diagnostics.record(vaneDiagnosticRecord{
 			kind: "handoff-would-commit", reason: result.source, handoffID: result.taskID,
@@ -1584,6 +1674,11 @@ type vaneReconnectPlan struct {
 	// flow has no samples yet, so lowWindows == 0 there means "no data", not
 	// "recovered".
 	skipReconnectCooldown bool
+	// weakTrigger marks a plan that only a synthetic window asked for while no
+	// trusted low real window backs it. Its commit rests the node briefly and
+	// without switch debt; the rest is upgraded when the reconnect claims the
+	// handoff lease (IDLE-SOCKET).
+	weakTrigger bool
 }
 
 // SWITCH-LEDGER: one record per target answers every "may we switch again?"
@@ -1616,6 +1711,13 @@ const (
 	// SWITCH-AWAY-COOLDOWN: the node we leave sits out this long on every
 	// target. This is what makes no-backtrack structural rather than a rule.
 	vaneSwitchAwayCooldown = 5 * time.Minute
+	// vaneWeakSwitchAwayCooldown is the rest a switch asks for when nothing
+	// but silence triggered it and no trusted low window ever said the node
+	// is slow (weakTrigger). An idle keep-alive socket looks exactly like
+	// that, so the node sits out only as long as a stalled player needs to
+	// rebuild its connection — the sticky gap. The full rest and the switch
+	// debt are charged once a reconnect claims the handoff.
+	vaneWeakSwitchAwayCooldown = vaneStickyTTL
 	// VERIFY: a landing is judged on real bytes, not the probe.
 	vaneVerifyPenaltyLowWindows = 2
 	vaneVerifyPenaltyCooldown   = 10 * time.Minute
@@ -2361,7 +2463,7 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 	// one provider per service or one provider for all streaming is the
 	// user's choice.
 	for _, name := range a.flow.ruleSets {
-		provider, ok := tunnel.RuleProviders()[name]
+		provider, ok := tunnel.RuleProviderByName(name)
 		if !ok {
 			continue
 		}

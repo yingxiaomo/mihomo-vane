@@ -165,9 +165,9 @@ func TestVaneNativeReleaseDeadlineContinuesReload(t *testing.T) {
 // TEST-PICK-PROBE-EVIDENCE-01 (2026-11-28 production incident): a node that
 // went bad keeps its 7-day learning score because all its flows left and no
 // fresh samples arrive — the pick then steers new flows onto it (probe said
-// 0.15Mbps, pick tp=0.42, twice in a row). A fresh non-cap-hit probe now caps
-// the candidate's throughput estimate; a cap-hit record is a floor and never
-// demotes.
+// 0.15Mbps, pick tp=0.42, twice in a row). A fresh non-cap-hit probe now
+// replaces the candidate's throughput estimate; a cap-hit record is a floor
+// and never demotes.
 func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -205,10 +205,22 @@ func TestVanePickUsesFreshProbeEvidence(t *testing.T) {
 			capHit:     true,
 		},
 		{
-			name:       "faster probe never upgrades learned throughput",
+			// CAPACITY-FROM-PROBES: a timed probe measures the node, the
+			// passive estimate only what the client asked for, so a faster
+			// reading replaces it.
+			name:       "faster timed probe replaces learned throughput",
 			learnedBPS: 2_000_000,
 			probeBPS:   17_800_000,
 			probeBytes: 4096,
+			wantCap:    true,
+		},
+		{
+			name:       "faster cap hit raises learned throughput",
+			learnedBPS: 2_000_000,
+			probeBPS:   40_000_000,
+			probeBytes: 4 << 20,
+			capHit:     true,
+			wantCap:    true,
 		},
 	}
 	for _, test := range tests {

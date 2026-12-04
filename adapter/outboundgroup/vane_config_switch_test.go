@@ -50,8 +50,11 @@ func TestVaneConfigSwitchRunsActualRace(t *testing.T) {
 			}
 			require.Equal(t, wantMode, group.switchMode)
 			group.clock, group.diagnostics.clock = clock, clock
-			// Tests inject the full probe; skip the production preflight dial.
+			// Tests inject the full probe; skip the production preflight, liveness
+			// and capacity dials (the fake proxy hands every dial the same conn).
 			group.racing.preflight = nil
+			group.racing.liveness = nil
+			group.racing.capacity = nil
 			// Three real low windows meet unchanged production age/size/credit gates.
 			var calls atomic.Int32
 			entered, release := make(chan struct{}, 1), make(chan struct{})

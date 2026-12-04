@@ -142,3 +142,18 @@ func TestVaneTCPStatsLossRate(t *testing.T) {
 	_, ok = (&vaneTCPStats{}).lossRate()
 	require.False(t, ok, "a socket that never sent anything has no loss evidence")
 }
+
+// A live window waits for enough segments before its ratio may judge the node;
+// one handshake retransmission in a dozen segments is not heavy loss.
+func TestVaneTCPStatsWindowLossRateWaitsForSegments(t *testing.T) {
+	_, ok := (*vaneTCPStats)(nil).windowLossRate()
+	require.False(t, ok)
+
+	_, ok = (&vaneTCPStats{segsOut: 12, retransSegs: 1}).windowLossRate()
+	require.False(t, ok, "a fresh socket's ratio is noise")
+	rate, ok := (&vaneTCPStats{segsOut: vaneLossMinSegments, retransSegs: 6}).windowLossRate()
+	require.True(t, ok)
+	require.InDelta(t, 0.06, rate, 1e-9)
+	_, ok = (&vaneTCPStats{segsOut: 12, retransSegs: 1}).lossRate()
+	require.True(t, ok, "the close-time read keeps booking every socket")
+}

@@ -49,6 +49,9 @@ type vaneHandoffLease struct {
 	updatedAt time.Time
 	claimed   bool
 	token     *vaneHandoffToken
+	// weakTrigger: the commit rested the node only briefly. The first
+	// reconnect that claims the lease confirms the stall and upgrades the rest.
+	weakTrigger bool
 }
 
 type vaneTargetPreference struct {
@@ -196,9 +199,8 @@ func (a *Vane) stickyChoiceLocked(target string, port uint16, now time.Time) (st
 	return choice.name, choice.identity, true
 }
 
-// rememberStickyLocked pins this host to name for vaneStickyTTL and bumps the
-// 30 minute switch counter when the choice actually changes. The caller must
-// hold a.mu.
+// rememberStickyLocked pins this host to name for vaneStickyTTL. The caller
+// must hold a.mu.
 func (a *Vane) rememberStickyLocked(target string, port uint16, name string, now time.Time) {
 	if name == "" {
 		return
@@ -220,7 +222,6 @@ func (a *Vane) rememberStickyLocked(target string, port uint16, name string, now
 	key := a.stickyKeyFor(target, port)
 	choice := a.stickiness[key]
 	if choice.name != name || choice.identity != identity {
-		choice.lastSwitch = now
 		// STICKY-RENEW: only a real change of exit renews the window. Renewing
 		// on every hit pinned the host forever — each new connection pushed
 		// expiresAt out another 60s, so a slow node was never re-evaluated.
@@ -545,6 +546,11 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 					lease.claimed = true
 					a.targetHandoffs[key] = lease
 					token = lease.token
+					if lease.weakTrigger && a.sharedStateWritableLocked() {
+						// IDLE-SOCKET: the client did reconnect, so the stall was
+						// real. Charge the rest the commit held back.
+						a.coolNodeLocked(lease.from.name, now.Add(vaneSwitchAwayCooldown), true)
+					}
 				}
 				return proxy, token, "handoff"
 			} else if !transient {
@@ -663,10 +669,19 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	}
 	from := vaneMemberLease{name: plan.current, identity: plan.identity, epoch: plan.nodeEpoch}
 	// SWITCH-AWAY: the node we leave is not a candidate for five minutes on
-	// every target, which is what makes A->B->A impossible.
-	a.coolNodeLocked(plan.current, now.Add(vaneSwitchAwayCooldown), true)
+	// every target, which is what makes A->B->A impossible. A weak trigger
+	// rests it only for the reconnect window and takes no switch debt: an
+	// idle socket must not bench a healthy node (IDLE-SOCKET).
+	commitReason := ""
+	if plan.weakTrigger {
+		commitReason = "unconfirmed"
+		a.coolNodeLocked(plan.current, now.Add(vaneWeakSwitchAwayCooldown), false)
+	} else {
+		a.coolNodeLocked(plan.current, now.Add(vaneSwitchAwayCooldown), true)
+	}
 	token := a.diagnostics.recordReconnectCommit(vaneDiagnosticRecord{
 		kind:       "handoff-committed",
+		reason:     commitReason,
 		handoffID:  plan.raceID,
 		leaseID:    vaneRaceLeaseID(plan.generation, plan.raceID),
 		target:     plan.target,
@@ -699,13 +714,14 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	token.fromLease = from
 	token.toLease = to
 	a.targetHandoffs[key] = vaneHandoffLease{
-		id:        token.id,
-		key:       key,
-		from:      from,
-		to:        to,
-		expiresAt: now.Add(a.flow.hintTTL),
-		updatedAt: now,
-		token:     token,
+		id:          token.id,
+		key:         key,
+		from:        from,
+		to:          to,
+		expiresAt:   now.Add(a.flow.hintTTL),
+		updatedAt:   now,
+		token:       token,
+		weakTrigger: plan.weakTrigger,
 	}
 	a.noteSwitchLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.challenger, now)
 	return ""

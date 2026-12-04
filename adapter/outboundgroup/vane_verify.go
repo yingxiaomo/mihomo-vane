@@ -1,0 +1,257 @@
+package outboundgroup
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"strconv"
+	"time"
+
+	C "github.com/metacubex/mihomo/constant"
+)
+
+// VERIFY-STALL / VERIFY-PACED. The watchdog reads a socket and nothing else,
+// so two of its signals are ambiguous. Silence is an idle client or a node
+// that stopped delivering; a low window is a client pacing itself or a node at
+// its limit. Guessing on silence benched healthy nodes (2026-12-03/04: 118
+// handoffs committed, 5 ever measured). Both questions are answered by asking
+// the node itself for a few kilobytes instead.
+const (
+	// vaneLivenessTimeout bounds the handshake that answers "is the path from
+	// this node to the flow's own target still up".
+	vaneLivenessTimeout = 5 * time.Second
+	// vaneLivenessTrust is how long an "alive" verdict excuses silent flows on
+	// the node. It doubles with every consecutive success so an idle player
+	// costs a few handshakes an hour, and resets on a failure.
+	vaneLivenessTrustMin = 30 * time.Second
+	vaneLivenessTrustMax = 10 * time.Minute
+	// vaneLivenessStateLimit bounds the per-node verdict table.
+	vaneLivenessStateLimit = 64
+	// vaneLivenessPerTick bounds how many handshakes one watchdog tick may run.
+	vaneLivenessPerTick = 2
+	// vaneVerifyProbeBytes caps the capacity check behind a low window.
+	vaneVerifyProbeBytes = int64(1 << 20)
+	// vanePacedHeadroom is how many times the low window a node must measure
+	// before the window is read as the client pacing itself.
+	vanePacedHeadroom = 2.0
+	// vanePacedBackoff doubles with every consecutive "paced" verdict.
+	vanePacedBackoffMin = time.Minute
+	vanePacedBackoffMax = 30 * time.Minute
+)
+
+type vaneLivenessFunc func(ctx context.Context, proxy C.Proxy, host string, port uint16) bool
+
+type vaneLivenessState struct {
+	at        time.Time
+	ok        bool
+	trust     time.Duration
+	successes int
+}
+
+// livenessVanePath dials the flow's own target through the node and finishes
+// the TLS handshake on 443. It moves about ten kilobytes: counted
+// (LivenessChecks), but too small to reserve from the racing budget.
+func livenessVanePath(ctx context.Context, proxy C.Proxy, host string, port uint16) bool {
+	conn, err := dialVaneTarget(ctx, proxy, host, port)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = conn.Close() }()
+	if port != 443 {
+		return true
+	}
+	return vaneTLSHandshake(ctx, conn, host)
+}
+
+// dialVaneTarget opens a connection to host:port through the node.
+func dialVaneTarget(ctx context.Context, proxy C.Proxy, host string, port uint16) (net.Conn, error) {
+	if proxy == nil || host == "" {
+		return nil, errors.New("vane: no node or target to check")
+	}
+	metadata := &C.Metadata{NetWork: C.TCP, Type: C.INNER}
+	if err := metadata.SetRemoteAddress(net.JoinHostPort(host, strconv.Itoa(int(port)))); err != nil {
+		return nil, err
+	}
+	return proxy.DialContext(ctx, metadata)
+}
+
+// vaneTLSHandshake completes a TLS handshake under the target's name. The
+// certificate is deliberately not verified: this answers "is the path up",
+// carries no data and trusts nothing from the far end, while a verification
+// failure (router clock skew, an unusual chain) would read as a dead node and
+// bench a healthy line.
+func vaneTLSHandshake(ctx context.Context, conn net.Conn, host string) bool {
+	_ = conn.SetDeadline(time.Now().Add(vaneLivenessTimeout))
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}) //nolint:gosec // liveness only
+	return tlsConn.HandshakeContext(ctx) == nil
+}
+
+// proxyForNode resolves a member by name from the providers. Called off the
+// selection path, with no lock held.
+func (a *Vane) proxyForNode(name string) C.Proxy {
+	for _, proxy := range a.GetProxies(false) {
+		if proxy.Name() == name {
+			return proxy
+		}
+	}
+	return nil
+}
+
+// nodePathDead reports whether a silent flow's node can no longer reach the
+// flow's own target, and whether that was verified. Without a checker there is
+// nothing to verify with: the silence is judged on its own, as before.
+//
+// The handshake runs on the watchdog tick, so it delays the other flows of the
+// same tick by its duration. That is bounded twice: a verdict is reused for
+// its trust window, and at most vaneLivenessPerTick checks run per tick.
+func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
+	if a.racing.liveness == nil || f.target == "" {
+		return true, false
+	}
+	a.racingRuntime.mu.Lock()
+	state, cached := a.racingRuntime.liveness[f.candidate]
+	a.racingRuntime.mu.Unlock()
+	if cached && !state.at.IsZero() && now.Sub(state.at) < state.trust {
+		return !state.ok, true
+	}
+	if a.livenessThisTick >= vaneLivenessPerTick {
+		return false, false
+	}
+	a.livenessThisTick++
+	proxy := a.proxyForNode(f.candidate)
+	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
+	defer cancel()
+	alive := proxy != nil && a.racing.liveness(ctx, proxy, f.target, f.port)
+	a.recordLiveness(f.candidate, alive)
+	return !alive, true
+}
+
+func (a *Vane) recordLiveness(name string, alive bool) {
+	now := a.clock.Now()
+	a.racingRuntime.mu.Lock()
+	state := a.racingRuntime.liveness[name]
+	state.at, state.ok, state.trust = now, alive, vaneLivenessTrustMin
+	if alive {
+		state.successes++
+		for step := 0; step < state.successes && state.trust < vaneLivenessTrustMax; step++ {
+			state.trust *= 2
+		}
+		if state.trust > vaneLivenessTrustMax {
+			state.trust = vaneLivenessTrustMax
+		}
+	} else {
+		state.successes = 0
+	}
+	a.racingRuntime.liveness[name] = state
+	if len(a.racingRuntime.liveness) > vaneLivenessStateLimit {
+		for node, stale := range a.racingRuntime.liveness {
+			if now.Sub(stale.at) >= vaneLivenessTrustMax {
+				delete(a.racingRuntime.liveness, node)
+			}
+		}
+	}
+	a.racingRuntime.mu.Unlock()
+	reason := "dead"
+	if alive {
+		reason = "alive"
+	}
+	a.diagnostics.record(vaneDiagnosticRecord{kind: "liveness-check", reason: reason, to: name})
+}
+
+// verifyFlowCapacity asks the node of a flow that keeps reporting low
+// throughput whether it has headroom over that flow. A node measured at least
+// vanePacedHeadroom times the window is not the limit: the client is pacing
+// itself and the window starts no streak (grace "verified-paced"). Anything
+// else, including no budget or no proxy, leaves the streak as it were.
+//
+// Only a flow the watchdog could switch is worth a probe: the same size gates
+// as the trigger apply, so a keep-alive-sized flow never pays for one.
+func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation, now time.Time) {
+	config := &a.flow
+	if a.racing.capacity == nil || a.racing.url == nil || a.switchMode != vaneSwitchLive ||
+		sample.synthetic || sample.BitsPerSecond <= 0 || sample.TotalBytes < config.minBytes ||
+		(!f.targetScoped && sample.TotalBytes < vaneSwitchMinBytes) {
+		return
+	}
+	windowBPS := sample.BitsPerSecond
+	f.mu.Lock()
+	if f.verifying || !f.limitedAt.IsZero() || f.closed || f.aborted || f.pacedVerifiedLocked(now) {
+		f.mu.Unlock()
+		return
+	}
+	f.verifying = true
+	f.mu.Unlock()
+
+	proxy := a.proxyForNode(f.candidate)
+	go func() {
+		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneRacingProbeTimeout)
+		defer cancel()
+		reason, measured := "no-proxy", 0.0
+		if proxy != nil {
+			reason = "budget-denied"
+			if limits := a.reserveRaceBudgetBytes(1, vaneVerifyProbeBytes, a.clock.Now()); len(limits) > 0 {
+				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0])
+				a.settleRaceBudget(limits[0], result.bytes)
+				measured = result.lowerBoundBPS
+				reason = "limited"
+				if result.valid && result.lowerBoundBPS >= vanePacedHeadroom*windowBPS {
+					reason = "paced"
+				}
+			}
+		}
+		f.setCapacityVerdict(a.clock.Now(), reason == "paced")
+		a.diagnostics.record(vaneDiagnosticRecord{
+			kind: "capacity-check", reason: reason, target: f.target, bucket: f.targetKey.target,
+			port: f.port, from: f.candidate, bps: measured,
+		})
+	}()
+}
+
+// setCapacityVerdict books one capacity check. A "paced" verdict vouches for
+// the node for a backing-off while and drops a streak that has not reached the
+// trigger yet; any other verdict ends the check for this low episode.
+func (f *vaneFlow) setCapacityVerdict(now time.Time, paced bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verifying = false
+	if !paced {
+		f.limitedAt, f.pacedChecks = now, 0
+		return
+	}
+	f.pacedAt = now
+	if f.pacedChecks < 60 {
+		f.pacedChecks++
+	}
+	if f.lowWindows < f.group.flow.lowWindows {
+		f.lowWindows = 0
+	}
+}
+
+// pacedVerifiedLocked reports whether a capacity check still vouches for the
+// node. The caller holds f.mu.
+func (f *vaneFlow) pacedVerifiedLocked(now time.Time) bool {
+	if f.pacedAt.IsZero() {
+		return false
+	}
+	backoff := vanePacedBackoffMin
+	for step := 1; step < f.pacedChecks && backoff < vanePacedBackoffMax; step++ {
+		backoff *= 2
+	}
+	return now.Sub(f.pacedAt) < backoff
+}
+
+// resetCapacityVerdictLocked forgets the verdicts of a finished low episode.
+// The caller holds f.mu.
+func (f *vaneFlow) resetCapacityVerdictLocked() {
+	f.pacedAt, f.pacedChecks, f.limitedAt = time.Time{}, 0, time.Time{}
+}
+
+// markPathDead records that the node failed the liveness handshake: a switch
+// asked for by that evidence is charged in full, unlike a switch asked for by
+// silence alone (IDLE-SOCKET).
+func (f *vaneFlow) markPathDead(now time.Time) {
+	f.mu.Lock()
+	f.pathDeadAt = now
+	f.mu.Unlock()
+}

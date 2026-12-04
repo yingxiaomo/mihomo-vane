@@ -775,7 +775,7 @@ func (c *vaneObservedConn) throughputObservationLocked(bitsPerSecond float64, st
 	// (the kernel counters die with the socket), so it cannot serve a live
 	// window. getsockopt is local and cheap; unsupported stays false.
 	stats := vaneReadTCPStats(c.Conn)
-	observation.LossRate, observation.LossSupported = stats.lossRate()
+	observation.LossRate, observation.LossSupported = stats.windowLossRate()
 	observation.Latency, observation.LatencySupported = stats.rtt()
 	return observation
 }

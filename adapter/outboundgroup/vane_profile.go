@@ -7,10 +7,11 @@ import (
 )
 
 // Passive per-node throughput statistics — a 10th
-// percentile, a rolling peak and an hourly profile. Everything here is
-// observation only: selection never reads this struct, and scoreVaneMetrics
-// is untouched. The feed is the RAW bps sample — the log-clamped value the
-// scoring EMA sees never enters the profile.
+// percentile, a rolling peak and an hourly profile. All of it is diagnostics:
+// selection reads none of it, because a passive window measures what the
+// client asked for, not what the node can deliver (CAPACITY-FROM-PROBES).
+// The feed is the RAW bps sample — the log-clamped value the scoring EMA
+// sees never enters the profile.
 
 const (
 	vaneThroughputProfileRingSize    = 32
@@ -21,16 +22,7 @@ const (
 	// samples only nudge the estimate.
 	vaneThroughputProfileAlphaBase  = 0.4
 	vaneThroughputProfileAlphaDecay = 0.05
-	// The passive P10 has zero weight through 11 samples, then ramps up to
-	// full weight at 16 so a single extra sample cannot turn on a big penalty.
-	vaneProfileP10MinSamples  = 11
-	vaneProfileP10FullSamples = 16
 )
-
-func vaneP10FloorConfidence(samples int) float64 {
-	span := float64(vaneProfileP10FullSamples - vaneProfileP10MinSamples)
-	return vaneClamp(float64(samples-vaneProfileP10MinSamples)/span, 0, 1)
-}
 
 type vaneThroughputProfileSample struct {
 	bps float64
