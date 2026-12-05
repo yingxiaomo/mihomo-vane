@@ -469,7 +469,7 @@ func TestVaneHashPinSkipsLatencyCappedNode(t *testing.T) {
 	pinned := group.pick(metadata, vaneTransportTCP, true, false)
 	group.mu.Lock()
 	state := group.ensureProxyNodeLocked(pinned, clock.Now())
-	state.latencyMs = 400
+	state.latencyMs = 600
 	state.latencySamples = 10
 	state.latencyAt = clock.Now()
 	group.mu.Unlock()

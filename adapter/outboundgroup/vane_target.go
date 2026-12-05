@@ -718,7 +718,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 		key:         key,
 		from:        from,
 		to:          to,
-		expiresAt:   now.Add(a.flow.hintTTL),
+		expiresAt:   now.Add(vaneHandoffTTL),
 		updatedAt:   now,
 		token:       token,
 		weakTrigger: plan.weakTrigger,

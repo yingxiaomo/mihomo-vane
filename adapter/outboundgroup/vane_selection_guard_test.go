@@ -50,7 +50,7 @@ func TestVaneSelectionGuardRejectsCappedTargetMemoryAndRecovers(t *testing.T) {
 			}
 			group.mu.Unlock()
 
-			seedSelectionGuardRTT(t, group, clock, alpha, beta, 400)
+			seedSelectionGuardRTT(t, group, clock, alpha, beta, 600)
 			decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
 			require.Equal(t, alpha.Name(), decision.proxy.Name(), "a healthy under-cap candidate must beat capped target memory")
 			require.Nil(t, decision.handoff, "a rejected special candidate must not claim its handoff token")
@@ -99,7 +99,7 @@ func TestVaneSelectionGuardPreferenceFailsOpenWhenEveryHealthyCandidateIsCapped(
 	group.targetPreferences[key] = vaneTargetPreference{to: betaLease, expiresAt: now.Add(time.Minute), updatedAt: now}
 	group.mu.Unlock()
 
-	seedLatencyCapNodes(t, group, clock, alpha, beta, 400, 500, now)
+	seedLatencyCapNodes(t, group, clock, alpha, beta, 600, 700, now)
 	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
 	require.Equal(t, beta.Name(), decision.proxy.Name(), "the RTT cap must fail open when all healthy candidates are capped")
 }

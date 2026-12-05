@@ -31,6 +31,7 @@ type VaneDiagnosticCounters struct {
 	LowThroughputSamples   uint64 `json:"lowThroughputSamples"`
 	LowWindowsByLoss       uint64 `json:"lowWindowsByLoss"`
 	LowWindowsByLatency    uint64 `json:"lowWindowsByLatency"`
+	LatencyCapExcluded     uint64 `json:"latencyCapExcluded"`
 	BufferCreditDeferrals  uint64 `json:"bufferCreditDeferrals"`
 	ReconnectSuppressed    uint64 `json:"reconnectSuppressed"`
 	ReconnectPrepared      uint64 `json:"reconnectPrepared"`
@@ -93,6 +94,7 @@ type VaneDiagnosticConfig struct {
 	ReconnectCooldownMS           int64    `json:"reconnectCooldownMs"`
 	SlowCooldownMS                int64    `json:"slowCooldownMs"`
 	HintTTLMS                     int64    `json:"hintTtlMs"`
+	HandoffTTLMS                  int64    `json:"handoffTtlMs"`
 	ReconnectBudget               int      `json:"reconnectBudget"`
 	BudgetWindowMS                int64    `json:"budgetWindowMs"`
 	ChurnShadowEnabled            bool     `json:"churnShadowEnabled"`
@@ -459,6 +461,12 @@ func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) {
 		}
 	case "buffer-credit-deferred":
 		d.snapshotData.Counters.BufferCreditDeferrals++
+	case "latency-cap-excluded":
+		excluded := record.occurrences
+		if excluded <= 0 {
+			excluded = 1
+		}
+		d.snapshotData.Counters.LatencyCapExcluded += uint64(excluded)
 	case "pick-scored":
 		if record.throughputMissing {
 			d.snapshotData.Counters.ThroughputMissingPicks++

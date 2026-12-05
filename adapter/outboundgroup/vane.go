@@ -937,6 +937,7 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 		ReconnectCooldownMS:           a.flow.reconnectCooldown.Milliseconds(),
 		SlowCooldownMS:                a.flow.slowCooldown.Milliseconds(),
 		HintTTLMS:                     a.flow.hintTTL.Milliseconds(),
+		HandoffTTLMS:                  vaneHandoffTTL.Milliseconds(),
 		ReconnectBudget:               a.flow.budgetMax,
 		BudgetWindowMS:                a.flow.budgetWindow.Milliseconds(),
 		ChurnShadowEnabled:            true,

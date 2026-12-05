@@ -82,6 +82,36 @@ func newTargetGroupForTest(t *testing.T) (*Vane, *vaneConnTestClock, *vaneTestPr
 	return group, clock, alpha, beta, metadata
 }
 
+// HANDOFF-TTL: production observation on 2026-12-05 23:05 — the video flow's
+// handoff was committed at :13 and the player rebuilt its connection at :32,
+// 79 seconds later. The lease used the 15s hint TTL, so it had expired: the
+// new flow landed by score, the lease was never claimed, and handoffMeasured /
+// handoffImproved stayed zero. A handoff must stay claimable while a buffered
+// player takes its time to reconnect, and its first real window must settle it.
+func TestVaneHandoffLeaseSurvivesBufferedPlayerReconnect(t *testing.T) {
+	group, clock, _, beta, metadata := newTargetGroupForTest(t)
+	plan := prepareTargetHandoffForTest(t, group, metadata, beta)
+	require.Empty(t, group.commitTargetHandoff(plan))
+
+	clock.Advance(90 * time.Second)
+	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.NotNil(t, decision.proxy)
+	require.Equal(t, beta.Name(), decision.proxy.Name())
+	require.NotNil(t, decision.handoff, "a reconnect 90 seconds later must still claim the handoff")
+	require.Equal(t, beta.Name(), decision.handoff.to)
+
+	group.settleTargetHandoff(decision.handoff, decision.handoff.toLease, vaneThroughputObservation{
+		BitsPerSecond: 12_000_000, TotalBytes: 8 * 1024 * 1024,
+		Age: 6 * time.Second, Duration: 6 * time.Second, Delivered: true,
+	})
+	snapshot := group.VaneDiagnostics()
+	require.Positive(t, snapshot.Counters.HandoffImproved, "12 Mbps over the 1 Mbps it replaced is an improvement")
+	group.mu.Lock()
+	_, preferred := group.targetPreferences[plan.targetStateKey]
+	group.mu.Unlock()
+	require.True(t, preferred, "an improved settlement must build the target preference")
+}
+
 // TOKEN-ID-001: baseline-derived handoff IDs must live far above the race task
 // ID space. Before the dedicated baseline counter, a commit without a race
 // task ID derived its ID from the diagnostics Sequence — small numbers on a

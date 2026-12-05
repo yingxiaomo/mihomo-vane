@@ -898,9 +898,12 @@ func vaneDownloadTotalCost(logBytes float64) float64 {
 }
 
 // vaneLatencyHardCapMs is a hard pick-time filter: a node whose live-window
-// RTT EMA exceeds it is not ranked at all. 350ms is roughly a round trip most
-// of the way around the planet. Nodes without live samples are never capped.
-const vaneLatencyHardCapMs = 350.0
+// RTT EMA exceeds it is not ranked at all. 500ms keeps a pathological path
+// out while letting long-haul nodes compete on measured throughput: on the
+// 2026-12-06 router pool 56 of 154 healthy nodes measured more than 350ms
+// health-check delay (p90 482ms) and only 12 more than 500ms, so 350 removed
+// a third of the pool before the throughput score could judge it.
+const vaneLatencyHardCapMs = 500.0
 
 // vaneLatencyHardCapped reports whether the node's live-window RTT EMA
 // exceeds the hard cap. Pick and race share this one formula so the two

@@ -50,17 +50,18 @@ func seedLatencyCapNodes(t *testing.T, group *Vane, clock *vaneConnTestClock, al
 // LATENCY-CAP-01: the slower node is dropped even though it wins on loss.
 func TestVaneLatencyCapExcludesOverCap(t *testing.T) {
 	group, clock, alpha, beta, metadata := newLatencyCapGroup(t)
-	seedLatencyCapNodes(t, group, clock, alpha, beta, 400, 100, clock.Now())
+	seedLatencyCapNodes(t, group, clock, alpha, beta, 600, 100, clock.Now())
 
 	decision := group.pickInternalDecision(context.Background(), metadata, vaneTransportTCP, false, true, false)
 	require.Equal(t, "beta", decision.proxy.Name())
 	require.Equal(t, 1, countVaneEvents(group, "latency-cap-excluded", ""))
+	require.EqualValues(t, 1, group.VaneDiagnostics().Counters.LatencyCapExcluded)
 }
 
 // LATENCY-CAP-02: every candidate over the cap -> fail open, slowest dropped.
 func TestVaneLatencyCapFailOpenWhenAllCapped(t *testing.T) {
 	group, clock, alpha, beta, metadata := newLatencyCapGroup(t)
-	seedLatencyCapNodes(t, group, clock, alpha, beta, 400, 500, clock.Now())
+	seedLatencyCapNodes(t, group, clock, alpha, beta, 600, 700, clock.Now())
 
 	decision := group.pickInternalDecision(context.Background(), metadata, vaneTransportTCP, false, true, false)
 	require.Equal(t, "alpha", decision.proxy.Name())
@@ -71,6 +72,7 @@ func TestVaneLatencyCapFailOpenWhenAllCapped(t *testing.T) {
 		}
 	}
 	require.Equal(t, 2, occurrences)
+	require.EqualValues(t, 2, group.VaneDiagnostics().Counters.LatencyCapExcluded)
 }
 
 // LATENCY-CAP-03: a node with no latency samples is never capped.
@@ -86,7 +88,7 @@ func TestVaneLatencyCapIgnoresMissingSamples(t *testing.T) {
 // LATENCY-CAP-04: exactly at the cap is allowed (">", not ">=").
 func TestVaneLatencyCapBoundaryAllowsExactlyCap(t *testing.T) {
 	group, clock, alpha, beta, metadata := newLatencyCapGroup(t)
-	seedLatencyCapNodes(t, group, clock, alpha, beta, 350, 100, clock.Now())
+	seedLatencyCapNodes(t, group, clock, alpha, beta, 500, 100, clock.Now())
 
 	decision := group.pickInternalDecision(context.Background(), metadata, vaneTransportTCP, false, true, false)
 	require.Equal(t, "alpha", decision.proxy.Name())
@@ -96,7 +98,7 @@ func TestVaneLatencyCapBoundaryAllowsExactlyCap(t *testing.T) {
 // LATENCY-CAP-05: stale samples are no evidence and never cap.
 func TestVaneLatencyCapIgnoresStaleSamples(t *testing.T) {
 	group, clock, alpha, beta, metadata := newLatencyCapGroup(t)
-	seedLatencyCapNodes(t, group, clock, alpha, beta, 400, 100, clock.Now().Add(-8*24*time.Hour))
+	seedLatencyCapNodes(t, group, clock, alpha, beta, 600, 100, clock.Now().Add(-8*24*time.Hour))
 
 	decision := group.pickInternalDecision(context.Background(), metadata, vaneTransportTCP, false, true, false)
 	require.Equal(t, "alpha", decision.proxy.Name())

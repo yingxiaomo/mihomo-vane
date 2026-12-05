@@ -31,11 +31,17 @@ const (
 	vaneDefaultReconnectDelay    = 10 * time.Minute
 	vaneDefaultSlowCooldown      = 30 * time.Minute
 	vaneDefaultHintTTL           = 15 * time.Second
-	vaneDefaultChallengerRatio   = 1.25
-	vaneDefaultBudgetMax         = 20
-	vaneDefaultBudgetWindow      = 10 * time.Minute
-	vaneEvidenceMaxAge           = 10 * time.Minute
-	vaneMaximumThroughputBPS     = int64(1_000_000_000)
+	// vaneHandoffTTL is how long a committed handoff stays claimable by the
+	// reconnecting flow. The 15s hint TTL fits a plain hint, but a buffered
+	// player can rebuild its connection over a minute later (79s observed in
+	// production on 2026-12-05): the expired lease lost both the landing and
+	// the gain measurement, so handoffs were committed and never assessed.
+	vaneHandoffTTL             = 2 * time.Minute
+	vaneDefaultChallengerRatio = 1.25
+	vaneDefaultBudgetMax       = 20
+	vaneDefaultBudgetWindow    = 10 * time.Minute
+	vaneEvidenceMaxAge         = 10 * time.Minute
+	vaneMaximumThroughputBPS   = int64(1_000_000_000)
 	// B-part degradation lines. Loss reuses the 5% the loss EMA already
 	// treats as degraded (healthy paths retransmit < 1%); latency is where a
 	// video path is visibly unusable (production saw 800 ms), far above the
@@ -2365,10 +2371,17 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		handoff.targetKey = plan.targetStateKey
 		handoff.baseline = true
 	}
+	// A baseline handoff is claimed by the same buffered reconnect as a
+	// target-scoped one, so it gets the same lease lifetime; a plain hint
+	// (no token) keeps the short hint TTL.
+	hintTTL := a.flow.hintTTL
+	if handoff != nil {
+		hintTTL = vaneHandoffTTL
+	}
 	a.hints[plan.targetKey] = vaneHint{
 		candidate: plan.challenger,
 		identity:  plan.challengerIdentity,
-		expiresAt: now.Add(a.flow.hintTTL),
+		expiresAt: now.Add(hintTTL),
 		handoff:   handoff,
 	}
 	a.noteSwitchLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.challenger, now)
