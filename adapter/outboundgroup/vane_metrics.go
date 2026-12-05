@@ -902,6 +902,14 @@ func vaneDownloadTotalCost(logBytes float64) float64 {
 // of the way around the planet. Nodes without live samples are never capped.
 const vaneLatencyHardCapMs = 350.0
 
+// vaneLatencyHardCapped reports whether the node's live-window RTT EMA
+// exceeds the hard cap. Pick and race share this one formula so the two
+// selection paths cannot drift apart: a capped node must not win a race
+// (or the capability-cache fast path) that pick would never have chosen.
+func vaneLatencyHardCapped(snapshot vaneMetricsSnapshot) bool {
+	return snapshot.latency.valid && snapshot.latency.value > math.Log(vaneLatencyHardCapMs)
+}
+
 // Latency estimates are already in log(milliseconds).
 func vaneLatencyCost(logMillis, goodMillis, badMillis float64) float64 {
 	return vaneClamp((logMillis-math.Log(goodMillis))/math.Log(badMillis/goodMillis), 0, 1)

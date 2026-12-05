@@ -183,6 +183,9 @@ type vaneRaceCandidate struct {
 	// fallback worth probing. Only a stall park is skipped at commit time.
 	commitBlocked bool
 	delayZero     bool
+	// hardCapped marks a node whose live-window RTT EMA exceeds the pick
+	// latency cap. Race must not hand a flow to a node pick would refuse.
+	hardCapped bool
 }
 
 type vaneProbeResult struct {
@@ -737,7 +740,7 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		candidates = append(candidates, vaneRaceCandidate{
 			proxy: proxy, member: member, targetBPS: targetBPS, targetFresh: targetFresh,
 			scoreMicros: scoreVaneMetricsFlat(snapshot), blockUntil: blockUntil, commitBlocked: commitBlocked,
-			delayZero: item.delay == 0,
+			delayZero: item.delay == 0, hardCapped: vaneLatencyHardCapped(snapshot),
 		})
 	}
 	a.learning.mu.Unlock()
@@ -822,6 +825,23 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		available = append(available, blocked[0])
 	}
 	candidates = available
+	// LATENCY-CAP: pick refuses a node whose RTT EMA exceeds the hard cap,
+	// but the race pool never checked it, so a 900ms node with a fast probe
+	// (or a fresh capability record) could win the race and commit a handoff
+	// pick would never choose — usually wasted at the claim guard, sometimes
+	// landing the flow on the capped node. Filter capped challengers out of
+	// the final pool, which covers both the probe and capability-cache
+	// winner paths. Fail open when every available challenger is capped,
+	// matching pick's capFallback.
+	uncapped := candidates[:0]
+	for _, candidate := range candidates {
+		if !candidate.hardCapped {
+			uncapped = append(uncapped, candidate)
+		}
+	}
+	if len(uncapped) > 0 {
+		candidates = uncapped
+	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return orderRaceCandidatesLess(candidates[i], candidates[j])
 	})
@@ -1178,21 +1198,23 @@ func vaneProbeBoundDuration(duration time.Duration) time.Duration {
 }
 
 // vaneProbeSteadyRate turns a body read into a throughput lower bound measured
-// over the post-warmup window. A probe that read its full byte limit (the
-// normal 8 MiB case) always clears twice the warmup and is timed over the
-// post-warmup window only, so slow start does not drag it down.
+// over the post-warmup window, so slow start does not drag it down. The tail
+// is trusted once half a mebibyte follows the warmup: that is about what the
+// 2MiB capacity check leaves, and timing that check over the whole read
+// measured the ramp instead of the node (a 35Mbps high-RTT node read 7Mbps).
 //
-// A partial read that stopped short of twice the warmup — the 2s probe window
-// or the 8s probe timeout fired, or the remaining budget or a short endpoint
-// left only a small byte limit — is deliberately timed over the whole read,
-// slow start included, and therefore errs low, matching vaneProbeBoundDuration.
-// The bytes left after the warmup on such a read are only one or two RTTs of
-// burst; timing them alone would overstate the rate, and an overstated rate
-// moves traffic onto a node that cannot sustain it, which is worse than
-// understating a node's rate.
+// A read that stopped earlier — the 2s probe window or the 8s probe timeout
+// fired, or the remaining budget or a short endpoint left only a small byte
+// limit — is deliberately timed over the whole read, slow start included, and
+// therefore errs low, matching vaneProbeBoundDuration. The bytes left after
+// the warmup on such a read are only one or two RTTs of burst; timing them
+// alone would overstate the rate, and an overstated rate moves traffic onto a
+// node that cannot sustain it, which is worse than understating a node's rate.
 func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.Duration) (float64, time.Duration) {
 	window := elapsed - warmupElapsed
-	if warmupTotal <= 0 || total < 2*warmupTotal || window < vaneRacingProbeMinDuration {
+	// A doubled total is the wrong test: warmup is recorded at the first
+	// read past 1MiB, so a 2MiB-capped probe never reaches 2*warmupTotal.
+	if warmupTotal <= 0 || total-warmupTotal < 512*1024 || window < vaneRacingProbeMinDuration {
 		duration := vaneProbeBoundDuration(elapsed)
 		return 8 * float64(total) / duration.Seconds(), duration
 	}

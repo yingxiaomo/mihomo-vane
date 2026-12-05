@@ -1247,7 +1247,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// Computed before the literal: a candidate that goes to `capped` must
 		// carry hardCapped into the pool too, otherwise the pin would happily
 		// select a node the latency cap just excluded.
-		hardCapped := snapshot.latency.valid && snapshot.latency.value > math.Log(vaneLatencyHardCapMs)
+		hardCapped := vaneLatencyHardCapped(snapshot)
 		candidate := vaneRankedProxy{
 			proxy: proxy,
 			vaneCandidateScore: vaneCandidateScore{

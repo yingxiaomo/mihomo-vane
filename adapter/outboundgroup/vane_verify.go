@@ -22,22 +22,33 @@ const (
 	// this node to the flow's own target still up".
 	vaneLivenessTimeout = 5 * time.Second
 	// vaneLivenessTrust is how long an "alive" verdict excuses silent flows on
-	// the node. It doubles with every consecutive success so an idle player
-	// costs a few handshakes an hour, and resets on a failure.
+	// the node. It doubles with every consecutive success up to the cap below,
+	// so an idle player costs about one handshake every two minutes, and
+	// resets on a failure.
 	vaneLivenessTrustMin = 30 * time.Second
-	vaneLivenessTrustMax = 10 * time.Minute
+	// The trust cap bounds how long a dead node can hide behind a stale
+	// "alive" verdict while a resumed player buffers. Buffering does not
+	// wait ten minutes, so the cap is two.
+	vaneLivenessTrustMax = 2 * time.Minute
 	// vaneLivenessStateLimit bounds the per-node verdict table.
 	vaneLivenessStateLimit = 64
 	// vaneLivenessPerTick bounds how many handshakes one watchdog tick may run.
 	vaneLivenessPerTick = 2
-	// vaneVerifyProbeBytes caps the capacity check behind a low window.
-	vaneVerifyProbeBytes = int64(1 << 20)
+	// vaneVerifyProbeBytes caps the capacity check behind a low window. It
+	// must exceed the probe warmup (vaneRacingProbeWarmup, 1MiB) by enough
+	// tail to measure steady state: at 1MiB the whole transfer was TCP
+	// ramp on a high-RTT node and the check undermeasured a 35Mbps node
+	// at 7Mbps, convicting a client-paced flow as node-limited.
+	vaneVerifyProbeBytes = int64(2 << 20)
 	// vanePacedHeadroom is how many times the low window a node must measure
 	// before the window is read as the client pacing itself.
 	vanePacedHeadroom = 2.0
 	// vanePacedBackoff doubles with every consecutive "paced" verdict.
 	vanePacedBackoffMin = time.Minute
-	vanePacedBackoffMax = 30 * time.Minute
+	// The backoff cap bounds how long a collapsed node can hide behind a
+	// stale "client is pacing" verdict. Ten minutes of degraded playback
+	// is the most that trade is worth.
+	vanePacedBackoffMax = 10 * time.Minute
 )
 
 type vaneLivenessFunc func(ctx context.Context, proxy C.Proxy, host string, port uint16) bool
@@ -190,7 +201,14 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 		reason, measured := "no-proxy", 0.0
 		if proxy != nil {
 			reason = "budget-denied"
-			if limits := a.reserveRaceBudgetBytes(1, vaneVerifyProbeBytes, a.clock.Now()); len(limits) > 0 {
+			// Clamp the reservation to what the endpoint can serve, like a
+			// full probe: reserving bytes the body cannot deliver holds
+			// budget hostage until settlement.
+			per := vaneVerifyProbeBytes
+			if limit := vaneProbeLimitFor(a.racing.url); limit < per {
+				per = limit
+			}
+			if limits := a.reserveRaceBudgetBytes(1, per, a.clock.Now()); len(limits) > 0 {
 				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0])
 				a.settleRaceBudget(limits[0], result.bytes)
 				measured = result.lowerBoundBPS

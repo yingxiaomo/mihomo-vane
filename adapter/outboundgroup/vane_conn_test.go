@@ -1330,3 +1330,60 @@ var (
 	_ SN.ReaderPossiblyReplaceable = (*firstPacketWriteVaneCallbackConn)(nil)
 	_ SN.WriterPossiblyReplaceable = (*firstPacketWriteVaneCallbackConn)(nil)
 )
+
+// SLOW-FLOW: the relay delivers in batches, and on a slow flow the batches
+// can land more than vaneThroughputGap apart. Resetting the segment on every
+// gap — even when the sample was rejected as too short — starved such flows
+// of throughput evidence forever (smoke test 2026-12-05: a 400KB/s flow ran
+// 96s with zero samples). The segment must keep accumulating across gaps
+// until it qualifies.
+func TestVaneObservedConnSlowFlowAccumulatesAcrossGaps(t *testing.T) {
+	clock := newVaneConnTestClock()
+	var observations []vaneThroughputObservation
+	controlled := newVaneControlledConn(&vaneConnTestConn{}, clock, nil, nil,
+		func(observation vaneThroughputObservation) vanePolicyAction {
+			observations = append(observations, observation)
+			return nil
+		})
+	observed, ok := controlled.(*vaneObservedConn)
+	require.True(t, ok)
+	observed.enableDirectPolicy()
+
+	start := clock.Now()
+	// 800KB every 2.5s = 2.56Mbps delivered, batches spaced past the gap.
+	for i := 0; i < 5; i++ {
+		observed.observeRead(start.Add(time.Duration(i)*2500*time.Millisecond), 800*1024, true)
+	}
+	require.Len(t, observations, 2, "slow batched flow must produce throughput samples")
+	for _, observation := range observations {
+		require.InDelta(t, 8*float64(1600*1024)/2.5, observation.BitsPerSecond, 1)
+	}
+}
+
+// The accumulation trades one behavior: a burst-idle-burst media flow now
+// yields one idle-diluted low window where it previously yielded no sample.
+// That is deliberate — VERIFY-PACED exists to excuse client-paced flows —
+// and pinned here so the trade stays visible.
+func TestVaneObservedConnBurstIdleBurstYieldsDilutedWindow(t *testing.T) {
+	clock := newVaneConnTestClock()
+	var observations []vaneThroughputObservation
+	controlled := newVaneControlledConn(&vaneConnTestConn{}, clock, nil, nil,
+		func(observation vaneThroughputObservation) vanePolicyAction {
+			observations = append(observations, observation)
+			return nil
+		})
+	observed, ok := controlled.(*vaneObservedConn)
+	require.True(t, ok)
+	observed.enableDirectPolicy()
+
+	start := clock.Now()
+	const mib = int64(1024 * 1024)
+	// 5MiB burst over half a second, 10s idle, second burst.
+	observed.observeRead(start, 2*mib, true)
+	observed.observeRead(start.Add(250*time.Millisecond), 2*mib, true)
+	observed.observeRead(start.Add(500*time.Millisecond), mib, true)
+	observed.observeRead(start.Add(10500*time.Millisecond), 5*mib, true)
+	require.Len(t, observations, 1)
+	require.Less(t, observations[0].BitsPerSecond, 20_000_000.0,
+		"the idle gap dilutes the burst into a low window for VERIFY-PACED to excuse")
+}

@@ -120,7 +120,7 @@ func TestVaneLowWindowWaitsForACapacityVerdict(t *testing.T) {
 		group.racing.capacity = func(_ context.Context, proxy C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
 			calls.Add(1)
 			require.Equal(t, "alpha", proxy.Name(), "the node that carries the flow is measured")
-			require.Equal(t, int64(vaneVerifyProbeBytes), limit, "the check is capped at one mebibyte")
+			require.Equal(t, int64(vaneVerifyProbeBytes), limit, "the check is capped at vaneVerifyProbeBytes")
 			return vaneProbeResult{valid: true, reason: "time-hit", bytes: limit, duration: 2 * time.Second, lowerBoundBPS: nodeBPS}
 		}
 		return group, clock, flow, calls
@@ -166,5 +166,23 @@ func TestVaneLowWindowWaitsForACapacityVerdict(t *testing.T) {
 		require.Nil(t, flow.observe(small))
 		require.Never(t, func() bool { return calls.Load() > 0 }, 50*time.Millisecond, 5*time.Millisecond,
 			"a keep-alive-sized flow is never switched, so it is never measured")
+	})
+
+	t.Run("short racing-url clamps the reservation", func(t *testing.T) {
+		group, _, flow := newVaneObservationRig(t, vaneSwitchLive)
+		per := int64(vaneVerifyProbeBytes) - 256*1024
+		endpoint, err := url.Parse("https://speed.example/__down?bytes=" + strconv.FormatInt(per, 10))
+		require.NoError(t, err)
+		group.racing.url = endpoint
+		group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour << 20
+		group.racing.capacity = func(_ context.Context, _ C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
+			return vaneProbeResult{valid: true, reason: "cap-hit", bytes: limit, duration: time.Second, lowerBoundBPS: 40_000_000, capHit: true}
+		}
+		require.Nil(t, flow.observe(slowWindow))
+		require.Eventually(t, func() bool {
+			group.racingRuntime.mu.Lock()
+			defer group.racingRuntime.mu.Unlock()
+			return group.racingRuntime.budget.used == per && group.racingRuntime.budget.reserved == 0
+		}, time.Second, time.Millisecond, "the check reserves and spends exactly what the endpoint can serve")
 	})
 }

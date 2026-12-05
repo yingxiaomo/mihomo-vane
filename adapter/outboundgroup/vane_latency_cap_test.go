@@ -2,6 +2,8 @@ package outboundgroup
 
 import (
 	"context"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,4 +111,68 @@ func TestVaneLatencyCapAllowsUnderCap(t *testing.T) {
 	decision := group.pickInternalDecision(context.Background(), metadata, vaneTransportTCP, false, true, false)
 	require.Equal(t, "alpha", decision.proxy.Name())
 	require.Zero(t, countVaneEvents(group, "latency-cap-excluded", ""))
+}
+
+// seedRaceLatency gives each proxy a fresh RTT EMA, in milliseconds.
+func seedRaceLatency(group *Vane, clock *vaneConnTestClock, millis float64, proxies ...*vaneTestProxy) {
+	now := clock.Now()
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	group.learning.mu.Lock()
+	defer group.learning.mu.Unlock()
+	for _, proxy := range proxies {
+		state := group.ensureProxyNodeLocked(proxy, now)
+		state.latencyMs, state.latencySamples, state.latencyAt = millis, 10, now
+	}
+}
+
+// LATENCY-CAP-RACE: pick refuses a node over the cap, so the race pool must
+// too. A capped node with the best proof used to win a fast path and commit a
+// handoff pick would never choose. Alpha carries the flow; beta and gamma
+// challenge it, and no race may spend a probe here.
+func TestVaneLatencyCapRacePoolRefusesCappedChallenger(t *testing.T) {
+	tests := []struct {
+		name       string
+		betaMS     float64
+		gammaMS    float64
+		withTarget bool // both carry target evidence, gamma the better one
+		want       string
+		wantSource string
+	}{
+		{name: "capped node has the fastest cached proof", betaMS: 100, gammaMS: 900, want: "beta", wantSource: "capability-cache"},
+		{name: "capped node has the best target evidence", betaMS: 100, gammaMS: 900, withTarget: true, want: "beta", wantSource: "target-evidence"},
+		{name: "every challenger capped fails open", betaMS: 950, gammaMS: 900, want: "gamma", wantSource: "capability-cache"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			group, clock, _, beta, gamma := newVaneRacingEvidenceGroup(t)
+			request := newVaneRaceRequestForTest(t, group, &C.Metadata{Host: "rr-cap.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+			var probes atomic.Int32
+			group.racing.probe = func(context.Context, C.Proxy, *url.URL, int64) vaneProbeResult {
+				probes.Add(1)
+				return vaneProbeResult{valid: false, reason: "early-eof"}
+			}
+			seedRaceLatency(group, clock, test.betaMS, beta)
+			seedRaceLatency(group, clock, test.gammaMS, gamma)
+			seedVaneCapability(group, clock, beta, 50_000_000)
+			seedVaneCapability(group, clock, gamma, 80_000_000)
+			if test.withTarget {
+				group.mu.Lock()
+				betaLease := group.memberLeaseLocked(beta.Name(), beta.identity)
+				gammaLease := group.memberLeaseLocked(gamma.Name(), gamma.identity)
+				group.mu.Unlock()
+				group.recordTargetEvidence(request.targetKey, betaLease, 5_000_000, false)
+				group.recordTargetEvidence(request.targetKey, gammaLease, 9_000_000, false)
+			}
+
+			resultCh := make(chan vaneRaceResult, 1)
+			scheduled, reason := group.scheduleReconnectRace(request, func(result vaneRaceResult) { resultCh <- result })
+			require.True(t, scheduled, reason)
+			result := <-resultCh
+			require.Equal(t, test.want, result.winner.name, "a node over the latency cap must not win a race pick would refuse it for")
+			require.Equal(t, test.wantSource, result.source)
+			require.Zero(t, probes.Load())
+			waitVaneRaceIdle(t, group)
+		})
+	}
 }

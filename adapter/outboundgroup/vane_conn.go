@@ -20,6 +20,10 @@ const (
 	// gates (3 low windows / 15s / 2MiB) and the close bar are untouched.
 	vaneThroughputMinWindow  = 1 * time.Second
 	vaneThroughputMinPayload = 32 * 1024
+	// A throughput segment kept alive across gaps (slow-flow accumulation)
+	// is abandoned after this age so a long pause cannot dilute the first
+	// sample after resume.
+	vaneSegmentMaxAge = time.Minute
 )
 
 // firstWriteVaneCallbackConn settles a deferred handshake exactly once on
@@ -653,10 +657,28 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		if recordThroughput {
 			observation = c.throughputObservationLocked(throughput, c.segmentStart, c.segmentLastRead, c.segmentBytes, now)
 			throughputReason = "gap"
+			c.segmentStart = now
+			c.segmentLastRead = now
+			c.segmentBytes = count
+		} else if now.Sub(c.segmentStart) > vaneSegmentMaxAge {
+			// A segment that still cannot qualify after a minute is a
+			// paused flow's residue; reset it rather than let an ancient
+			// start dilute the resumed flow's first sample.
+			c.segmentStart = now
+			c.segmentLastRead = now
+			c.segmentBytes = count
+		} else {
+			// SLOW-FLOW: the relay delivers in batches, and on a slow flow
+			// the batches can land more than the gap apart. Resetting the
+			// segment on every rejected sample starved such flows of
+			// throughput evidence forever: each batch restarted a segment
+			// too short to qualify, so no low window ever formed and
+			// neither the streak nor the capacity check could engage.
+			// Keep accumulating until the segment qualifies by gap or by
+			// window age.
+			c.segmentLastRead = now
+			c.segmentBytes += count
 		}
-		c.segmentStart = now
-		c.segmentLastRead = now
-		c.segmentBytes = count
 	} else {
 		c.segmentLastRead = now
 		c.segmentBytes += count

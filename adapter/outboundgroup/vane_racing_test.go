@@ -1048,12 +1048,69 @@ func TestVaneProbeSteadyRateSkipsSlowStart(t *testing.T) {
 
 func TestVaneProbeSteadyRateKeepsShortSamplesWhole(t *testing.T) {
 	const mib = int64(1024 * 1024)
-	// 1.5MiB is below twice the warmup: subtracting the prefix would leave too
-	// few bytes to time, so the whole read is the honest bound.
-	total := mib + mib/2
+	// A post-warmup tail under 512KiB is too few bytes to time, so the
+	// whole read is the honest bound.
+	total := mib + mib/4
 	rate, duration := vaneProbeSteadyRate(total, vaneRacingProbeWarmup, 900*time.Millisecond, 600*time.Millisecond)
 	require.InDelta(t, 8*float64(total)/0.9, rate, 1)
 	require.Equal(t, 900*time.Millisecond, duration)
+}
+
+// The capacity check caps at 2MiB, so its tail is at most ~1MiB: requiring
+// total >= 2*warmup meant the steady branch could never engage there and
+// the ramp-inclusive average undermeasured a 35Mbps high-RTT node at
+// 7Mbps (smoke test 2026-12-05). A 512KiB tail is enough to time.
+func TestVaneProbeSteadyRateUsesHalfMiBTail(t *testing.T) {
+	const mib = int64(1024 * 1024)
+	total := mib + mib/2
+	rate, duration := vaneProbeSteadyRate(total, vaneRacingProbeWarmup, 900*time.Millisecond, 600*time.Millisecond)
+	require.InDelta(t, 8*float64(mib/2)/0.3, rate, 1, "the rate must come from the post-warmup tail")
+	require.Equal(t, 300*time.Millisecond, duration)
+}
+
+// The same rule through the real probe: a ramp-paced first mebibyte and a
+// half must not decide the capacity check's bound. The 4KB head puts the
+// warmup strictly past 1MiB whatever the record size, which is the case the
+// old twice-the-warmup test could never pass. The tail trickles too, for
+// vaneRacingProbeMinDuration, but five times faster than the ramp.
+func TestVaneProbeReadsCapacityBoundFromTailAfterRamp(t *testing.T) {
+	const chunk = 16 * 1024
+	head := make([]byte, 4*1024)
+	ramp := make([]byte, 65*chunk)
+	tail := make([]byte, int(vaneVerifyProbeBytes)-len(head)-len(ramp))
+	require.GreaterOrEqual(t, len(tail), 60*chunk, "the tail must clear 512KiB and trickle for vaneRacingProbeMinDuration")
+	writeChunks := func(writer http.ResponseWriter, data []byte, pace time.Duration) {
+		for len(data) > chunk {
+			_, _ = writer.Write(data[:chunk])
+			data = data[chunk:]
+			time.Sleep(pace)
+		}
+		if len(data) > 0 {
+			_, _ = writer.Write(data)
+		}
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Length", fmt.Sprint(vaneVerifyProbeBytes))
+		_, _ = writer.Write(head)
+		writeChunks(writer, ramp, 10*time.Millisecond)
+		writeChunks(writer, tail, 2*time.Millisecond)
+	}))
+	server.EnableHTTP2 = false
+	server.StartTLS()
+	defer server.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	endpoint, err := url.Parse(server.URL + "/ramp")
+	require.NoError(t, err)
+
+	started := time.Now()
+	result := probeVaneCapabilityWithTLSConfig(t.Context(), newVaneNetworkTestProxy("probe"), endpoint, vaneVerifyProbeBytes, &tls.Config{RootCAs: pool})
+	elapsed := time.Since(started)
+	require.True(t, result.valid, result.reason)
+	require.Equal(t, vaneVerifyProbeBytes, result.bytes)
+	require.Less(t, result.duration, elapsed/2, "the bound must be timed over the tail, not the ramp-inclusive whole read")
+	whole := 8 * float64(result.bytes) / elapsed.Seconds()
+	require.Greater(t, result.lowerBoundBPS, whole)
 }
 
 func TestVaneProbeSteadyRateKeepsTinyWindowsWhole(t *testing.T) {
