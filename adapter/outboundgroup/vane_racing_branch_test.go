@@ -545,7 +545,9 @@ func TestVaneRaceLifecycleSharesOneIDAcrossHandoff(t *testing.T) {
 	require.Equal(t, 1, kinds["race-candidate-qualified"])
 	require.Equal(t, 1, kinds["handoff-committed"])
 
-	group.settleTargetHandoff(lease.token, lease.token.toLease, vaneThroughputObservation{
+	decision := group.pickDecision(t.Context(), &C.Metadata{Host: lease.token.target, DstPort: lease.token.port, NetWork: C.TCP}, vaneTransportTCP, false, true)
+	require.Same(t, lease.token, decision.handoff, "the reconnect must claim the race winner before settlement")
+	group.settleTargetHandoff(decision.handoff, decision.handoff.toLease, vaneThroughputObservation{
 		BitsPerSecond: 40_000_000, TotalBytes: 24 * 1024 * 1024, Age: 3 * time.Second,
 	})
 	improved := false

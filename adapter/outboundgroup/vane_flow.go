@@ -344,14 +344,15 @@ type vaneFlow struct {
 	hasSample    bool
 	// STALL-REJUDGE: when the watchdog last judged this flow's silence and
 	// took no action (zero = never).
-	stallVerdictAt  time.Time
-	aborted         bool
-	closed          bool
-	handoff         *vaneHandoffToken
-	raceSeq         uint64
-	raceToken       uint64
-	policySubmitter func(vanePolicyAction, bool)
-	flowCountOnce   sync.Once
+	stallVerdictAt    time.Time
+	aborted           bool
+	closed            bool
+	handoff           *vaneHandoffToken
+	handoffStallTried bool
+	raceSeq           uint64
+	raceToken         uint64
+	policySubmitter   func(vanePolicyAction, bool)
+	flowCountOnce     sync.Once
 	// PHASE1: only a configured target scope holds a flow count.
 	// Every TCP flow is watched, but the count keeps its target-scoped meaning.
 	counted bool
@@ -506,6 +507,7 @@ func (a *Vane) flowWatchdogLoop() {
 // watchdog only makes "fully stalled" visible to a trigger that is otherwise
 // sample-driven.
 func (a *Vane) runFlowWatchdogTick(now time.Time) {
+	a.expireHandoffs(now)
 	// Only this goroutine touches the per-tick liveness allowance.
 	a.livenessThisTick = 0
 	a.flowsMu.Lock()
@@ -543,6 +545,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		// connection look identical from socket level.
 		started := f.createdAt
 		probe := f.lastReadFunc
+		token := f.handoff
 		verdictAt := f.stallVerdictAt
 		f.mu.Unlock()
 		if started.IsZero() {
@@ -558,11 +561,12 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		threshold := vaneZeroSampleSilence
 		since := started
 		if probe != nil {
-			if at := probe(); !at.IsZero() && at.After(since) {
+			if at := probe(); !at.IsZero() && !at.Before(since) {
 				since = at
 				threshold = vanePartialSilence
 			}
 		}
+		threshold = f.group.handoffSilenceThreshold(token, started, threshold)
 		if now.Sub(since) < threshold || stallAlreadyJudged(verdictAt, since, now) {
 			return
 		}
@@ -571,6 +575,9 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		}
 		dead, verified := f.group.nodePathDead(f, now)
 		if !dead {
+			if verified {
+				f.recoverUnmeasuredHandoff(now)
+			}
 			return
 		}
 		if verified {
@@ -597,6 +604,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 	lastRead := f.lastSampleAt
 	probe := f.lastReadFunc
 	tolerance := f.stallToleranceLocked()
+	token, started := f.handoff, f.createdAt
 	verdictAt := f.stallVerdictAt
 	f.mu.Unlock()
 	if probe != nil {
@@ -605,6 +613,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		}
 	}
 	silence := now.Sub(lastRead)
+	tolerance = f.group.handoffSilenceThreshold(token, started, tolerance)
 	if silence < tolerance || stallAlreadyJudged(verdictAt, lastRead, now) {
 		return
 	}
@@ -613,6 +622,9 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 	}
 	dead, verified := f.group.nodePathDead(f, now)
 	if !dead {
+		if verified {
+			f.recoverUnmeasuredHandoff(now)
+		}
 		return
 	}
 	if verified {
@@ -702,7 +714,9 @@ func (f *vaneFlow) failHandoff(reason string) {
 	if handoff == nil {
 		return
 	}
-	f.group.failTargetHandoff(handoff, reason, true)
+	if !f.group.failTargetHandoff(handoff, reason, true) {
+		return
+	}
 	f.group.diagnostics.record(vaneDiagnosticRecord{
 		kind:        "handoff-dial-failed",
 		reason:      reason,
@@ -1017,7 +1031,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		} else {
 			f.group.refreshTargetPreference(f.targetStateKey, member, sample.BitsPerSecond)
 		}
-		if handoff != nil {
+		if handoff != nil && f.group.settleTargetHandoff(handoff, member, sample) {
 			f.group.diagnostics.record(vaneDiagnosticRecord{
 				kind:       "handoff-reconnect-positive",
 				handoffID:  handoff.id,
@@ -1046,7 +1060,6 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 				age:         sample.Age,
 				lowWindows:  lowWindows,
 			})
-			f.group.settleTargetHandoff(handoff, member, sample)
 		}
 	}
 	if lowWindows < config.lowWindows || sample.Age < config.minAge {
@@ -1558,15 +1571,20 @@ func (f *vaneFlow) noteEmptyWindow() {
 // re-evaluates again. The per-target valve throttle keeps this to one run per
 // vaneValveThrottle.
 func (f *vaneFlow) runReconnectValve() {
+	f.reconnectValve(false)
+}
+
+func (f *vaneFlow) reconnectValve(stalled bool) {
 	f.mu.Lock()
-	currentBPS := f.valveCurrentBPS
+	currentBPS, token := f.valveCurrentBPS, f.handoff
+	blocked := f.closed || f.aborted || !f.backloggedAt.IsZero() && f.group.clock.Now().Sub(f.backloggedAt) < vaneBacklogGrace
 	f.mu.Unlock()
-	if currentBPS <= 0 {
+	if currentBPS <= 0 || blocked || token == nil || !f.group.handoffPending(token) {
 		return
 	}
 	now := f.group.clock.Now()
 	f.group.mu.Lock()
-	if until, ok := f.group.valveLastRun[f.targetStateKey]; ok && now.Sub(until) < vaneValveThrottle {
+	if until, ok := f.group.valveLastRun[f.targetStateKey]; !stalled && ok && now.Sub(until) < vaneValveThrottle {
 		f.group.mu.Unlock()
 		return
 	}
@@ -1586,8 +1604,14 @@ func (f *vaneFlow) runReconnectValve() {
 	}
 	// The early close rides the normal commit path with the §E skip flag; the
 	// sample below only feeds the diagnostics on the rejection paths.
+	// Recovery commits recheck this owner under the commit lock, after any
+	// queued action or health check has allowed a landing sample to settle.
+	plan.expectedHandoff = token
 	sample := vaneThroughputObservation{BitsPerSecond: currentBPS, Age: f.group.clock.Now().Sub(now)}
-	f.submitPolicyAction(f.policyActionForPlan(plan, sample, 0, false), true)
+	action := f.policyActionForPlan(plan, sample, 0, false)
+	f.submitPolicyAction(func() bool {
+		return f.group.handoffPending(token) && action()
+	}, true)
 }
 
 // beginRaceToken reserves this flow's race round before the engine is called.
@@ -1685,6 +1709,8 @@ type vaneReconnectPlan struct {
 	// without switch debt; the rest is upgraded when the reconnect claims the
 	// handoff lease (IDLE-SOCKET).
 	weakTrigger bool
+	// Only a still-unmeasured handoff may authorize its recovery commit.
+	expectedHandoff *vaneHandoffToken
 }
 
 // SWITCH-LEDGER: one record per target answers every "may we switch again?"
@@ -2240,9 +2266,12 @@ func (a *Vane) commitReconnect(plan vaneReconnectPlan) bool {
 
 func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	memberHealthy := false
+	var challengerProxy C.Proxy
 	for _, proxy := range a.GetProxies(false) {
-		if proxy.Name() == plan.challenger && proxy.AliveForTestUrl(a.testURL) {
+		if proxy.Name() == plan.challenger && proxy.AliveForTestUrl(a.testURL) &&
+			(plan.challengerIdentity == "" || vaneProxyPersistentIdentity(proxy) == plan.challengerIdentity) {
 			memberHealthy = true
+			challengerProxy = proxy
 		}
 	}
 	if !memberHealthy {
@@ -2283,6 +2312,9 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		}
 	}
 	a.pruneFlowStateLocked(now)
+	if plan.expectedHandoff != nil && a.claimedHandoffLocked(plan.expectedHandoff, now) == nil {
+		return "stale-handoff"
+	}
 	if now.Sub(plan.preparedAt) > a.flow.hintTTL {
 		return "plan-expired"
 	}
@@ -2367,9 +2399,16 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		age:        plan.age,
 		lowWindows: plan.lowWindows,
 	})
+	challengerState := a.ensureProxyNodeLocked(challengerProxy, now)
+	if old := a.hints[plan.targetKey].handoff; old != nil {
+		a.discardHandoffLocked(old, "hint-replaced")
+	}
 	if handoff != nil {
 		handoff.targetKey = plan.targetStateKey
 		handoff.baseline = true
+		handoff.fromLease = a.memberLeaseLocked(plan.current, a.nodeIdentities[plan.current])
+		handoff.toLease = vaneMemberLease{name: plan.challenger, identity: challengerState.identity, epoch: challengerState.epoch}
+		a.registerHandoffLocked(handoff, now.Add(vaneHandoffTTL))
 	}
 	// A baseline handoff is claimed by the same buffered reconnect as a
 	// target-scoped one, so it gets the same lease lifetime; a plain hint
@@ -2530,6 +2569,7 @@ func (a *Vane) takeHintLocked(target string, port uint16, candidates []vaneRanke
 	// valve commit there closed the flow, cooled the node and spent budget,
 	// yet the reconnect never saw the challenger or claimed its handoff.
 	key := a.flowKeyForTarget(target, port)
+	a.pruneHandoffsLocked(now)
 	hint, ok := a.hints[key]
 	if !ok {
 		return nil, nil
@@ -2550,10 +2590,9 @@ func (a *Vane) takeHintLocked(target string, port uint16, candidates []vaneRanke
 		var handoff *vaneHandoffToken
 		if claimHandoff && hint.handoff != nil &&
 			hint.handoff.target == normalizeVaneTarget(target) &&
-			hint.handoff.port == port && hint.handoff.to == candidate.name {
+			hint.handoff.port == port && hint.handoff.to == candidate.name &&
+			a.claimHandoffLocked(hint.handoff, now) {
 			handoff = hint.handoff
-			hint.handoff = nil
-			a.hints[key] = hint
 		}
 		return candidate.proxy, handoff
 	}
@@ -2594,8 +2633,10 @@ func (a *Vane) candidateCoolingLockedWithCleanup(candidate, identity string, now
 }
 
 func (a *Vane) pruneFlowStateLocked(now time.Time) {
+	a.pruneHandoffsLocked(now)
 	for key, hint := range a.hints {
 		if !hint.expiresAt.After(now) {
+			a.discardHandoffLocked(hint.handoff, "hint-expired")
 			delete(a.hints, key)
 		}
 	}

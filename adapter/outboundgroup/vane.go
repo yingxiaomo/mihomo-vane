@@ -371,6 +371,7 @@ type Vane struct {
 	ledger            map[vaneFlowKey]vaneSwitchLedger
 	budget            map[vaneFlowKey]vaneSwitchBudget
 	targetHandoffs    map[vaneTargetKey]vaneHandoffLease
+	pendingHandoffs   map[uint64]*vanePendingHandoff
 	targetPreferences map[vaneTargetKey]vaneTargetPreference
 	targetEvidence    map[vaneTargetEvidenceKey]vaneTargetEvidence
 	targetFailures    map[vaneTargetFailureKey]vaneTargetFailureState
@@ -656,8 +657,9 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			grayAttempt.settle("failure")
 			exploration.settle("exploration-failed", "dial-failed")
 		}
-		if handoff != nil && !vaneNeutralDialError(ctx, err) {
-			a.failTargetHandoff(handoff, "dial-failed", true)
+		if handoff != nil && neutral {
+			a.cancelHandoff(handoff, "dial-neutral")
+		} else if handoff != nil && a.failTargetHandoff(handoff, "dial-failed", true) {
 			a.diagnostics.record(vaneDiagnosticRecord{
 				kind:        "handoff-dial-failed",
 				reason:      "dial-failed",
@@ -708,7 +710,7 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 				grayAttempt.settle("neutral")
 				exploration.settle("exploration-neutral", "first-write-neutral")
 				if activeFlow != nil {
-					activeFlow.discardHandoff()
+					activeFlow.cancelHandoff("first-write-neutral")
 				}
 				return
 			}
@@ -770,6 +772,7 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			a.recordCumulativeLossIdentity(proxy.Name(), identity, nodeEpoch, observation)
 			a.recordCloseProfileIdentity(proxy.Name(), identity, nodeEpoch, observation)
 			if activeFlow != nil {
+				activeFlow.settleHandoffOnClose(observation)
 				// Passive loss and stall telemetry ride on
 				// flow settlement regardless of the racing mode.
 				now := a.clock.Now()
@@ -1094,6 +1097,7 @@ func (a *Vane) Close() error {
 	a.closed = true
 	a.mu.Unlock()
 	a.activationMu.Unlock()
+	a.cancelPendingHandoffs("group-closed")
 	a.stopRacing()
 	releaseVaneNativeCollector(collector)
 	return nil

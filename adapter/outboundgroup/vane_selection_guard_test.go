@@ -31,6 +31,7 @@ func TestVaneSelectionGuardRejectsCappedTargetMemoryAndRecovers(t *testing.T) {
 			group, clock, alpha, beta, metadata := newSelectionGuardGroup(t)
 			key, ok := group.targetScopeForKey(metadata.Host, metadata.DstPort)
 			require.True(t, ok)
+			seedSelectionGuardRTT(t, group, clock, alpha, beta, 600)
 			now := clock.Now()
 			var token *vaneHandoffToken
 
@@ -45,12 +46,14 @@ func TestVaneSelectionGuardRejectsCappedTargetMemoryAndRecovers(t *testing.T) {
 				group.targetPreferences[key] = vaneTargetPreference{to: betaLease, expiresAt: now.Add(time.Minute), updatedAt: now}
 			case "hint":
 				flowKey := group.targetScopeKey(metadata.Host, metadata.DstPort)
-				token = &vaneHandoffToken{id: 78, target: metadata.Host, port: metadata.DstPort, to: beta.Name()}
+				token = &vaneHandoffToken{id: 78, target: metadata.Host, bucket: flowKey.target, port: metadata.DstPort, from: alpha.Name(), to: beta.Name(), targetKey: key, fromLease: alphaLease, toLease: betaLease, baseline: true}
 				group.hints[flowKey] = vaneHint{candidate: beta.Name(), identity: beta.identity, expiresAt: now.Add(time.Minute), handoff: token}
+			}
+			if token != nil {
+				group.registerHandoffLocked(token, now.Add(time.Minute))
 			}
 			group.mu.Unlock()
 
-			seedSelectionGuardRTT(t, group, clock, alpha, beta, 600)
 			decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
 			require.Equal(t, alpha.Name(), decision.proxy.Name(), "a healthy under-cap candidate must beat capped target memory")
 			require.Nil(t, decision.handoff, "a rejected special candidate must not claim its handoff token")

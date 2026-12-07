@@ -59,6 +59,11 @@ type VaneDiagnosticCounters struct {
 	HandoffImproved        uint64 `json:"handoffImproved"`
 	HandoffNoGain          uint64 `json:"handoffNoGain"`
 	HandoffFailed          uint64 `json:"handoffFailed"`
+	HandoffCancelled       uint64 `json:"handoffCancelled"`
+	HandoffExpired         uint64 `json:"handoffExpired"`
+	HandoffDiscarded       uint64 `json:"handoffDiscarded"`
+	HandoffInsufficient    uint64 `json:"handoffInsufficient"`
+	StallAliveEscalated    uint64 `json:"stallAliveEscalated"`
 	RaceBudgetDenied       uint64 `json:"raceBudgetDenied"`
 	ProbeSkippedNoEvidence uint64 `json:"probeSkippedNoEvidence"`
 	RaceNoWinner           uint64 `json:"raceNoWinner"`
@@ -530,6 +535,16 @@ func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) {
 		d.snapshotData.Counters.HandoffNoGain++
 	case "handoff-failed":
 		d.snapshotData.Counters.HandoffFailed++
+	case "handoff-cancelled":
+		d.snapshotData.Counters.HandoffCancelled++
+	case "handoff-expired":
+		d.snapshotData.Counters.HandoffExpired++
+	case "handoff-discarded":
+		d.snapshotData.Counters.HandoffDiscarded++
+	case "handoff-insufficient":
+		d.snapshotData.Counters.HandoffInsufficient++
+	case "stall-alive-escalated":
+		d.snapshotData.Counters.StallAliveEscalated++
 	case "race-budget-denied":
 		d.snapshotData.Counters.RaceBudgetDenied++
 	case "probe-skipped-no-evidence":

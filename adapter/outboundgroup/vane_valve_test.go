@@ -90,10 +90,10 @@ func TestVaneValveClosesToBetterEvidence(t *testing.T) {
 	_ = beta
 }
 
-// VALVE-02: one valve run per target per throttle window — a second empty
-// streak inside the window does nothing, and the throttle expires.
+// VALVE-02: one valve run per target per throttle window. An expired owner
+// cannot run again; a fresh handoff can run after the throttle expires.
 func TestVaneValveThrottlesPerTarget(t *testing.T) {
-	group, clock, _, _, _, flow, observed, _, _, _ := newValveRig(t, 2_000_000)
+	group, clock, alpha, beta, _, flow, observed, _, metadata, _ := newValveRig(t, 2_000_000)
 	// No candidate evidence: the first fire records the valve run but finds
 	// nothing, leaving the flow alive for the throttle assertions.
 	flow.noteEmptyWindow()
@@ -107,11 +107,26 @@ func TestVaneValveThrottlesPerTarget(t *testing.T) {
 	require.Equal(t, 1, valveEventCount(t, group), "the throttle must suppress the second run")
 	require.False(t, observed.policyClosed)
 
-	// The throttle expires: the next streak runs again.
+	// The old handoff's fixed deadline is shorter than the valve throttle.
 	clock.Advance(11 * time.Minute)
 	flow.noteEmptyWindow()
 	flow.noteEmptyWindow()
-	require.Equal(t, 2, valveEventCount(t, group), "the valve runs again after the throttle expires")
+	require.Equal(t, 1, valveEventCount(t, group), "an expired handoff cannot restart the valve")
+	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.HandoffInsufficient)
+
+	seedChain01Traffic(t, group, beta.Name(), clock.Now(), 12_000_000)
+	plan, reason := chain01Prepare(t, group, metadata, alpha, 1_600_000)
+	require.Empty(t, reason)
+	require.Empty(t, group.commitReconnectDetailed(plan))
+	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.NotNil(t, decision.handoff)
+	next := newVaneFlow(group, decision.proxy.Name(), metadata, decision.handoff)
+	require.NotNil(t, next)
+	next.identity, next.nodeEpoch = decision.identity, decision.nodeEpoch
+	t.Cleanup(next.releaseActiveFlowCount)
+	next.noteEmptyWindow()
+	next.noteEmptyWindow()
+	require.Equal(t, 2, valveEventCount(t, group), "a fresh handoff can run after the throttle expires")
 }
 
 // VALVE-03: a flow that did not claim a handoff never arms the valve.

@@ -516,6 +516,7 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 	if a.switchMode != vaneSwitchLive {
 		return nil, nil, ""
 	}
+	a.pruneHandoffsLocked(now)
 	// Keep target memory across temporary health, RTT and cooldown exclusions.
 	// The complete candidate snapshot distinguishes those from removed members.
 	find := func(member vaneMemberLease) (C.Proxy, bool) {
@@ -542,7 +543,7 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 		if lease.expiresAt.After(now) {
 			if proxy, transient := find(lease.to); proxy != nil {
 				var token *vaneHandoffToken
-				if claimHandoff && !lease.claimed {
+				if claimHandoff && !lease.claimed && a.claimHandoffLocked(lease.token, now) {
 					lease.claimed = true
 					a.targetHandoffs[key] = lease
 					token = lease.token
@@ -550,13 +551,17 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 						// IDLE-SOCKET: the client did reconnect, so the stall was
 						// real. Charge the rest the commit held back.
 						a.coolNodeLocked(lease.from.name, now.Add(vaneSwitchAwayCooldown), true)
+						lease.weakTrigger = false
+						a.targetHandoffs[key] = lease
 					}
 				}
 				return proxy, token, "handoff"
 			} else if !transient {
+				a.discardHandoffLocked(lease.token, "member-removed")
 				delete(a.targetHandoffs, key)
 			}
 		} else {
+			a.discardHandoffLocked(lease.token, "lease-expired")
 			delete(a.targetHandoffs, key)
 		}
 	}
@@ -713,6 +718,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	token.targetKey = key
 	token.fromLease = from
 	token.toLease = to
+	a.registerHandoffLocked(token, now.Add(vaneHandoffTTL))
 	a.targetHandoffs[key] = vaneHandoffLease{
 		id:          token.id,
 		key:         key,
@@ -736,12 +742,12 @@ func vaneVerdictWindow(sample vaneThroughputObservation) time.Duration {
 	return sample.Age
 }
 
-func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLease, sample vaneThroughputObservation) {
+func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLease, sample vaneThroughputObservation) bool {
 	// Inconclusive windows must leave the lease available for the first real
 	// verdict, just as observe retains its flow token until then.
 	if token == nil || token.targetKey.targetScope == "" || sample.BitsPerSecond <= 0 ||
 		sample.untrusted || sample.synthetic || vaneVerdictWindow(sample) < vaneMinVerdictWindow {
-		return
+		return false
 	}
 	now := a.clock.Now()
 	// RESCUE: a handoff counts as a gain when it beats the flow it replaced,
@@ -766,26 +772,22 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 		a.mu.Unlock()
 	}
 	if !a.sharedStateWritableLocked() {
+		a.discardHandoffLocked(token, "stale-generation")
 		unlock()
-		return
+		return false
+	}
+	if a.claimedHandoffLocked(token, now) == nil || token.toLease != member {
+		unlock()
+		return false
+	}
+	if !a.takePendingHandoffLocked(token) {
+		unlock()
+		return false
 	}
 	// §A: read the existing capability sample count before the branch — an
 	// improved verdict clears the failure record, and the count must survive.
 	capKey := vaneTargetFailureKey{target: token.targetKey, member: member}
 	prevCapSamples := a.targetFailures[capKey].capSamples
-	current := a.memberLeaseCurrentLocked(member)
-	if lease, ok := a.targetHandoffs[token.targetKey]; ok && lease.id == token.id {
-		if lease.to != member || !current {
-			unlock()
-			return
-		}
-		delete(a.targetHandoffs, token.targetKey)
-	} else if !token.baseline || !current {
-		// A target handoff must still own its lease. A baseline token has no
-		// target lease; the hint that carried it is its validation.
-		unlock()
-		return
-	}
 	a.recordTargetEvidenceLocked(token.targetKey, member, sample.BitsPerSecond, false, now)
 	// B.7: the verdict uses the same signal set as the low-window line. An
 	// improved verdict pins a preference and keeps the reconnect cooldown, so a
@@ -866,52 +868,36 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 		totalBytes:  sample.TotalBytes,
 		age:         sample.Age,
 	})
+	return true
 }
 
-func (a *Vane) failTargetHandoff(token *vaneHandoffToken, reason string, hard bool) {
-	if token == nil || token.targetKey.targetScope == "" {
-		return
-	}
+func (a *Vane) failTargetHandoff(token *vaneHandoffToken, reason string, hard bool) bool {
 	now := a.clock.Now()
 	a.mu.Lock()
-	if lease, ok := a.targetHandoffs[token.targetKey]; ok && lease.id == token.id {
-		delete(a.targetHandoffs, token.targetKey)
+	a.learning.mu.Lock()
+	defer a.mu.Unlock()
+	defer a.learning.mu.Unlock()
+	if !a.sharedStateWritableLocked() {
+		a.discardHandoffLocked(token, "stale-generation")
+		return false
 	}
-	// P2 (audit 2026-11-22): only the failed handoff's own member loses the
-	// preference — a different member's proven preference must survive this
-	// failure (same ownership rule as invalidateTargetPreference). Baseline
-	// tokens carry no toLease, so baseline dial failures touch nothing here,
-	// matching the hard-failure recording right below.
+	if a.claimedHandoffLocked(token, now) == nil || !a.takePendingHandoffLocked(token) {
+		return false
+	}
 	if preference, ok := a.targetPreferences[token.targetKey]; ok && preference.to == token.toLease {
 		delete(a.targetPreferences, token.targetKey)
 	}
-	if hard && a.memberLeaseCurrentLocked(token.toLease) {
+	if hard {
 		a.recordTargetFailureLocked(token.targetKey, token.toLease, now)
 	}
 	a.pruneTargetStateLocked(now)
-	a.mu.Unlock()
-	a.diagnostics.record(vaneDiagnosticRecord{
-		kind:        "handoff-failed",
-		reason:      reason,
-		handoffID:   token.id,
-		leaseID:     token.leaseID,
-		target:      token.target,
-		bucket:      token.bucket,
-		port:        token.port,
-		from:        token.from,
-		to:          token.to,
-		previousBPS: token.previousBPS,
-	})
+	a.recordHandoffOutcome(token, "handoff-failed", reason)
+	return true
 }
 
 func (a *Vane) discardTargetHandoff(token *vaneHandoffToken) {
-	if token == nil || token.targetKey.targetScope == "" {
-		return
-	}
 	a.mu.Lock()
-	if lease, ok := a.targetHandoffs[token.targetKey]; ok && lease.id == token.id {
-		delete(a.targetHandoffs, token.targetKey)
-	}
+	a.discardHandoffLocked(token, "discarded")
 	a.mu.Unlock()
 }
 
@@ -947,8 +933,10 @@ func (a *Vane) invalidateTargetPreference(key vaneTargetKey, member vaneMemberLe
 }
 
 func (a *Vane) pruneTargetStateLocked(now time.Time) {
+	a.pruneHandoffsLocked(now)
 	for key, lease := range a.targetHandoffs {
 		if !lease.expiresAt.After(now) || !a.memberLeaseCurrentLocked(lease.to) || !a.memberLeaseCurrentLocked(lease.from) {
+			a.discardHandoffLocked(lease.token, "stale-lease")
 			delete(a.targetHandoffs, key)
 		}
 	}
@@ -968,6 +956,8 @@ func (a *Vane) pruneTargetStateLocked(now time.Time) {
 		}
 	}
 	trimTargetMap(a.targetHandoffs, vaneTargetStateLimit, func(value vaneHandoffLease) time.Time { return value.updatedAt })
+	// Evicted leases cannot leave an outstanding measurement owner behind.
+	a.pruneHandoffsLocked(now)
 	trimTargetMap(a.targetPreferences, vaneTargetStateLimit, func(value vaneTargetPreference) time.Time { return value.updatedAt })
 	if len(a.targetEvidence) > vaneTargetStateLimit {
 		type entry struct {

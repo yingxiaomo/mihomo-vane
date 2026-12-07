@@ -243,6 +243,7 @@ func TestVaneUntrustedObservationPreservesHealthAndHandoff(t *testing.T) {
 				// keep the lease alive so the "still valid" assertion holds.
 				lease.expiresAt = clock.Now().Add(10 * time.Minute)
 				group.targetHandoffs[key] = lease
+				group.pendingHandoffs[decision.handoff.id].expiresAt = lease.expiresAt
 				slowCount := len(vaneCooledNodesLocked(group))
 				group.mu.Unlock()
 				Before := group.VaneDiagnostics().Counters
