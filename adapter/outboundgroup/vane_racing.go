@@ -218,7 +218,7 @@ type vaneRacingRuntime struct {
 	capabilities  map[vaneMemberLease]vaneCapabilityRecord
 	noWinnerUntil map[vaneTargetKey]time.Time
 	probeCursors  map[vaneTargetKey]vaneRaceProbeCursor
-	liveness      map[string]vaneLivenessState
+	liveness      map[vaneLivenessKey]vaneLivenessState
 	budget        vaneRacingBudget
 	budgetResets  int64
 	closed        bool
@@ -259,7 +259,7 @@ func newVaneRacingRuntime() vaneRacingRuntime {
 		capabilities:  make(map[vaneMemberLease]vaneCapabilityRecord),
 		noWinnerUntil: make(map[vaneTargetKey]time.Time),
 		probeCursors:  make(map[vaneTargetKey]vaneRaceProbeCursor),
-		liveness:      make(map[string]vaneLivenessState),
+		liveness:      make(map[vaneLivenessKey]vaneLivenessState),
 	}
 }
 
@@ -973,9 +973,12 @@ func (a *Vane) reserveRaceBudgetBytes(count int, per int64, now time.Time) []int
 	return a.reserveRaceBudgetBytesLocked(count, per, now)
 }
 
-// vaneBudgetHourElapsed reports whether the calendar hour that startedAt
-// opened has lapsed by now. A window opened at 19:45 is spent when the clock
-// passes 20:00, so evening demand starts each hour with a full budget.
+// vaneBudgetHourElapsed reports whether the hour boundary that startedAt's
+// window sits in has lapsed by now. Truncate works on absolute (UTC) time, so
+// the boundary is a UTC hour: in a whole-hour-offset zone (e.g. Asia/Shanghai,
+// UTC+8) it coincides with the local calendar hour, and a window opened at
+// 19:45 is spent once the clock passes 20:00; a half/quarter-hour-offset zone
+// would see the reset offset from local midnight.
 func vaneBudgetHourElapsed(startedAt, now time.Time) bool {
 	if startedAt.IsZero() || !now.After(startedAt) {
 		return false
@@ -1257,15 +1260,16 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 		rangeBytes = byteLimit
 	}
 	result, retryBytes := preflightVaneRange(ctx, proxy, metadata, endpoint, rangeBytes, tlsConfig)
-	if retryBytes == 0 || ctx.Err() != nil {
-		return result
+	// A 416 body is not read. Retry on a fresh connection with a smaller Range
+	// covered by the same reservation. The old single retry discarded the second
+	// attempt's retryBytes, so a server that answered 416 without a Content-Range
+	// header (where we can only guess rangeBytes/4) kept exceeding a tiny object
+	// and a good small endpoint was failed. Loop a few shrinking steps instead.
+	// Each phase has its own budget, so the retries run on the parent ctx.
+	for attempts := 0; attempts < 4 && retryBytes > 0 && ctx.Err() == nil; attempts++ {
+		rangeBytes = retryBytes
+		result, retryBytes = preflightVaneRange(ctx, proxy, metadata, endpoint, rangeBytes, tlsConfig)
 	}
-	// A 416 body is not read. Retry at most once, on a fresh connection,
-	// with a smaller Range covered by the same reservation. The retry runs
-	// on the parent ctx: each phase inside preflightVaneRange already has
-	// its own budget, and a flat 4s parent wrapped around them would defeat
-	// the high-RTT phase budgets and fail a good node that answered 416.
-	result, _ = preflightVaneRange(ctx, proxy, metadata, endpoint, retryBytes, tlsConfig)
 	return result
 }
 
@@ -1515,6 +1519,14 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return vaneProbeResult{reason: "non-2xx"}
+	}
+	// SHORT-BODY: a real file smaller than the window (and without a declared
+	// bytes= param) ends in io.EOF before byteLimit, which used to read as a
+	// failed node and silently disabled racing. Clamp the window to the
+	// advertised body length so a short endpoint measures its real steady rate
+	// instead of ending in early-eof.
+	if response.ContentLength > 0 && response.ContentLength < byteLimit {
+		byteLimit = response.ContentLength
 	}
 	started := time.Now()
 	buffer := make([]byte, 32*1024)

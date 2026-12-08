@@ -238,25 +238,28 @@ func (a *Vane) settleHandoffOnClose(token *vaneHandoffToken, observation vaneCon
 }
 
 // TLS reachability cannot verify the body on the connection just switched to.
-// Try the existing evidence-only valve once per unmeasured claim; it never probes.
-func (f *vaneFlow) recoverUnmeasuredHandoff(now time.Time) {
+// Try the existing evidence-only valve once per unmeasured claim; it never
+// probes. Reports whether it submitted a recovery action, so the caller can
+// tell "the valve found no challenger" from "the valve rescued the flow" and
+// only escalate to a budgeted race in the former case.
+func (f *vaneFlow) recoverUnmeasuredHandoff(now time.Time) bool {
 	f.mu.Lock()
 	token := f.handoff
 	blocked := f.closed || f.aborted || f.handoffStallTried ||
 		!f.backloggedAt.IsZero() && now.Sub(f.backloggedAt) < vaneBacklogGrace
 	f.mu.Unlock()
 	if blocked || token == nil || f.group.switchMode != vaneSwitchLive || !f.group.handoffPending(token) {
-		return
+		return false
 	}
 	f.mu.Lock()
 	if f.handoff != token || f.closed || f.aborted || f.handoffStallTried {
 		f.mu.Unlock()
-		return
+		return false
 	}
 	f.handoffStallTried = true
 	f.mu.Unlock()
 	f.group.recordHandoffOutcome(token, "stall-alive-escalated", "unmeasured-landing")
-	f.reconnectValve(true)
+	return f.reconnectValve(true)
 }
 
 // Taking the handle under f.mu makes old close/failure callbacks harmless after

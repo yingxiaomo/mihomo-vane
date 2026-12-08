@@ -416,7 +416,13 @@ func (c *vaneNativeCollector) run() {
 		written, writeErr := writer.Write(append(payload, '\n'))
 		bytesWritten = int64(written)
 		if writeErr != nil {
+			// Close the just-opened handle on a failed header write: the caller
+			// only logs and returns (no closeFile), so without this the fd leaks
+			// and a partial .open is left behind. Resetting file/writer makes the
+			// next write rediscover file==nil and open a fresh index.
 			fileFailed = true
+			_ = file.Close()
+			file, writer, path = nil, nil, ""
 		}
 		return writeErr
 	}

@@ -120,10 +120,12 @@ const vaneCumulDecayTauSeconds = 7 * 24 * 3600
 
 // vaneFutureStampTolerance absorbs small clock skew. A stamp further in the
 // future than this is treated as corrupt and the record is dropped; one inside
-// the window is corrected by the next observe, which stamps now. It is
-// deliberately not applied by profileFresh or the restore paths: there a
-// future stamp only makes a dimension read as missing until the clock
-// recovers, which loses no data.
+// the window is kept, and the decay layer treats any interval to it as ZERO
+// (it is deliberately NOT re-stamped backwards — a rollback must not move the
+// decay origin, see TestVaneMetricsDecayAndValidity/MET-03), so the layer stays
+// at full weight until the wall clock catches up. It is deliberately not
+// applied by profileFresh or the restore paths: there a future stamp only makes
+// a dimension read as missing until the clock recovers, which loses no data.
 const vaneFutureStampTolerance = 5 * time.Minute
 
 func (s *vaneNodeState) recordSample(now time.Time, success bool) {
@@ -1061,6 +1063,9 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			})
 		}
 	}
+	// Snapshot the learning pointer while a.mu is still held; Commit swaps it
+	// under a.mu, so reading it after the unlock was a data race.
+	learningState := a.learning
 	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	a.racingRuntime.mu.Lock()
@@ -1076,7 +1081,9 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	a.racingRuntime.mu.Unlock()
 	snapshot.Runtime.ActiveChurnStates = a.activeChurnStates(now)
 	snapshot.GrayFailure = a.gray.snapshot(snapshot.GrayFailure)
-	snapshot.LearningPersistence = a.learning.status()
+	if learningState != nil {
+		snapshot.LearningPersistence = learningState.status()
+	}
 	return snapshot
 }
 
@@ -1157,6 +1164,16 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	capSnapshot := a.snapshotCapabilitiesForScoring(now)
 	a.mu.Lock()
 	a.learning.mu.Lock()
+	// RELOAD-FENCE: refuse to write shared node state once the group is closed
+	// or its learning generation was superseded. This is the SAME predicate the
+	// cool / penalize / target-commit / racing paths use, so pick is no longer
+	// the one write path that could mutate the canonical learning store after a
+	// reload/close and pollute the next generation.
+	if !a.sharedStateWritableLocked() {
+		a.learning.mu.Unlock()
+		a.mu.Unlock()
+		return vanePickDecision{proxy: a.EmptyFallback()}
+	}
 	ranked := make([]vaneRankedProxy, 0, len(compatible))
 	allCandidates := make([]vaneRankedProxy, 0, len(allProxies))
 	var capped []vaneRankedProxy

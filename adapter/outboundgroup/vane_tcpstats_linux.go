@@ -8,12 +8,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// vaneReadTCPStats reads the kernel's cumulative TCP counters for conn's
-// socket via TCP_INFO. Only connections whose wrapper chain can be unwrapped
-// to the raw TCP socket are supported (TLS wraps fine, QUIC/UDP never resolve).
-// nil means "unsupported", never "no loss" — callers must not record a sample.
-func vaneReadTCPStats(conn net.Conn) *vaneTCPStats {
-	tcpConn := vaneUnwrapTCPConn(conn)
+// vaneReadTCPStatsConn reads the kernel's cumulative TCP counters for a raw
+// *net.TCPConn via TCP_INFO. nil means "unsupported", never "no loss" — callers
+// must not record a sample.
+func vaneReadTCPStatsConn(tcpConn *net.TCPConn) *vaneTCPStats {
 	if tcpConn == nil {
 		return nil
 	}
@@ -43,4 +41,11 @@ func vaneReadTCPStats(conn net.Conn) *vaneTCPStats {
 		return nil
 	}
 	return stats
+}
+
+// vaneReadTCPStats unwraps the wrapper chain to the raw TCP socket, then reads
+// TCP_INFO. Only connections whose wrapper chain can be unwrapped to the raw
+// TCP socket are supported (TLS wraps fine, QUIC/UDP never resolve).
+func vaneReadTCPStats(conn net.Conn) *vaneTCPStats {
+	return vaneReadTCPStatsConn(vaneUnwrapTCPConn(conn))
 }

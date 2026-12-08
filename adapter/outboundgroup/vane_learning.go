@@ -589,7 +589,12 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 		state.cumulAt = node.CumulObservedAt
 	}
 	profileValid, profileInvalid := restoreVaneProfile(state, node, now)
-	if !tcpValid && !udpValid && !profileValid {
+	// A node whose only surviving reputation is the cumulative TCP loss pair
+	// (cumulSent/cumulRetrans) is still a node we know something about. The
+	// struct comment promises "a restart must not erase a node's reputation",
+	// so keep it instead of dropping it for lacking an EMA/profile sample.
+	cumulValid := state.cumulSent > 0 || state.cumulRetrans > 0
+	if !tcpValid && !udpValid && !profileValid && !cumulValid {
 		return nil, false, tcpInvalid || udpInvalid || profileInvalid
 	}
 	return state, true, tcpInvalid || udpInvalid || profileInvalid

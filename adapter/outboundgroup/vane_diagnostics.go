@@ -211,7 +211,9 @@ type vaneHandoffToken struct {
 }
 
 type vaneDiagnostics struct {
-	mu           sync.Mutex
+	// RWMutex: record() takes the write lock, snapshot() the read lock, so
+	// concurrent diagnostics reads no longer serialize against each other.
+	mu           sync.RWMutex
 	clock        vaneClock
 	snapshotData VaneDiagnosticsSnapshot
 	// nextBaselineTokenID allocates IDs for baseline reconnect tokens. It
@@ -283,18 +285,18 @@ func vaneLogLine(record vaneDiagnosticRecord) string {
 // emitLocked is the single carrier for every Vane event: a test sink, or one
 // deduplicated Info line with the [vane] tag. Per-window noise stays in the
 // counters only.
-func (d *vaneDiagnostics) emitLocked(record vaneDiagnosticRecord, now time.Time) {
+func (d *vaneDiagnostics) emitLocked(record vaneDiagnosticRecord, now time.Time) string {
 	switch record.kind {
 	case "throughput-sample", "churn-candidate", "churn-reset":
-		return
+		return ""
 	}
 	if d.sink != nil {
 		d.sink(record)
-		return
+		return ""
 	}
 	key := record.kind + "\x00" + record.target + "\x00" + record.reason
 	if last, ok := d.logDedupe[key]; ok && now.Sub(last) < vaneLogDedupWindow {
-		return
+		return ""
 	}
 	if len(d.logDedupe) > 512 {
 		d.logDedupe = make(map[string]time.Time)
@@ -303,7 +305,9 @@ func (d *vaneDiagnostics) emitLocked(record vaneDiagnosticRecord, now time.Time)
 		d.logDedupe = make(map[string]time.Time)
 	}
 	d.logDedupe[key] = now
-	log.Infoln(vaneLogLine(record))
+	// Return the line; the caller logs it AFTER releasing d.mu so log I/O never
+	// blocks the event-recording path that every flow touches.
+	return vaneLogLine(record)
 }
 
 type vaneDiagnosticRecord struct {
@@ -367,8 +371,11 @@ func (d *vaneDiagnostics) record(record vaneDiagnosticRecord) {
 		return
 	}
 	d.mu.Lock()
-	d.recordLocked(record)
+	line := d.recordLocked(record)
 	d.mu.Unlock()
+	if line != "" {
+		log.Infoln(line)
+	}
 }
 
 func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *vaneHandoffToken {
@@ -387,8 +394,11 @@ func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *va
 		d.nextBaselineTokenID++
 		record.handoffID = vaneBaselineTokenIDBase + d.nextBaselineTokenID
 	}
-	d.recordLocked(record)
+	line := d.recordLocked(record)
 	d.mu.Unlock()
+	if line != "" {
+		log.Infoln(line)
+	}
 	return &vaneHandoffToken{
 		id:          record.handoffID,
 		leaseID:     record.leaseID,
@@ -418,8 +428,11 @@ func (d *vaneDiagnostics) recordExplorationSelection(selection vaneExplorationSe
 	}
 	d.nextExplorationID++
 	record.explorationID = d.nextExplorationID
-	d.recordLocked(record)
+	line := d.recordLocked(record)
 	d.mu.Unlock()
+	if line != "" {
+		log.Infoln(line)
+	}
 	return &vaneExplorationToken{
 		diagnostics:            d,
 		id:                     record.explorationID,
@@ -446,7 +459,7 @@ func (d *vaneDiagnostics) countProbeInvalidReasonLocked(reason string) {
 	d.snapshotData.Counters.ProbeInvalidReasons[reason]++
 }
 
-func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) {
+func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) string {
 	now := d.clock.Now().UTC()
 	d.snapshotData.UpdatedAt = now
 
@@ -602,7 +615,7 @@ func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) {
 		}
 	}
 
-	d.emitLocked(record, now)
+	return d.emitLocked(record, now)
 }
 
 func vaneDiagnosticBytes(value int64) uint64 {
@@ -616,9 +629,9 @@ func (d *vaneDiagnostics) snapshot() VaneDiagnosticsSnapshot {
 	if d == nil {
 		return VaneDiagnosticsSnapshot{}
 	}
-	d.mu.Lock()
+	d.mu.RLock()
 	snapshot := cloneVaneDiagnosticsSnapshot(d.snapshotData)
-	d.mu.Unlock()
+	d.mu.RUnlock()
 	return snapshot
 }
 

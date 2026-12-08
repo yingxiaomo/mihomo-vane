@@ -466,6 +466,8 @@ func (l *vaneDecayLayer) observe(now time.Time, halfLife time.Duration, value, q
 	l.weight = decay*l.weight + quality
 	l.sum = decay*l.sum + quality*value
 	// A wall-clock rollback is a zero interval, not a move of the decay origin.
+	// Keeping updatedAt in the future (until the wall clock catches up) is
+	// deliberate: see TestVaneMetricsDecayAndValidity/MET-03.
 	if !now.Before(l.updatedAt) {
 		l.updatedAt = now
 	}
@@ -503,6 +505,11 @@ func (t *vaneJitterTracker) observeLatency(now time.Time, elapsedMillis float64)
 	if math.IsNaN(elapsedMillis) || math.IsInf(elapsedMillis, 0) || elapsedMillis < 0 {
 		return
 	}
+	// mean.estimate needs two samples, so the first TWO latencies see an invalid
+	// mean and fall back to elapsed itself — their deltas are 0 and they seed the
+	// deviation at 0. Confidence is low that early, so this only makes the first
+	// couple of jitter readings optimistic, not wrong; documented so the "first
+	// sample's delta is always 0" shorthand is not mistaken for one sample.
 	meanMillis := elapsedMillis
 	if estimate := t.mean.estimate(vaneMetricJitter, now); estimate.valid && estimate.value > 0 {
 		meanMillis = estimate.value
@@ -885,14 +892,18 @@ func vaneLossCost(rate float64) float64 {
 	return vaneClamp((rate-0.01)/0.04, 0, 1)
 }
 
-// vaneDurationCost: a socket that lived seconds says little; minutes of
-// survival is the stability signal.
+// vaneDurationCost maps the mean socket lifetime onto a cost: linear between
+// the good (10s) and bad (300s) anchors, where a socket at or under the good
+// anchor scores the worst (1.0) and one at or over the bad anchor the best (0).
+// Longer survival reads as stability; a short-lived socket is treated as
+// unproven rather than neutral.
 func vaneDurationCost(seconds, good, bad float64) float64 {
 	return 1 - vaneClamp((seconds-good)/(bad-good), 0, 1)
 }
 
-// vaneDownloadTotalCost takes log10(bytes): 1 MiB is neutral, 100 MiB is fully
-// proven. Linear bytes would let the oldest node win forever.
+// vaneDownloadTotalCost takes log10(bytes): at or under 1 MiB (10^6) a node
+// scores the worst (1.0), 10 MiB (10^7) is neutral (0.5), and 100 MiB (10^8) or
+// more is fully proven (0). Linear bytes would let the oldest node win forever.
 func vaneDownloadTotalCost(logBytes float64) float64 {
 	return 1 - vaneClamp((logBytes-6)/2, 0, 1)
 }

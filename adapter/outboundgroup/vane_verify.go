@@ -60,6 +60,14 @@ type vaneLivenessState struct {
 	successes int
 }
 
+// vaneLivenessKey keys a verdict by node NAME + IDENTITY so a provider that
+// rebinds a display name to a different backend does not inherit the old
+// node's alive/dead verdict.
+type vaneLivenessKey struct {
+	name     string
+	identity string
+}
+
 // livenessVanePath dials the flow's own target through the node and finishes
 // the TLS handshake on 443. It moves about ten kilobytes: counted
 // (LivenessChecks), but too small to reserve from the racing budget.
@@ -120,8 +128,12 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if a.racing.liveness == nil || f.target == "" {
 		return true, false
 	}
+	// Key the verdict by node NAME + IDENTITY: a provider can rebind a display
+	// name to a different backend, and a stale verdict must not hide the new
+	// node's real liveness (nor wrongly excuse it).
+	cacheKey := vaneLivenessKey{name: f.candidate, identity: f.identity}
 	a.racingRuntime.mu.Lock()
-	state, cached := a.racingRuntime.liveness[f.candidate]
+	state, cached := a.racingRuntime.liveness[cacheKey]
 	a.racingRuntime.mu.Unlock()
 	if cached && !state.at.IsZero() && now.Sub(state.at) < state.trust {
 		return !state.ok, true
@@ -134,27 +146,33 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 	defer cancel()
 	alive := proxy != nil && a.racing.liveness(ctx, proxy, f.target, f.port)
-	a.recordLiveness(f.candidate, alive)
+	a.recordLiveness(f.candidate, f.identity, alive)
 	return !alive, true
 }
 
-func (a *Vane) recordLiveness(name string, alive bool) {
+func (a *Vane) recordLiveness(name, identity string, alive bool) {
 	now := a.clock.Now()
+	key := vaneLivenessKey{name: name, identity: identity}
 	a.racingRuntime.mu.Lock()
-	state := a.racingRuntime.liveness[name]
-	state.at, state.ok, state.trust = now, alive, vaneLivenessTrustMin
+	state := a.racingRuntime.liveness[key]
 	if alive {
 		state.successes++
-		for step := 0; step < state.successes && state.trust < vaneLivenessTrustMax; step++ {
-			state.trust *= 2
+		// The FIRST success vouches for vaneLivenessTrustMin (30s); each further
+		// consecutive success doubles it, capped at vaneLivenessTrustMax. The
+		// loop starts at step 1 so a single success stays 30s (the old step 0
+		// start doubled it to 60s on the very first verdict).
+		trust := vaneLivenessTrustMin
+		for step := 1; step < state.successes && trust < vaneLivenessTrustMax; step++ {
+			trust *= 2
 		}
-		if state.trust > vaneLivenessTrustMax {
-			state.trust = vaneLivenessTrustMax
+		if trust > vaneLivenessTrustMax {
+			trust = vaneLivenessTrustMax
 		}
+		state.at, state.ok, state.trust = now, true, trust
 	} else {
-		state.successes = 0
+		state.at, state.ok, state.successes, state.trust = now, false, 0, vaneLivenessTrustMin
 	}
-	a.racingRuntime.liveness[name] = state
+	a.racingRuntime.liveness[key] = state
 	if len(a.racingRuntime.liveness) > vaneLivenessStateLimit {
 		for node, stale := range a.racingRuntime.liveness {
 			if now.Sub(stale.at) >= vaneLivenessTrustMax {
@@ -198,9 +216,12 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 	go func() {
 		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneRacingProbeTimeout)
 		defer cancel()
-		reason, measured := "no-proxy", 0.0
+		// Build an explicit outcome. measured=false means the node was never
+		// actually tested (no proxy, no budget, or a probe with no valid rate);
+		// that must NOT end the low episode — see applyCapacityVerdict.
+		outcome := vaneCapacityOutcome{reason: "no-proxy"}
 		if proxy != nil {
-			reason = "budget-denied"
+			outcome.reason = "budget-denied"
 			// Clamp the reservation to what the endpoint can serve, like a
 			// full probe: reserving bytes the body cannot deliver holds
 			// budget hostage until settlement.
@@ -211,29 +232,51 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 			if limits := a.reserveRaceBudgetBytes(1, per, a.clock.Now()); len(limits) > 0 {
 				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0])
 				a.settleRaceBudget(limits[0], result.bytes)
-				measured = result.lowerBoundBPS
-				reason = "limited"
-				if result.valid && result.lowerBoundBPS >= vanePacedHeadroom*windowBPS {
-					reason = "paced"
+				outcome.bps = result.lowerBoundBPS
+				if result.valid {
+					outcome.measured = true
+					outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*windowBPS
+					if outcome.paced {
+						outcome.reason = "paced"
+					} else {
+						outcome.reason = "limited"
+					}
+				} else {
+					outcome.reason = "probe-invalid"
 				}
 			}
 		}
-		f.setCapacityVerdict(a.clock.Now(), reason == "paced")
+		f.applyCapacityVerdict(a.clock.Now(), outcome)
 		a.diagnostics.record(vaneDiagnosticRecord{
-			kind: "capacity-check", reason: reason, target: f.target, bucket: f.targetKey.target,
-			port: f.port, from: f.candidate, bps: measured,
+			kind: "capacity-check", reason: outcome.reason, target: f.target, bucket: f.targetKey.target,
+			port: f.port, from: f.candidate, bps: outcome.bps,
 		})
 	}()
 }
 
-// setCapacityVerdict books one capacity check. A "paced" verdict vouches for
-// the node for a backing-off while and drops a streak that has not reached the
-// trigger yet; any other verdict ends the check for this low episode.
-func (f *vaneFlow) setCapacityVerdict(now time.Time, paced bool) {
+// vaneCapacityOutcome is the result of one capacity check. measured is false
+// when the node was not actually tested (no proxy, no budget, or a probe that
+// returned no valid rate); such an outcome must not end the low episode.
+type vaneCapacityOutcome struct {
+	measured bool
+	paced    bool
+	bps      float64
+	reason   string
+}
+
+// applyCapacityVerdict books one capacity check. A measured "paced" verdict
+// vouches for the node for a backing-off window and drops a streak that has not
+// reached the trigger; a measured non-paced verdict ends the low episode as
+// node-limited; an unmeasured outcome only releases the in-flight flag so a
+// later window retries (the contract of verifyFlowCapacity).
+func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.verifying = false
-	if !paced {
+	if !outcome.measured {
+		return
+	}
+	if !outcome.paced {
 		f.limitedAt, f.pacedChecks = now, 0
 		return
 	}
@@ -255,6 +298,11 @@ func (f *vaneFlow) pacedVerifiedLocked(now time.Time) bool {
 	backoff := vanePacedBackoffMin
 	for step := 1; step < f.pacedChecks && backoff < vanePacedBackoffMax; step++ {
 		backoff *= 2
+	}
+	// The loop doubles one step past the cap in its last iteration (8 -> 16);
+	// clamp so a sustained paced node is vouched for at most vanePacedBackoffMax.
+	if backoff > vanePacedBackoffMax {
+		backoff = vanePacedBackoffMax
 	}
 	return now.Sub(f.pacedAt) < backoff
 }

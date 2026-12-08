@@ -1404,14 +1404,13 @@ func TestVaneSmallFlowIdleSilenceIsJudgedOnce(t *testing.T) {
 	require.Equal(t, baseSamples, group.VaneDiagnostics().Counters.ThroughputSamples,
 		"synthetic windows are not throughput samples")
 
+	// LONG-STALL: past vaneLongStallSilence the same silence escalates to a race
+	// (or a score rescue) instead of another small-flow suppression — a
+	// target-scoped flow silent this long is stuck, not a keep-alive going idle.
 	clock.Advance(vaneStallRejudge)
 	group.runFlowWatchdogTick(clock.Now())
-	require.Equal(t, 2, suppressed(), "the same silence is judged again after the rejudge interval")
-
-	read()
-	clock.Advance(vaneLowVolumeAge)
-	group.runFlowWatchdogTick(clock.Now())
-	require.Equal(t, 3, suppressed(), "a byte starts a new silence, which is judged on its own")
+	waitVaneRaceIdle(t, group)
+	require.Equal(t, 1, suppressed(), "long silence escalates, it does not re-suppress the same silence")
 }
 
 // P0: a UDP pick against a pool where no node supports UDP skips every

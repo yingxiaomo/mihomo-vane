@@ -108,9 +108,10 @@ func (p *vaneThroughputProfile) percentile10Samples(now time.Time) (float64, int
 	// P10-INTERPOLATED: the nearest-rank index samples[(len-1)/10] collapses
 	// to the window MINIMUM at n=10 (index 0) and stays a step function
 	// between ranks — one quiet read could pin the whole dimension at the
-	// worst value. Interpolate inside the rank instead: at n=10 that is
-	// samples[0] + 0.1*(samples[1]-samples[0]), a smooth position in the
-	// lower tail that no single sample can jump.
+	// worst value. Interpolate inside the rank instead: rank = 0.1*(n-1), so
+	// at n=10 the rank is 0.9 and the result is samples[0] + 0.9*(samples[1]-
+	// samples[0]) — standard linear interpolation, a smooth lower-tail position
+	// no single sample can jump.
 	rank := 0.1 * float64(len(samples)-1)
 	lower := int(math.Floor(rank))
 	upper := int(math.Ceil(rank))

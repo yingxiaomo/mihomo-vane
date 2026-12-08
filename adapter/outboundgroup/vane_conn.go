@@ -176,14 +176,20 @@ type vaneObservedConn struct {
 	// to sing; deliveredBytes only by the post-write CountFunc. Pending
 	// backlog is bytes that reached the proxy but not the client, i.e. the
 	// client is the bottleneck, not the node.
-	readBytes        int64
-	deliveredBytes   int64
-	closing          bool
-	policyClosed     bool
-	relayDepth       int
-	closePending     bool
-	closedAt         time.Time
-	tcpStats         *vaneTCPStats
+	readBytes      int64
+	deliveredBytes int64
+	closing        bool
+	policyClosed   bool
+	relayDepth     int
+	closePending   bool
+	closedAt       time.Time
+	tcpStats       *vaneTCPStats
+	// tcpInfo caches the resolved raw TCP socket so the live window path does
+	// not re-run the wrapper reflection on every 5s sample. Resolved once,
+	// under mu; tcpInfoResolved means the resolution was attempted (nil =
+	// unsupported, e.g. QUIC/UDP). Guarded by mu.
+	tcpInfo          *net.TCPConn
+	tcpInfoResolved  bool
 	lifecycleMu      sync.Mutex
 	lifecycle        vaneConnectionLifecycle
 	closeOnce        sync.Once
@@ -795,8 +801,14 @@ func (c *vaneObservedConn) throughputObservationLocked(bitsPerSecond float64, st
 	}
 	// One fresh TCP_INFO read per window: c.tcpStats is only filled at close
 	// (the kernel counters die with the socket), so it cannot serve a live
-	// window. getsockopt is local and cheap; unsupported stays false.
-	stats := vaneReadTCPStats(c.Conn)
+	// window. The wrapper reflection is the expensive part and is resolved once
+	// and cached under mu; getsockopt itself is local and cheap. Unsupported
+	// stays false, never zero loss.
+	if !c.tcpInfoResolved {
+		c.tcpInfo = vaneUnwrapTCPConn(c.Conn)
+		c.tcpInfoResolved = true
+	}
+	stats := vaneReadTCPStatsConn(c.tcpInfo)
 	observation.LossRate, observation.LossSupported = stats.windowLossRate()
 	observation.Latency, observation.LatencySupported = stats.rtt()
 	return observation

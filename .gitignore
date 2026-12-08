@@ -26,3 +26,5 @@ test/config/cache*
 /output
 .vscode/
 .fleet/
+# local audit notes (never publish)
+VANE_AUDIT_*.md
