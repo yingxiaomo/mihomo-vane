@@ -22,7 +22,7 @@ func waitVaneRaceIdle(t *testing.T, group *Vane) {
 	require.Eventually(t, func() bool {
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
-		return !group.racingRuntime.inFlight && len(group.racingRuntime.activeTasks) == 0
+		return len(group.racingRuntime.inFlightTargets) == 0 && len(group.racingRuntime.activeTasks) == 0
 	}, 2*time.Second, time.Millisecond)
 }
 

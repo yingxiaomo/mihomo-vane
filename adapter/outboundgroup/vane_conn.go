@@ -187,7 +187,10 @@ type vaneObservedConn struct {
 	// tcpInfo caches the resolved raw TCP socket so the live window path does
 	// not re-run the wrapper reflection on every 5s sample. Resolved once,
 	// under mu; tcpInfoResolved means the resolution was attempted (nil =
-	// unsupported, e.g. QUIC/UDP). Guarded by mu.
+	// unsupported, e.g. QUIC/UDP). Guarded by mu, and the pointer never
+	// changes after resolution, so a caller may keep using the returned value
+	// after releasing mu — which is how the live window read runs getsockopt
+	// with no lock held (see fillTCPStats).
 	tcpInfo         *net.TCPConn
 	tcpInfoResolved bool
 	// prevLoss is the TCP loss baseline of the previous live window. The loss
@@ -480,10 +483,17 @@ func (c *vaneObservedConn) finishClose(closedAt time.Time, policyClosed bool) er
 	segmentStart, segmentEnd, segmentBytes := c.segmentStart, c.segmentLastRead, c.segmentBytes
 	sample, ok := c.finishSegmentLocked()
 	var nativeObservation vaneThroughputObservation
+	// Resolve the raw socket once under mu; the pointer is immutable after
+	// that, so the fresh TCP_INFO read below runs after mu is released.
+	tcpConn := c.resolveTCPInfoLocked()
 	if ok {
 		nativeObservation = c.throughputObservationLocked(sample, segmentStart, segmentEnd, segmentBytes, closedAt)
 	}
 	c.mu.Unlock()
+	// The fresh TCP_INFO read runs with no lock held (see fillTCPStats).
+	if ok {
+		c.fillTCPStats(&nativeObservation, tcpConn)
+	}
 	if ok && c.onThroughput != nil {
 		c.onThroughput(sample)
 	}
@@ -645,6 +655,9 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 	var emptyWindow bool
 
 	c.mu.Lock()
+	// Resolve the raw socket once under mu; the pointer is immutable after
+	// that, so the fresh TCP_INFO read below runs after mu is released.
+	tcpConn := c.resolveTCPInfoLocked()
 	c.totalReadBytes += count
 	c.lastReadAt = now
 	if delivered {
@@ -715,6 +728,11 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		}
 	}
 	c.mu.Unlock()
+
+	// The fresh per-window TCP_INFO read runs with no lock held.
+	if recordThroughput {
+		c.fillTCPStats(&observation, tcpConn)
+	}
 
 	if recordResponse && c.onResponse != nil {
 		c.onResponse(response)
@@ -797,37 +815,62 @@ func (c *vaneObservedConn) drainPendingAbort() {
 	}
 }
 
+// resolveTCPInfoLocked resolves the raw TCP socket once and caches it. The
+// pointer never changes afterwards, so a caller may use the returned value
+// after releasing mu. A nil return means TCP_INFO is unsupported (e.g.
+// QUIC/UDP): callers pass it to fillTCPStats, which treats nil as "no stats".
+func (c *vaneObservedConn) resolveTCPInfoLocked() *net.TCPConn {
+	if !c.tcpInfoResolved {
+		c.tcpInfo = vaneUnwrapTCPConn(c.Conn)
+		c.tcpInfoResolved = true
+	}
+	return c.tcpInfo
+}
+
+// fillTCPStats attaches one fresh TCP_INFO read to a window observation. It
+// runs with no lock held for the syscall itself: the socket pointer is
+// immutable once resolved, and a socket closed concurrently just yields
+// "unsupported" (never a zero loss rate), the same contract closeUnderlying
+// already relies on. Splitting the read out of throughputObservationLocked is
+// the point: the syscall must never run while c.mu is held, so a kernel read
+// cannot stall the connection bookkeeping every 5-second window.
+//
+// The loss signal stays windowed: the fresh counters are differenced against
+// the previous window's baseline (prevLoss) under a brief re-lock that covers
+// only the baseline read/update, never the syscall. The first window has no
+// baseline and stays unsupported; the baseline advances on every read, so a
+// stale burst is confined to the window it happened in. A concurrent
+// window/close observation can only make a window read "unsupported" (counters
+// that run backwards fail the differencing guard); it can never produce a
+// wrong rate, and the baseline is only touched under mu.
+func (c *vaneObservedConn) fillTCPStats(observation *vaneThroughputObservation, tcpConn *net.TCPConn) {
+	stats := vaneReadTCPStatsConn(tcpConn)
+	if stats == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.prevLossSet {
+		observation.LossRate, observation.LossSupported = stats.windowLossRateSince(&c.prevLoss)
+	}
+	c.prevLoss = *stats
+	c.prevLossSet = true
+	c.mu.Unlock()
+	observation.Latency, observation.LatencySupported = stats.rtt()
+}
+
 func (c *vaneObservedConn) throughputObservationLocked(bitsPerSecond float64, start, end time.Time, bytes int64, now time.Time) vaneThroughputObservation {
-	observation := vaneThroughputObservation{
+	// One fresh TCP_INFO read per window: c.tcpStats is only filled at close
+	// (the kernel counters die with the socket), so it cannot serve a live
+	// window. The read itself lives in fillTCPStats and runs after mu is
+	// released; this function only assembles the fields that need mu.
+	// Unsupported stays false, never zero loss.
+	return vaneThroughputObservation{
 		BitsPerSecond: bitsPerSecond,
 		Bytes:         bytes,
 		Duration:      vaneElapsed(start, end),
 		TotalBytes:    c.totalReadBytes,
 		Age:           vaneElapsed(c.createdAt, now),
 	}
-	// One fresh TCP_INFO read per window: c.tcpStats is only filled at close
-	// (the kernel counters die with the socket), so it cannot serve a live
-	// window. The wrapper reflection is the expensive part and is resolved once
-	// and cached under mu; getsockopt itself is local and cheap. Unsupported
-	// stays false, never zero loss.
-	if !c.tcpInfoResolved {
-		c.tcpInfo = vaneUnwrapTCPConn(c.Conn)
-		c.tcpInfoResolved = true
-	}
-	stats := vaneReadTCPStatsConn(c.tcpInfo)
-	// WINDOWED-LOSS: the loss signal is this window's own retransmission
-	// ratio, differenced against the previous window's counters. The first
-	// window has no delta and stays unsupported; the baseline advances on
-	// every read, so a stale burst is confined to the window it happened in.
-	if stats != nil {
-		if c.prevLossSet {
-			observation.LossRate, observation.LossSupported = stats.windowLossRateSince(&c.prevLoss)
-		}
-		c.prevLoss = *stats
-		c.prevLossSet = true
-	}
-	observation.Latency, observation.LatencySupported = stats.rtt()
-	return observation
 }
 
 func (c *vaneObservedConn) requestAbort(action vanePolicyAction) {

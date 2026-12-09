@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
@@ -1386,4 +1387,106 @@ func TestVaneObservedConnBurstIdleBurstYieldsDilutedWindow(t *testing.T) {
 	require.Len(t, observations, 1)
 	require.Less(t, observations[0].BitsPerSecond, 20_000_000.0,
 		"the idle gap dilutes the burst into a low window for VERIFY-PACED to excuse")
+}
+
+// P2-11 root-cause regression: the fresh per-window TCP_INFO read runs with
+// no lock held. throughputObservationLocked no longer fills loss/latency;
+// fillTCPStats does the read outside c.mu. The loss signal stays windowed:
+// the first fill has no baseline and stays unsupported, and a later fill
+// must match a direct windowLossRateSince against the earlier read — never
+// the socket's lifetime cumulative ratio. A closed/unsupported socket yields
+// "unsupported", never a zero loss rate.
+func TestVaneObservedConnWindowStatsReadOutsideLock(t *testing.T) {
+	clock := newVaneConnTestClock()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	acceptCh := make(chan net.Conn, 1)
+	go func() {
+		server, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		acceptCh <- server
+	}()
+	raw, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer raw.Close()
+	tcpConn, ok := raw.(*net.TCPConn)
+	require.True(t, ok)
+	var serverConn net.Conn
+	select {
+	case server := <-acceptCh:
+		serverConn = server
+		defer server.Close()
+		// Exchange a round trip so the kernel has a timed RTT sample.
+		payload := make([]byte, 64*1024)
+		_, err = tcpConn.Write(payload)
+		require.NoError(t, err)
+		echo := make([]byte, len(payload))
+		_, err = io.ReadFull(server, echo)
+		require.NoError(t, err)
+		_, err = server.Write(echo)
+		require.NoError(t, err)
+		_, err = io.ReadFull(tcpConn, echo)
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("loopback accept timed out")
+	}
+
+	proxy := newVaneTestProxy("loopback", true, true)
+	controlled := newVaneObservedConn(outbound.NewConn(tcpConn, proxy), clock, nil, nil)
+	observed, ok := controlled.(*vaneObservedConn)
+	require.True(t, ok)
+
+	observed.mu.Lock()
+	resolved := observed.resolveTCPInfoLocked()
+	now := clock.Now()
+	observation := observed.throughputObservationLocked(1_000_000, now, now.Add(5*time.Second), 1<<20, now)
+	observed.mu.Unlock()
+	require.NotNil(t, resolved, "the loopback socket must resolve to a raw TCP conn")
+	require.False(t, observation.LossSupported, "stats are no longer filled inside the locked observation")
+	require.False(t, observation.LatencySupported)
+
+	// First fill: no baseline yet, so loss stays unsupported; latency must
+	// match a direct read exactly.
+	observed.fillTCPStats(&observation, resolved)
+	directFirst := vaneReadTCPStatsConn(resolved)
+	directLatency, directLatencyOk := directFirst.rtt()
+	require.False(t, observation.LossSupported, "the first window has no baseline to difference against")
+	require.Equal(t, directLatencyOk, observation.LatencySupported)
+	require.Equal(t, directLatency, observation.Latency)
+	require.True(t, directLatencyOk, "a loopback socket after a round trip must carry an RTT sample")
+
+	// Second fill after another round trip: the loss signal is the window's
+	// own ratio, so it must match a direct windowLossRateSince against the
+	// first read.
+	require.NotNil(t, serverConn, "the accepted loopback server must be kept for the second round trip")
+	payload := make([]byte, 64*1024)
+	_, err = tcpConn.Write(payload)
+	require.NoError(t, err)
+	echo := make([]byte, len(payload))
+	_, err = io.ReadFull(serverConn, echo)
+	require.NoError(t, err)
+	_, err = serverConn.Write(echo)
+	require.NoError(t, err)
+	_, err = io.ReadFull(tcpConn, echo)
+	require.NoError(t, err)
+	var second vaneThroughputObservation
+	observed.fillTCPStats(&second, resolved)
+	directSecond := vaneReadTCPStatsConn(resolved)
+	wantLoss, wantLossOk := directSecond.windowLossRateSince(directFirst)
+	require.Equal(t, wantLossOk, second.LossSupported)
+	if wantLossOk {
+		require.Equal(t, wantLoss, second.LossRate)
+	}
+	directLatency2, directLatencyOk2 := directSecond.rtt()
+	require.Equal(t, directLatencyOk2, second.LatencySupported)
+	require.Equal(t, directLatency2, second.Latency)
+
+	// Nil socket: "unsupported", never zero loss.
+	var unsupported vaneThroughputObservation
+	observed.fillTCPStats(&unsupported, nil)
+	require.False(t, unsupported.LossSupported)
+	require.False(t, unsupported.LatencySupported)
 }

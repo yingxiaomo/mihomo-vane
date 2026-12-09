@@ -469,7 +469,7 @@ func TestVaneRacingEngineFirstQualifiedWinsAndCancelsPeer(t *testing.T) {
 	require.Eventually(t, func() bool {
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
-		return !group.racingRuntime.inFlight && len(group.racingRuntime.activeTasks) == 0
+		return len(group.racingRuntime.inFlightTargets) == 0 && len(group.racingRuntime.activeTasks) == 0
 	}, time.Second, time.Millisecond)
 }
 
@@ -569,7 +569,7 @@ func TestVaneRacingIdentityRejectsSameNameReplacement(t *testing.T) {
 	require.Eventually(t, func() bool {
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
-		return !group.racingRuntime.inFlight
+		return len(group.racingRuntime.inFlightTargets) == 0
 	}, time.Second, time.Millisecond)
 	require.False(t, called.Load())
 	group.racingRuntime.mu.Lock()
@@ -602,7 +602,7 @@ func TestVaneRacingBudgetAndLifecycle(t *testing.T) {
 		require.Eventually(t, func() bool {
 			group.racingRuntime.mu.Lock()
 			defer group.racingRuntime.mu.Unlock()
-			return !group.racingRuntime.inFlight
+			return len(group.racingRuntime.inFlightTargets) == 0
 		}, time.Second, time.Millisecond)
 		require.Equal(t, int32(1), calls.Load())
 		group.racingRuntime.mu.Lock()
@@ -633,7 +633,7 @@ func TestVaneRacingBudgetAndLifecycle(t *testing.T) {
 		require.Eventually(t, func() bool {
 			group.racingRuntime.mu.Lock()
 			defer group.racingRuntime.mu.Unlock()
-			return !group.racingRuntime.inFlight && len(group.racingRuntime.activeTasks) == 0
+			return len(group.racingRuntime.inFlightTargets) == 0 && len(group.racingRuntime.activeTasks) == 0
 		}, time.Second, time.Millisecond)
 		require.False(t, called.Load())
 	})
@@ -730,7 +730,7 @@ func TestVaneRacingProbeCancellationChargesReadBytes(t *testing.T) {
 	require.Eventually(t, func() bool {
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
-		return !group.racingRuntime.inFlight
+		return len(group.racingRuntime.inFlightTargets) == 0
 	}, time.Second, time.Millisecond)
 	group.racingRuntime.mu.Lock()
 	used := group.racingRuntime.budget.used
@@ -753,7 +753,7 @@ func TestVaneRacingNoWinnerDoesNotCommitPolicyState(t *testing.T) {
 	require.Eventually(t, func() bool {
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
-		return !group.racingRuntime.inFlight
+		return len(group.racingRuntime.inFlightTargets) == 0
 	}, time.Second, time.Millisecond)
 	group.mu.Lock()
 	require.Empty(t, group.targetHandoffs)
@@ -960,7 +960,8 @@ func TestVaneRacingBudgetSettle(t *testing.T) {
 	})
 }
 
-// RACE-LIFECYCLE-001: schedule guards keep exactly one race in flight per group.
+// RACE-LIFECYCLE-001: schedule guards keep at most one race in flight per
+// target, and cap total concurrent races across targets.
 func TestVaneRacingScheduleGuards(t *testing.T) {
 	clock := newVaneConnTestClock()
 	alpha := newVaneTestProxy("alpha", true, true)
@@ -998,17 +999,60 @@ func TestVaneRacingScheduleGuards(t *testing.T) {
 		group.racingRuntime.mu.Unlock()
 	})
 
-	t.Run("in-flight rejects second race", func(t *testing.T) {
+	t.Run("in-flight rejects second race for same target", func(t *testing.T) {
 		configureVaneSwitchForTest(t, group, vaneSwitchObserve)
-		group.racingRuntime.mu.Lock()
-		group.racingRuntime.inFlight = true
-		group.racingRuntime.mu.Unlock()
 		request := newVaneRaceRequestForTest(t, group, metadata)
+		group.racingRuntime.mu.Lock()
+		group.racingRuntime.inFlightTargets[request.targetKey] = 999
+		group.racingRuntime.mu.Unlock()
 		scheduled, reason := group.scheduleReconnectRace(request, func(vaneRaceResult) {})
 		require.False(t, scheduled)
 		require.Equal(t, "race-in-flight", reason)
 		group.racingRuntime.mu.Lock()
-		group.racingRuntime.inFlight = false
+		delete(group.racingRuntime.inFlightTargets, request.targetKey)
+		group.racingRuntime.mu.Unlock()
+	})
+
+	t.Run("different targets race concurrently", func(t *testing.T) {
+		configureVaneSwitchForTest(t, group, vaneSwitchObserve)
+		first := newVaneRaceRequestForTest(t, group, metadata)
+		second := first
+		second.targetKey.port = 8443
+		second.port = 8443
+		require.NotEqual(t, first.targetKey, second.targetKey)
+		results := make(chan vaneRaceResult, 2)
+		callback := func(result vaneRaceResult) { results <- result }
+		scheduled, reason := group.scheduleReconnectRace(first, callback)
+		require.True(t, scheduled, reason)
+		scheduled, reason = group.scheduleReconnectRace(second, callback)
+		require.True(t, scheduled, reason)
+		// Both races run at once: the second target is not serialized behind
+		// the first. Wait for both to release their slots.
+		require.Eventually(t, func() bool {
+			group.racingRuntime.mu.Lock()
+			defer group.racingRuntime.mu.Unlock()
+			return len(group.racingRuntime.inFlightTargets) == 0 && len(group.racingRuntime.activeTasks) == 0
+		}, 2*time.Second, time.Millisecond)
+	})
+
+	t.Run("concurrency cap rejects race past the cap", func(t *testing.T) {
+		configureVaneSwitchForTest(t, group, vaneSwitchObserve)
+		held := make([]vaneTargetKey, 0, vaneRacingMaxConcurrentRaces)
+		group.racingRuntime.mu.Lock()
+		for index := 0; index < vaneRacingMaxConcurrentRaces; index++ {
+			key := vaneTargetKey{transport: vaneTransportTCP, targetScope: "cap-test", port: uint16(8000 + index)}
+			group.racingRuntime.inFlightTargets[key] = uint64(1000 + index)
+			held = append(held, key)
+		}
+		group.racingRuntime.mu.Unlock()
+		request := newVaneRaceRequestForTest(t, group, metadata)
+		scheduled, reason := group.scheduleReconnectRace(request, func(vaneRaceResult) {})
+		require.False(t, scheduled)
+		require.Equal(t, "race-concurrency-cap", reason)
+		group.racingRuntime.mu.Lock()
+		for _, key := range held {
+			delete(group.racingRuntime.inFlightTargets, key)
+		}
 		group.racingRuntime.mu.Unlock()
 	})
 

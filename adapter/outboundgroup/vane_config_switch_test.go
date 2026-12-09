@@ -102,7 +102,7 @@ func TestVaneConfigSwitchRunsActualRace(t *testing.T) {
 			require.Eventually(t, func() bool {
 				group.racingRuntime.mu.Lock()
 				defer group.racingRuntime.mu.Unlock()
-				return !group.racingRuntime.inFlight
+				return len(group.racingRuntime.inFlightTargets) == 0
 			}, time.Second, time.Millisecond)
 			require.Equal(t, int32(1), calls.Load())
 			group.racingRuntime.mu.Lock()

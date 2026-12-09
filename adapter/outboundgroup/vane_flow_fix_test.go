@@ -173,7 +173,7 @@ func TestVaneFlowSyntheticKeepsRealSampleClock(t *testing.T) {
 	sampledAt := clock.Now()
 	seedChain01Traffic(t, group, "beta", sampledAt, 40_000_000)
 	var latest vaneDiagnosticRecord
-	group.diagnostics.mu.Lock()
+	group.diagnostics.writeMu.Lock()
 	previousSink := group.diagnostics.sink
 	group.diagnostics.sink = func(record vaneDiagnosticRecord) {
 		previousSink(record)
@@ -181,7 +181,7 @@ func TestVaneFlowSyntheticKeepsRealSampleClock(t *testing.T) {
 			latest = record
 		}
 	}
-	group.diagnostics.mu.Unlock()
+	group.diagnostics.writeMu.Unlock()
 	tolerance := stallToleranceForTest(t, flow)
 	for _, silence := range []time.Duration{tolerance + time.Second, tolerance + 6*time.Second} {
 		clock.Advance(sampledAt.Add(silence).Sub(clock.Now()))
@@ -192,9 +192,9 @@ func TestVaneFlowSyntheticKeepsRealSampleClock(t *testing.T) {
 		require.True(t, hasSample)
 		require.Equal(t, original, last, "large flows must retain real bytes and age for the next watchdog tick")
 		require.Equal(t, sampledAt, lastAt)
-		group.diagnostics.mu.Lock()
+		group.diagnostics.writeMu.Lock()
 		event := latest
-		group.diagnostics.mu.Unlock()
+		group.diagnostics.writeMu.Unlock()
 		require.Equal(t, float64(1), event.bps, "watchdog must still feed a near-zero policy window")
 		require.Equal(t, original.TotalBytes, event.totalBytes)
 		require.Equal(t, original.Age+silence, event.age, "synthetic age must advance from the real sample, not from the previous tick")

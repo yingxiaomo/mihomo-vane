@@ -260,7 +260,7 @@ func TestVaneRaceRoundRecoversAfterCleanFinish(t *testing.T) {
 		return flow.raceToken == 0
 	}, 2*time.Second, time.Millisecond, "the clean first round must release its token")
 	group.racingRuntime.mu.Lock()
-	inFlight := group.racingRuntime.inFlight
+	inFlight := len(group.racingRuntime.inFlightTargets) > 0
 	group.racingRuntime.mu.Unlock()
 	require.False(t, inFlight)
 
@@ -474,7 +474,7 @@ func TestVaneNaturalCloseInvalidatesInFlightRace(t *testing.T) {
 	require.Eventually(t, func() bool {
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
-		return !group.racingRuntime.inFlight
+		return len(group.racingRuntime.inFlightTargets) == 0
 	}, 2*time.Second, time.Millisecond)
 
 	for _, event := range vaneRecordedEvents(group) {
@@ -619,7 +619,7 @@ func TestVaneNaturalCloseWinsOverBlockedPolicySubmitter(t *testing.T) {
 	require.Eventually(t, func() bool {
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
-		return !group.racingRuntime.inFlight
+		return len(group.racingRuntime.inFlightTargets) == 0
 	}, 2*time.Second, time.Millisecond)
 
 	group.mu.Lock()
