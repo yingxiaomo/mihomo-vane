@@ -143,17 +143,38 @@ func TestVaneTCPStatsLossRate(t *testing.T) {
 	require.False(t, ok, "a socket that never sent anything has no loss evidence")
 }
 
-// A live window waits for enough segments before its ratio may judge the node;
-// one handshake retransmission in a dozen segments is not heavy loss.
-func TestVaneTCPStatsWindowLossRateWaitsForSegments(t *testing.T) {
-	_, ok := (*vaneTCPStats)(nil).windowLossRate()
-	require.False(t, ok)
+// A live window's ratio is its own delta since the previous window, not the
+// socket's lifetime cumulative ratio: a stale burst must decay, and a window
+// with too few new segments stays unsupported.
+func TestVaneTCPStatsWindowLossRateIsWindowed(t *testing.T) {
+	_, ok := (*vaneTCPStats)(nil).windowLossRateSince(&vaneTCPStats{})
+	require.False(t, ok, "nil stats mean unsupported, never no loss")
 
-	_, ok = (&vaneTCPStats{segsOut: 12, retransSegs: 1}).windowLossRate()
-	require.False(t, ok, "a fresh socket's ratio is noise")
-	rate, ok := (&vaneTCPStats{segsOut: vaneLossMinSegments, retransSegs: 6}).windowLossRate()
+	_, ok = (&vaneTCPStats{segsOut: 100, retransSegs: 1}).windowLossRateSince(nil)
+	require.False(t, ok, "the first window has no previous read to difference against")
+
+	prev := &vaneTCPStats{segsOut: 1000, retransSegs: 80}
+	_, ok = (&vaneTCPStats{segsOut: 1012, retransSegs: 81}).windowLossRateSince(prev)
+	require.False(t, ok, "a dozen new segments cannot carry a ratio")
+
+	rate, ok := (&vaneTCPStats{segsOut: 1200, retransSegs: 92}).windowLossRateSince(prev)
 	require.True(t, ok)
-	require.InDelta(t, 0.06, rate, 1e-9)
-	_, ok = (&vaneTCPStats{segsOut: 12, retransSegs: 1}).lossRate()
-	require.True(t, ok, "the close-time read keeps booking every socket")
+	require.InDelta(t, 0.06, rate, 1e-9, "12 retransmits in 200 new segments")
+
+	// STALE-BURST-DECAY: the burst above is history; a clean window reads
+	// clean even though the lifetime cumulative ratio is still 92/1200.
+	clean, ok := (&vaneTCPStats{segsOut: 1400, retransSegs: 92}).windowLossRateSince(
+		&vaneTCPStats{segsOut: 1200, retransSegs: 92})
+	require.True(t, ok)
+	require.InDelta(t, 0.0, clean, 1e-9)
+	cumulative, ok := (&vaneTCPStats{segsOut: 1400, retransSegs: 92}).lossRate()
+	require.True(t, ok)
+	require.InDelta(t, 0.0657, cumulative, 1e-3, "the close-time read stays cumulative")
+
+	_, ok = (&vaneTCPStats{segsOut: 900, retransSegs: 10}).windowLossRateSince(prev)
+	require.False(t, ok, "a counter reset is not a ratio")
+	rate, ok = (&vaneTCPStats{bytesSent: 100_000, bytesRetrans: 500}).windowLossRateSince(
+		&vaneTCPStats{bytesSent: 50_000, bytesRetrans: 100})
+	require.True(t, ok, "byte ratio is the fallback when segments are missing")
+	require.InDelta(t, 0.008, rate, 1e-9)
 }

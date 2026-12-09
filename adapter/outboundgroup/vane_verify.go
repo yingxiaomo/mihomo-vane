@@ -190,20 +190,34 @@ func (a *Vane) recordLiveness(name, identity string, alive bool) {
 
 // verifyFlowCapacity asks the node of a flow that keeps reporting low
 // throughput whether it has headroom over that flow. A node measured at least
-// vanePacedHeadroom times the window is not the limit: the client is pacing
-// itself and the window starts no streak (grace "verified-paced"). Anything
-// else, including no budget or no proxy, leaves the streak as it were.
+// vanePacedHeadroom times the reference rate is not the limit: the client is
+// pacing itself and the window starts no streak (grace "verified-paced").
+// Anything else, including no budget or no proxy, leaves the streak as it
+// were.
 //
 // Only a flow the watchdog could switch is worth a probe: the same size gates
 // as the trigger apply, so a keep-alive-sized flow never pays for one.
-func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation, now time.Time) {
+// Pending (loss/latency/steady-slow) checks use the smaller pending floor
+// instead: their windows do not count until the verdict lands, so the check
+// must run before the flow reaches min-bytes, or a slow flow's verdict would
+// always arrive after the streak it was meant to arbitrate. refBPS is the
+// rate the node must comfortably beat: the window rate for a throughput low,
+// the flow's own steady rate for a pending low.
+func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation, now time.Time, refBPS float64, pending bool) {
 	config := &a.flow
+	minBytes := config.minBytes
+	if pending {
+		minBytes = vaneVerifyPendingMinBytes
+	}
 	if a.racing.capacity == nil || a.racing.url == nil || a.switchMode != vaneSwitchLive ||
-		sample.synthetic || sample.BitsPerSecond <= 0 || sample.TotalBytes < config.minBytes ||
+		sample.synthetic || sample.BitsPerSecond <= 0 || sample.TotalBytes < minBytes ||
 		(!f.targetScoped && sample.TotalBytes < vaneSwitchMinBytes) {
 		return
 	}
 	windowBPS := sample.BitsPerSecond
+	if refBPS <= 0 {
+		refBPS = windowBPS
+	}
 	f.mu.Lock()
 	if f.verifying || !f.limitedAt.IsZero() || f.closed || f.aborted || f.pacedVerifiedLocked(now) {
 		f.mu.Unlock()
@@ -219,7 +233,7 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 		// Build an explicit outcome. measured=false means the node was never
 		// actually tested (no proxy, no budget, or a probe with no valid rate);
 		// that must NOT end the low episode — see applyCapacityVerdict.
-		outcome := vaneCapacityOutcome{reason: "no-proxy"}
+		outcome := vaneCapacityOutcome{reason: "no-proxy", windowBPS: windowBPS}
 		if proxy != nil {
 			outcome.reason = "budget-denied"
 			// Clamp the reservation to what the endpoint can serve, like a
@@ -235,7 +249,7 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				outcome.bps = result.lowerBoundBPS
 				if result.valid {
 					outcome.measured = true
-					outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*windowBPS
+					outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*refBPS
 					if outcome.paced {
 						outcome.reason = "paced"
 					} else {
@@ -256,37 +270,78 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 
 // vaneCapacityOutcome is the result of one capacity check. measured is false
 // when the node was not actually tested (no proxy, no budget, or a probe that
-// returned no valid rate); such an outcome must not end the low episode.
+// returned no valid rate); such an outcome fails open (see
+// applyCapacityVerdict) instead of ending the low episode. windowBPS is the
+// window rate the check arbitrated: on a paced verdict it is the rate the
+// client chose, so it becomes the flow's steady rate.
 type vaneCapacityOutcome struct {
-	measured bool
-	paced    bool
-	bps      float64
-	reason   string
+	measured  bool
+	paced     bool
+	bps       float64
+	reason    string
+	windowBPS float64
 }
 
 // applyCapacityVerdict books one capacity check. A measured "paced" verdict
-// vouches for the node for a backing-off window and drops a streak that has not
-// reached the trigger; a measured non-paced verdict ends the low episode as
-// node-limited; an unmeasured outcome only releases the in-flight flag so a
-// later window retries (the contract of verifyFlowCapacity).
+// vouches for the node for a backing-off window, drops the streak however
+// long it has grown, and cancels any race the streak already started: the
+// #218 cut happened because a paced verdict 0.5s before the switch could
+// clear neither a 17-window streak nor the race it had already won. A
+// measured non-paced verdict ends the low episode as node-limited and
+// confirms the pending loss/latency/steady-slow windows the check was
+// arbitrating, writing the degraded evidence they held back. An unmeasured
+// outcome only releases the in-flight flag and fails open the same way:
+// verification that never measured must not silence the signal.
 func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.verifying = false
 	if !outcome.measured {
+		// Unmeasured: fail open — the pending windows count as the old line
+		// would have counted them.
+		pending := f.pendingSignalLows
+		f.pendingSignalLows = 0
+		f.lowWindows += pending
+		f.mu.Unlock()
 		return
 	}
 	if !outcome.paced {
 		f.limitedAt, f.pacedChecks = now, 0
+		pending := f.pendingSignalLows
+		pendingBPS := f.pendingSignalBPS
+		f.pendingSignalLows = 0
+		f.lowWindows += pending
+		f.mu.Unlock()
+		if pending > 0 {
+			f.confirmPendingEvidence(pendingBPS)
+		}
 		return
 	}
+	// Paced: the client is pacing itself. The window rate it was paced at is
+	// the flow's own demand, so it becomes the steady rate.
 	f.pacedAt = now
 	if f.pacedChecks < 60 {
 		f.pacedChecks++
 	}
-	if f.lowWindows < f.group.flow.lowWindows {
-		f.lowWindows = 0
+	f.lowWindows = 0
+	f.pendingSignalLows = 0
+	f.raceToken = 0
+	if outcome.windowBPS > 0 {
+		f.steadyBPS = outcome.windowBPS
 	}
+	f.mu.Unlock()
+}
+
+// confirmPendingEvidence writes the degraded target evidence a limited
+// capacity verdict confirmed for pending windows, and drops the preference
+// those windows would have invalidated had they counted at once. It mirrors
+// the evidence block in observe, which pending windows skip while untrusted.
+func (f *vaneFlow) confirmPendingEvidence(bps float64) {
+	if f.targetStateKey.targetScope == "" || bps <= 0 {
+		return
+	}
+	member := vaneMemberLease{name: f.candidate, identity: f.identity, epoch: f.nodeEpoch}
+	f.group.recordTargetEvidence(f.targetStateKey, member, bps, true)
+	f.group.invalidateTargetPreference(f.targetStateKey, member)
 }
 
 // pacedVerifiedLocked reports whether a capacity check still vouches for the
