@@ -33,8 +33,9 @@ func collectVaneLogs(t *testing.T, sub <-chan log.Event, target string, wait tim
 	}
 }
 
-// LOG-VANE-TAG-01: a suppression travels as one Info line with a fixed field
-// order, so `grep '[vane]'` answers "why did it not switch".
+// LOG-VANE-TAG-01: a suppression is intermediate process, not a conclusion, so
+// it travels as one Debug line with a fixed field order. At info level only the
+// outcome (pick / switch) shows, so `grep 'level=info' '[vane]'` is the story.
 func TestVaneLogTag(t *testing.T) {
 	clock := newVaneConnTestClock()
 	diagnostics := newVaneDiagnostics("log-test", clock)
@@ -50,7 +51,7 @@ func TestVaneLogTag(t *testing.T) {
 
 	events := collectVaneLogs(t, sub, target, 300*time.Millisecond)
 	require.Len(t, events, 1)
-	require.Equal(t, log.INFO, events[0].LogLevel)
+	require.Equal(t, log.DEBUG, events[0].LogLevel)
 	line := events[0].Payload
 	for _, want := range []string{
 		"[vane]", "kind=reconnect-suppressed", "target=" + target, "port=443",
@@ -122,4 +123,28 @@ func TestVaneLogCountersStay(t *testing.T) {
 	snapshot := diagnostics.snapshot()
 	require.Equal(t, uint64(1), snapshot.Counters.HandoffCommitted)
 	require.Equal(t, uint64(1), snapshot.Counters.HandoffImproved)
+}
+
+// LOG-LEVELS-01: info level carries conclusions only; the state machine's
+// intermediate kinds go to debug. That split is what makes
+// `grep 'level=info' '[vane]'` readable during an incident.
+func TestVaneInfoKind(t *testing.T) {
+	info := []string{
+		"pick-scored", "handoff-committed", "reconnect-committed",
+		"exploration-succeeded", "handoff-failed", "handoff-dial-failed",
+		"handoff-cancelled", "handoff-expired", "race-no-winner",
+	}
+	debug := []string{
+		"flow-started", "stall-attempt", "stall-suspected", "capacity-check",
+		"liveness-check", "low-window-graced", "race-started",
+		"race-probe-success", "handoff-would-commit", "handoff-insufficient",
+		"reconnect-suppressed", "churn-suspected", "long-stall-escalated",
+		"loss-sample", "loss-unsupported",
+	}
+	for _, kind := range info {
+		require.Truef(t, vaneInfoKind(kind), "%s must log at info", kind)
+	}
+	for _, kind := range debug {
+		require.Falsef(t, vaneInfoKind(kind), "%s must log at debug", kind)
+	}
 }

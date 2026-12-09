@@ -282,6 +282,35 @@ func vaneLogLine(record vaneDiagnosticRecord) string {
 	return strings.Join(fields, " ")
 }
 
+// vaneInfoKind reports whether a diagnostic kind is a conclusion a human reads
+// at info level: which node a flow picked, whether it switched, and why (the
+// reason field carries the why). Everything else is intermediate process and
+// logs at debug, so `grep 'level=info'` on [vane] lines is the one-line story
+// while the full state machine stays available at debug.
+func vaneInfoKind(kind string) bool {
+	switch kind {
+	case "pick-scored",
+		"handoff-committed", "reconnect-committed", "exploration-succeeded",
+		"handoff-failed", "handoff-dial-failed", "handoff-cancelled", "handoff-expired",
+		"race-no-winner":
+		return true
+	}
+	return false
+}
+
+// vaneLogLineAtLevel is the single level decision: conclusions at Info, process
+// at Debug. Callers pass the already-formatted line from emitLocked.
+func vaneLogLineAtLevel(kind, line string) {
+	if line == "" {
+		return
+	}
+	if vaneInfoKind(kind) {
+		log.Infoln(line)
+	} else {
+		log.Debugln(line)
+	}
+}
+
 // emitLocked is the single carrier for every Vane event: a test sink, or one
 // deduplicated Info line with the [vane] tag. Per-window noise stays in the
 // counters only.
@@ -373,9 +402,7 @@ func (d *vaneDiagnostics) record(record vaneDiagnosticRecord) {
 	d.mu.Lock()
 	line := d.recordLocked(record)
 	d.mu.Unlock()
-	if line != "" {
-		log.Infoln(line)
-	}
+	vaneLogLineAtLevel(record.kind, line)
 }
 
 func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *vaneHandoffToken {
@@ -396,9 +423,7 @@ func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *va
 	}
 	line := d.recordLocked(record)
 	d.mu.Unlock()
-	if line != "" {
-		log.Infoln(line)
-	}
+	vaneLogLineAtLevel(record.kind, line)
 	return &vaneHandoffToken{
 		id:          record.handoffID,
 		leaseID:     record.leaseID,
@@ -430,9 +455,7 @@ func (d *vaneDiagnostics) recordExplorationSelection(selection vaneExplorationSe
 	record.explorationID = d.nextExplorationID
 	line := d.recordLocked(record)
 	d.mu.Unlock()
-	if line != "" {
-		log.Infoln(line)
-	}
+	vaneLogLineAtLevel(record.kind, line)
 	return &vaneExplorationToken{
 		diagnostics:            d,
 		id:                     record.explorationID,
