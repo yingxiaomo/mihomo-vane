@@ -28,3 +28,10 @@ test/config/cache*
 .fleet/
 # local audit notes (never publish)
 VANE_AUDIT_*.md
+
+# local-only working notes and private config (never push to any remote)
+.dsh/
+proxies.json
+tools/
+*mon*.sh
+/tmp/
