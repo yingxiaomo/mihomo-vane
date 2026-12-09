@@ -1164,6 +1164,14 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 
 	now := a.clock.Now()
 	target, port := vaneTarget(metadata)
+	// TARGET-CAP-RANK: settlement wrote its capability record under the
+	// flow's target-state key (configured scope when one claims the host,
+	// else the raw host). Rebuild that same key once for the whole loop so
+	// the per-candidate read below aligns with the writer.
+	targetCapKey := vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
+	if scoped, ok := a.targetScopeForKey(target, port); ok {
+		targetCapKey = scoped
+	}
 
 	// PROBE-EVIDENCE-PICK: snapshot before a.mu — racingRuntime.mu must never
 	// be nested inside it (see snapshotFreshCapabilities).
@@ -1260,6 +1268,52 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				if confidence := vaneProbeEvidenceFreshness(now, latestCap.observedAt); confidence > 0 {
 					snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: confidence, valid: true}
 				}
+			}
+		}
+		// TARGET-CAP-RANK (§A read side): fold the real-traffic throughput
+		// this (target, member) pair last delivered at settlement into the
+		// pick's throughput dimension — a probe measures the node's steady
+		// rate on its own line, a settlement measures what the media flow
+		// actually got, so a streaming risk-control node (probe/latency/loss
+		// healthy, real throughput ~0) keeps its probe-inflated score unless
+		// this record pulls it down.
+		//
+		// Only fed through the probeHint slot, never by overwriting the
+		// learned estimate: target capability is a HINT by the same argument
+		// as probe capability. A settlement is one verdict on (target,
+		// member); a low one may be the app limiting the flow, an idle
+		// connection draining slack, or a node throttled by the service —
+		// every reading is per-target and noisier than probes, so the
+		// composite blends it with the learned estimate and fades it, and
+		// one bad verdict cannot erase a month of healthy learning. It also
+		// cannot accidentally clear a node: unlike a probe cap-hit, this is
+		// an observed real throughput, which may legitimately be low.
+		//
+		// Key alignment with the settle writer: settleTargetHandoff writes
+		// capKey = {target: token.targetKey} (the flow's target-state key,
+		// same targetCapKey built above) and member = token.toLease (with
+		// epoch). Match by name+identity and the current epoch first, then
+		// fall back to epoch=0 — an innocent promotion advances the epoch
+		// and the record must not vanish with it (same zero-epoch
+		// compatibility memberLeaseCurrentLocked grants the racing path).
+		if targetCapKey.targetScope != "" {
+			// The settle writer recorded member = token.toLease with the epoch
+			// current at settlement; match that exact incarnation first (the
+			// normal path — epochs only advance on a learning-node rebuild,
+			// far outside the 10-minute evidence window), then fall back to
+			// the zero-epoch lease memberLeaseCurrentLocked treats as
+			// name+identity-only, same as the racing path.
+			member := a.memberLeaseLocked(proxy.Name(), identity)
+			capBPS, fresh := a.targetCapabilityLocked(targetCapKey, member, now)
+			if !fresh {
+				capBPS, fresh = a.targetCapabilityLocked(targetCapKey, vaneMemberLease{name: proxy.Name(), identity: identity, epoch: 0}, now)
+			}
+			if fresh {
+				// targetCapabilityLocked already gates the record on fresh
+				// capAt and capSamples>0. The evidence TTL equals the probe
+				// TTL, so a fresh record grades at confidence 1 here.
+				logBPS := vaneLogClamp(capBPS, 8_192, 1_000_000_000)
+				snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
 			}
 		}
 		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}
