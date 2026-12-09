@@ -10,10 +10,16 @@ type vanePendingHandoff struct {
 	expiresAt time.Time
 	claims    int
 	claimed   bool
+	// weak marks a commit that rested the old node only briefly (IDLE-SOCKET):
+	// the full switch-away rest and one switch debt are still owed unless a
+	// confirming claim upgrades it. weakCharged records that a claim already
+	// charged the full rest, so a later termination never owes it twice.
+	weak        bool
+	weakCharged bool
 }
 
 // Caller holds a.mu. Reconnects never extend the commit's deadline.
-func (a *Vane) registerHandoffLocked(token *vaneHandoffToken, expiresAt time.Time) {
+func (a *Vane) registerHandoffLocked(token *vaneHandoffToken, expiresAt time.Time, weak bool) {
 	if token == nil || token.targetKey.targetScope == "" {
 		return
 	}
@@ -39,7 +45,7 @@ func (a *Vane) registerHandoffLocked(token *vaneHandoffToken, expiresAt time.Tim
 		}
 		a.discardHandoffLocked(oldest.token, "state-limit")
 	}
-	a.pendingHandoffs[token.id] = &vanePendingHandoff{token: token, expiresAt: expiresAt}
+	a.pendingHandoffs[token.id] = &vanePendingHandoff{token: token, expiresAt: expiresAt, weak: weak}
 	a.watchdogOnce.Do(func() { go a.flowWatchdogLoop() })
 }
 
@@ -134,8 +140,18 @@ func (a *Vane) handoffPending(token *vaneHandoffToken) bool {
 
 // Remove only selection state owned by the original token, never a value copy.
 func (a *Vane) takePendingHandoffLocked(token *vaneHandoffToken) bool {
-	if a.pendingHandoffLocked(token) == nil {
+	pending := a.pendingHandoffLocked(token)
+	if pending == nil {
 		return false
+	}
+	// IDLE-SOCKET: a weak commit whose confirming claim never arrived still owes
+	// the old node the full switch-away rest. Record it here under a.mu; the
+	// cooldown write is deferred to applyWeakHandoffDebtsLocked because this
+	// removal also runs from a.mu-only sweeps, while the shared node state it
+	// would cool is fenced under a.learning.mu. A claimed weak handoff already
+	// charged it (weakCharged), so it is never owed twice.
+	if pending.weak && !pending.weakCharged {
+		a.recordWeakHandoffDebtLocked(pending.token.fromLease.name)
 	}
 	delete(a.pendingHandoffs, token.id)
 	if lease, ok := a.targetHandoffs[token.targetKey]; ok && lease.token == token {
@@ -146,6 +162,35 @@ func (a *Vane) takePendingHandoffLocked(token *vaneHandoffToken) bool {
 		delete(a.hints, key)
 	}
 	return true
+}
+
+// recordWeakHandoffDebtLocked notes that a weak commit's full switch-away rest
+// is still owed to name. Caller holds a.mu. Batched per node: apply charges one
+// switch debt for the node, never one per swept copy of the same name.
+func (a *Vane) recordWeakHandoffDebtLocked(name string) {
+	if name == "" {
+		return
+	}
+	if a.weakHandoffDebts == nil {
+		a.weakHandoffDebts = make(map[string]int)
+	}
+	a.weakHandoffDebts[name]++
+}
+
+// applyWeakHandoffDebtsLocked materializes the deferred weak-handoff debts
+// recorded above. Caller holds a.mu and a.learning.mu, so the shared node
+// cooldown it writes is fenced exactly like every other cool path; a superseded
+// or closed group therefore leaves the debt unmaterialized instead of steering
+// its successor's pool.
+func (a *Vane) applyWeakHandoffDebtsLocked() {
+	if len(a.weakHandoffDebts) == 0 || !a.sharedStateWritableLocked() {
+		return
+	}
+	now := a.clock.Now()
+	for name := range a.weakHandoffDebts {
+		a.coolNodeLocked(name, now.Add(vaneSwitchAwayCooldown), true)
+	}
+	a.weakHandoffDebts = nil
 }
 
 func (a *Vane) recordHandoffOutcome(token *vaneHandoffToken, kind, reason string) {
@@ -186,7 +231,13 @@ func (a *Vane) pruneHandoffsLocked(now time.Time) {
 
 func (a *Vane) expireHandoffs(now time.Time) {
 	a.mu.Lock()
+	// The watchdog sweep is the one periodic, both-lock owner of handoff expiry,
+	// so it also materializes any deferred weak-handoff debt a.mu-only sweeps
+	// could only record.
+	a.learning.mu.Lock()
 	a.pruneHandoffsLocked(now)
+	a.applyWeakHandoffDebtsLocked()
+	a.learning.mu.Unlock()
 	a.mu.Unlock()
 }
 

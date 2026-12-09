@@ -269,7 +269,7 @@ func TestVaneHandoffStateEvictionSettlesOnce(t *testing.T) {
 				lease := vaneHandoffLease{key: key, from: original.from, to: original.to, expiresAt: clock.Now().Add(vaneHandoffTTL + time.Second), updatedAt: clock.Now()}
 				if state == "pending" {
 					lease.token = &vaneHandoffToken{id: uint64(i + 1), target: key.targetScope, bucket: key.targetScope, port: key.port, from: original.from.name, to: original.to.name, targetKey: key, fromLease: original.from, toLease: original.to}
-					group.registerHandoffLocked(lease.token, lease.expiresAt)
+					group.registerHandoffLocked(lease.token, lease.expiresAt, false)
 				}
 				group.targetHandoffs[key] = lease
 			}

@@ -517,6 +517,11 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 		return nil, nil, ""
 	}
 	a.pruneHandoffsLocked(now)
+	// IDLE-SOCKET: materialize any weak-handoff debt recorded by an expiry or
+	// discard just above, so the old node is benched before this pick ranks
+	// candidates. The production caller (pickInternalDecision) holds both a.mu
+	// and a.learning.mu.
+	a.applyWeakHandoffDebtsLocked()
 	// Keep target memory across temporary health, RTT and cooldown exclusions.
 	// The complete candidate snapshot distinguishes those from removed members.
 	find := func(member vaneMemberLease) (C.Proxy, bool) {
@@ -553,6 +558,11 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 						a.coolNodeLocked(lease.from.name, now.Add(vaneSwitchAwayCooldown), true)
 						lease.weakTrigger = false
 						a.targetHandoffs[key] = lease
+						// The full rest is paid now, so no later termination of this
+						// handoff may charge it again.
+						if pending := a.pendingHandoffLocked(lease.token); pending != nil {
+							pending.weakCharged = true
+						}
 					}
 				}
 				return proxy, token, "handoff"
@@ -718,7 +728,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	token.targetKey = key
 	token.fromLease = from
 	token.toLease = to
-	a.registerHandoffLocked(token, now.Add(vaneHandoffTTL))
+	a.registerHandoffLocked(token, now.Add(vaneHandoffTTL), plan.weakTrigger)
 	a.targetHandoffs[key] = vaneHandoffLease{
 		id:          token.id,
 		key:         key,
@@ -730,6 +740,10 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 		weakTrigger: plan.weakTrigger,
 	}
 	a.noteSwitchLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.challenger, now)
+	// A new commit may have superseded a prior weak handoff for this target,
+	// recording its old-node debt above; materialize it now while both locks
+	// are held.
+	a.applyWeakHandoffDebtsLocked()
 	return ""
 }
 

@@ -50,7 +50,7 @@ func TestVaneSelectionGuardRejectsCappedTargetMemoryAndRecovers(t *testing.T) {
 				group.hints[flowKey] = vaneHint{candidate: beta.Name(), identity: beta.identity, expiresAt: now.Add(time.Minute), handoff: token}
 			}
 			if token != nil {
-				group.registerHandoffLocked(token, now.Add(time.Minute))
+				group.registerHandoffLocked(token, now.Add(time.Minute), false)
 			}
 			group.mu.Unlock()
 

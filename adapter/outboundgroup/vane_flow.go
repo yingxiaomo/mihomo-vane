@@ -2490,7 +2490,7 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		handoff.baseline = true
 		handoff.fromLease = a.memberLeaseLocked(plan.current, a.nodeIdentities[plan.current])
 		handoff.toLease = vaneMemberLease{name: plan.challenger, identity: challengerState.identity, epoch: challengerState.epoch}
-		a.registerHandoffLocked(handoff, now.Add(vaneHandoffTTL))
+		a.registerHandoffLocked(handoff, now.Add(vaneHandoffTTL), false)
 	}
 	// A baseline handoff is claimed by the same buffered reconnect as a
 	// target-scoped one, so it gets the same lease lifetime; a plain hint
@@ -2506,6 +2506,9 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 		handoff:   handoff,
 	}
 	a.noteSwitchLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.challenger, now)
+	// A baseline commit may have replaced a prior handoff hint above, recording
+	// the old node's deferred weak-handoff debt; materialize it now.
+	a.applyWeakHandoffDebtsLocked()
 	return ""
 }
 

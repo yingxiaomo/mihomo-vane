@@ -360,20 +360,26 @@ type Vane struct {
 	activationMu       sync.Mutex
 	learningActivated  bool
 
-	mu                sync.Mutex
-	closed            bool
-	nodes             map[string]*vaneNodeState
-	stickiness        map[vaneTargetKey]vaneStickyChoice
-	stickySweptAt     time.Time
-	nodeControls      map[string]*vaneNodeControlState
-	nodeIdentities    map[string]string
-	anchors           map[vaneAnchorKey]vaneAnchor
-	cooldowns         map[vaneCooldownKey]time.Time
-	hints             map[vaneFlowKey]vaneHint
-	ledger            map[vaneFlowKey]vaneSwitchLedger
-	budget            map[vaneFlowKey]vaneSwitchBudget
-	targetHandoffs    map[vaneTargetKey]vaneHandoffLease
-	pendingHandoffs   map[uint64]*vanePendingHandoff
+	mu              sync.Mutex
+	closed          bool
+	nodes           map[string]*vaneNodeState
+	stickiness      map[vaneTargetKey]vaneStickyChoice
+	stickySweptAt   time.Time
+	nodeControls    map[string]*vaneNodeControlState
+	nodeIdentities  map[string]string
+	anchors         map[vaneAnchorKey]vaneAnchor
+	cooldowns       map[vaneCooldownKey]time.Time
+	hints           map[vaneFlowKey]vaneHint
+	ledger          map[vaneFlowKey]vaneSwitchLedger
+	budget          map[vaneFlowKey]vaneSwitchBudget
+	targetHandoffs  map[vaneTargetKey]vaneHandoffLease
+	pendingHandoffs map[uint64]*vanePendingHandoff
+	// weakHandoffDebts holds old-node names whose weak commit terminated without
+	// a confirming claim, so the full switch-away rest is still owed
+	// (IDLE-SOCKET). The deletion paths run under heterogeneous lock contexts, so
+	// the debt is only recorded under a.mu here and materialized later, under
+	// a.mu + a.learning.mu, by applyWeakHandoffDebtsLocked. Guarded by a.mu.
+	weakHandoffDebts  map[string]int
 	targetPreferences map[vaneTargetKey]vaneTargetPreference
 	targetEvidence    map[vaneTargetEvidenceKey]vaneTargetEvidence
 	targetFailures    map[vaneTargetFailureKey]vaneTargetFailureState

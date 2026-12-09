@@ -142,3 +142,35 @@ func TestVaneWeakTriggerRestsNodeBrieflyUntilClaimed(t *testing.T) {
 		require.Equal(t, 1, debt, "a fully charged switch is not charged twice")
 	})
 }
+
+// IDLE-SOCKET-03: a weak handoff that never gets its confirming claim must still
+// bench the old node. The short commit rest (vaneWeakSwitchAwayCooldown) expires
+// well before the handoff TTL, so without a termination charge the node drops
+// straight back into the pool and re-opens A->B->A. On termination the full
+// switch-away rest and exactly one switch debt are charged, once.
+func TestVaneWeakHandoffTerminationChargesFullRest(t *testing.T) {
+	rig := newVaneIdleSocketRig(t, "beta")
+	rig.deliver(rig.idle, 40_000_000)
+	rig.clock.Advance(stallToleranceForTest(t, rig.idle) + 10*time.Second)
+	rig.idle.observeSyntheticStall(rig.clock.Now())
+	require.Len(t, rig.actions, 1)
+	require.True(t, rig.actions[0]())
+
+	rest, debt := rig.alphaRest()
+	require.Equal(t, vaneWeakSwitchAwayCooldown, rest, "the commit holds back the full rest")
+	require.Zero(t, debt, "no switch debt until the handoff is confirmed or terminated")
+	require.Equal(t, 1, countVaneEvents(rig.group, "handoff-committed", "unconfirmed"))
+
+	// The handoff is never claimed; let it expire on the watchdog sweep.
+	rig.clock.Advance(vaneHandoffTTL + time.Second)
+	rig.group.expireHandoffs(rig.clock.Now())
+
+	rest, debt = rig.alphaRest()
+	require.Equal(t, vaneSwitchAwayCooldown, rest, "an unclaimed weak handoff still benches the old node")
+	require.Equal(t, 1, debt, "and charges exactly one switch debt")
+
+	// A second sweep has nothing left to terminate and must not charge again.
+	rig.group.expireHandoffs(rig.clock.Now())
+	_, debt = rig.alphaRest()
+	require.Equal(t, 1, debt, "repeated termination must not add a second debt")
+}
