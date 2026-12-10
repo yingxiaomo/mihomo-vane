@@ -1529,6 +1529,9 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 		if errors.Is(probeCtx.Err(), context.Canceled) {
 			return vaneProbeResult{reason: "canceled"}
 		}
+		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+			return vaneProbeResult{reason: "write-timeout"}
+		}
 		return vaneProbeResult{reason: "write-error"}
 	}
 	response, err := http.ReadResponse(bufio.NewReader(tlsConn), request)

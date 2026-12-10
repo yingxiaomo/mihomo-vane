@@ -158,7 +158,7 @@ func TestVaneRacingProbe(t *testing.T) {
 	// host finishes the handshake and stalls on the body (read-timeout), a
 	// slow one never finishes the handshake (tls-timeout). The contract is
 	// "a stalled endpoint yields no measurement", not a specific phase.
-	require.Contains(t, []string{"read-timeout", "canceled", "tls-timeout", "header-timeout", "dial-timeout"}, result.reason)
+	require.Contains(t, []string{"read-timeout", "canceled", "tls-timeout", "header-timeout", "dial-timeout", "write-timeout"}, result.reason)
 	require.Equal(t, int32(5), proxy.dials.Load(), "each probe must dial the selected challenger directly")
 }
 
