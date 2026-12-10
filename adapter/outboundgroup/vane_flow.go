@@ -67,6 +67,11 @@ const (
 	// reconnect cooldown while it never produces enough bytes to settle.
 	vaneValveEmptyWindows = 2
 	vaneValveThrottle     = 10 * time.Minute
+	// vaneValveMinWindowBytes is the smallest delivery that proves a landing
+	// is alive: 1 KiB per 5 s window (~1.6 kbps) is below any real media
+	// trickle and above stray control frames, so a window that delivered at
+	// least this much is a trickling flow, not an empty one.
+	vaneValveMinWindowBytes = 1024
 	// P1 (background mis-close): the observed rate is the delivery rate
 	// (min(node, client)), so a client that throttles briefly (background
 	// tab) looks like a slow node. A low sample within this window of the
@@ -356,7 +361,10 @@ type vaneFlow struct {
 	pathDeadAt time.Time
 	// VERIFY-PACED: the last capacity check that found headroom and how many
 	// said so in a row, the last that did not, and whether one is running.
+	// pacedBPS is the window rate the vouch was measured at: while the flow
+	// keeps running at that rate the vouch holds without a time limit.
 	pacedAt     time.Time
+	pacedBPS    float64
 	pacedChecks int
 	limitedAt   time.Time
 	verifying   bool
@@ -1013,6 +1021,17 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	belowGlobal := sample.BitsPerSecond < config.lowThroughputBPS
 	belowSelf := f.steadyWindows < 2 || sample.BitsPerSecond < f.steadyBPS*vaneSteadyLowRatio
 	countedThroughput := belowGlobal && belowSelf
+	// The throughput low stays the absolute line here, not the counted one:
+	// the streak is the trigger for a flow the node under-serves (a video
+	// flow stuck at 1.48M against a 2M demand must still reach it), and a
+	// window at the flow's own steady rate is a pending low, not an un-low
+	// one — it waits for the capacity verdict instead of counting at once
+	// (pendingLow below). The #222 exemption for a never-fast flow therefore
+	// lives in the paced vouch, which is rate-aware: once a probe has
+	// measured the node with headroom over the flow's rate, the vouch holds
+	// while the flow keeps running at that rate (pacedVouchHoldsLocked),
+	// so a steady voice call is never re-probed and never rebuilds a
+	// streak for the same rate.
 	low := belowGlobal || lowLoss || lowLatency
 	pendingLow := low && !countedThroughput && !sample.synthetic
 	lowSignal := ""
@@ -1033,7 +1052,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		f.group.racing.capacity != nil && f.group.racing.url != nil &&
 		sample.TotalBytes >= vaneVerifyPendingMinBytes &&
 		(f.targetScoped || sample.TotalBytes >= vaneSwitchMinBytes)
-	verifyArmed := pendingLow && !limitedSet && !f.pacedVerifiedLocked(now) && (f.verifying || checkCanRun)
+	verifyArmed := pendingLow && !limitedSet && !f.pacedVerifiedLocked(now) && !f.pacedVouchHoldsLocked(sample.BitsPerSecond) && (f.verifying || checkCanRun)
 	verifyRefBPS := sample.BitsPerSecond
 	if pendingLow && f.steadyBPS > 0 {
 		verifyRefBPS = f.steadyBPS
@@ -1079,12 +1098,14 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			// rate; the watchdog only synthesizes one after the flow outlived
 			// its buffered playback time. It must not touch the streak.
 			graceReason = ""
-		case f.pacedVerifiedLocked(now):
+		case f.pacedVerifiedLocked(now) || f.pacedVouchHoldsLocked(sample.BitsPerSecond):
 			// VERIFY-PACED: a capacity check measured the node with headroom
 			// over this flow, so the client is pacing itself: the window says
 			// nothing about the node and starts no streak. Any signal, not
 			// just throughput: a loss or latency low on a node with headroom
-			// is not node congestion either.
+			// is not node congestion either. The time-based vouch covers the
+			// minutes after the check; the rate-based hold covers as long as
+			// the flow keeps running at the vouched rate.
 			graceReason = "verified-paced"
 			f.lowWindows = 0
 		case verifyArmed:
@@ -1786,13 +1807,26 @@ func (f *vaneFlow) policyAborted() bool {
 // window that produced no qualified sample. Only the flow the switch was
 // made for counts. A qualified sample resets the streak in
 // observe(); two consecutive empty windows fire the valve once.
-func (f *vaneFlow) noteEmptyWindow() {
+func (f *vaneFlow) noteEmptyWindow(windowBytes int64) {
 	if f == nil || !f.switchedTo {
 		return
 	}
 	f.mu.Lock()
 	aborted, closed := f.aborted, f.closed
 	if aborted || closed {
+		f.mu.Unlock()
+		return
+	}
+	// §E: an "empty" window that still delivered bytes is a trickling flow,
+	// not a dead landing. The conn only calls this hook when the window
+	// missed the 32 KiB sample gate, so before this every sub-gate trickle
+	// counted — a healthy low-rate landing was re-switched ~10 s after
+	// landing. Delivery at or above the trickle floor resets the streak;
+	// only a window that delivered (essentially) nothing counts toward the
+	// valve. A truly dead landing never produces a sample either, but it is
+	// caught by the stall path (liveness + silence), not by this counter.
+	if windowBytes >= vaneValveMinWindowBytes {
+		f.valveEmptyWindows = 0
 		f.mu.Unlock()
 		return
 	}
@@ -1845,6 +1879,23 @@ func (f *vaneFlow) reconnectValve(stalled bool) bool {
 		bps: currentBPS,
 	})
 	if reason != "" {
+		return false
+	}
+	// §E-BAR: a valve re-run has no new samples from the landing — the flow
+	// produced nothing to judge it by — so a second switch within seconds
+	// of the first may only go to a challenger with fresh real-traffic
+	// evidence above the bar (knownGood: beats the pre-switch speed by the
+	// challenger ratio and clears demand). A capability-only challenger
+	// clearing the 5M floor is not enough to move a landing that may simply
+	// be trickling. The stall path (stalled=true) keeps the lower bar: it
+	// carries actual stall evidence, not just silence.
+	if !stalled && !plan.knownGood {
+		f.group.diagnostics.record(vaneDiagnosticRecord{
+			kind: "reconnect-valve", reason: "no-known-good-challenger",
+			target: f.target, bucket: f.targetKey.target, port: f.port,
+			from: f.candidate, to: plan.challenger,
+			bps: currentBPS,
+		})
 		return false
 	}
 	// The early close rides the normal commit path with the §E skip flag; the
@@ -2327,6 +2378,15 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	// not come back through the baseline snapshot.
 	stateKey := a.flowStateKeyForTarget(target, port)
 
+	// HASH-PIN: a pinned scope has one exit; switching this flow away from
+	// the pinned node is undone by the next pick. Refuse before spending
+	// budget, cooling the node, or arming a hint. The commit paths re-check
+	// the same condition for plans built elsewhere (the race path never
+	// calls prepare).
+	if a.hashPinnedCurrentLocked(target, port, current, proxies, now) {
+		return vaneReconnectPlan{}, "hash-pinned"
+	}
+
 	candidates := make([]vaneChallenger, 0, len(health))
 	sawEvidenceFiltered := false
 	for _, item := range health {
@@ -2513,7 +2573,8 @@ func (a *Vane) commitReconnect(plan vaneReconnectPlan) bool {
 func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	memberHealthy := false
 	var challengerProxy C.Proxy
-	for _, proxy := range a.GetProxies(false) {
+	proxies := a.GetProxies(false)
+	for _, proxy := range proxies {
 		if proxy.Name() == plan.challenger && proxy.AliveForTestUrl(a.testURL) &&
 			(plan.challengerIdentity == "" || vaneProxyPersistentIdentity(proxy) == plan.challengerIdentity) {
 			memberHealthy = true
@@ -2560,6 +2621,11 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	a.pruneFlowStateLocked(now)
 	if plan.expectedHandoff != nil && a.claimedHandoffLocked(plan.expectedHandoff, now) == nil {
 		return "stale-handoff"
+	}
+	// HASH-PIN: same refusal as commitTargetHandoff — a pinned scope keeps
+	// its one exit, and the baseline commit must not move it either.
+	if a.hashPinnedCurrentLocked(plan.target, plan.port, plan.current, proxies, now) {
+		return "hash-pinned"
 	}
 	if now.Sub(plan.preparedAt) > a.flow.hintTTL {
 		return "plan-expired"

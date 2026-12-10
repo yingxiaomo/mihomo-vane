@@ -82,6 +82,11 @@ type VaneDiagnosticCounters struct {
 	CapacityChecks  uint64 `json:"capacityChecks"`
 	CapacityPaced   uint64 `json:"capacityPaced"`
 	CapacityLimited uint64 `json:"capacityLimited"`
+	// CapacityUnmeasured counts checks that never tested the node
+	// ("no-proxy", "budget-denied", "probe-invalid"): no verdict, so they
+	// belong in neither Paced nor Limited. Paced + Limited + Unmeasured ==
+	// Checks, always.
+	CapacityUnmeasured uint64 `json:"capacityUnmeasured"`
 	// ProbeInvalidReasons splits ProbeInvalid by probe failure reason, so a
 	// rotated event ring can no longer erase why probes failed.
 	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons,omitempty"`
@@ -651,10 +656,18 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		}
 	case "capacity-check":
 		next.Counters.CapacityChecks++
-		if record.reason == "paced" {
+		// Only a measured outcome is a verdict. An unmeasured check means
+		// the node was never actually tested, so filing it as Limited
+		// blamed the node for a check that produced no evidence — during
+		// budget exhaustion every check read as node-limited, exactly the
+		// wrong operational conclusion.
+		switch record.reason {
+		case "paced":
 			next.Counters.CapacityPaced++
-		} else {
+		case "limited":
 			next.Counters.CapacityLimited++
+		default:
+			next.Counters.CapacityUnmeasured++
 		}
 	case "gray-attempt-succeeded":
 		next.GrayFailure.Counters.AttemptEligible++

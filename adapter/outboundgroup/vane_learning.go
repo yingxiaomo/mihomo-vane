@@ -547,6 +547,12 @@ func (s *vaneLearningState) restore(payload []byte) error {
 			invalidTargets++
 			continue
 		}
+		// EXPIRE: a record older than the node-profile window is expired
+		// evidence, not corruption — drop it silently instead of counting it
+		// invalid, which would fail the whole restore.
+		if !vaneTargetFailureFresh(now, target.LastObservedAt) {
+			continue
+		}
 		transport, transportOK := parseVaneTransport(target.Transport)
 		if !transportOK {
 			invalidTargets++
@@ -582,11 +588,15 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 	if !node.CumulObservedAt.IsZero() && !node.CumulObservedAt.After(now) &&
 		now.Sub(node.CumulObservedAt) < vaneProfileAgeReset {
 		// Apply the same decay the booking path applies, so a restart does not
-		// skip the interval between the last booking and now.
+		// skip the interval between the last booking and now. The decayed
+		// counters are paired with NOW, not with the old stamp: the booking
+		// path decays over now.Sub(cumulAt), so keeping the old stamp would
+		// decay the same interval a second time on the first post-restart
+		// booking (exp(-2t/τ) instead of exp(-t/τ)).
 		decay := math.Exp(-now.Sub(node.CumulObservedAt).Seconds() / vaneCumulDecayTauSeconds)
 		state.cumulSent = uint64(math.Round(float64(node.CumulSent) * decay))
 		state.cumulRetrans = uint64(math.Round(float64(node.CumulRetrans) * decay))
-		state.cumulAt = node.CumulObservedAt
+		state.cumulAt = now
 	}
 	profileValid, profileInvalid := restoreVaneProfile(state, node, now)
 	// A node whose only surviving reputation is the cumulative TCP loss pair
@@ -785,7 +795,15 @@ func (s *vaneLearningState) seedTarget(transport vaneTransport, targetScope stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	target, ok := s.targets[vaneLearningTargetKey(transport, targetScope, port, candidate, identity)]
-	return target, ok
+	if !ok {
+		return vanePersistedTarget{}, false
+	}
+	// EXPIRE: the in-memory store ages too — a record pushed weeks ago and
+	// never refreshed must not seed a fresh live record.
+	if !vaneTargetFailureFresh(s.clock.Now(), target.LastObservedAt) {
+		return vanePersistedTarget{}, false
+	}
+	return target, true
 }
 
 // markDirtyLocked must be called with s.mu held after a persisted field changes.

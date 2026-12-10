@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,12 @@ type VaneOption struct {
 	LowThroughputBPS       vaneBandwidth `group:"low-throughput-bps,omitempty"`
 	Vane                   *bool         `group:"vane,omitempty"`
 	RacingURL              string        `group:"racing-url,omitempty"`
+	// Remain collects every config key no VaneOption field consumed, so a
+	// typo'd key can be rejected at construction instead of silently
+	// running on defaults. It also catches the GroupCommonOption keys
+	// (name, type, proxies, ...), which the parser filters out via
+	// vaneKnownOptionKeys before rejecting.
+	Remain map[string]any `group:",remain"`
 }
 
 type vaneTransport uint8
@@ -129,6 +136,14 @@ const vaneCumulDecayTauSeconds = 7 * 24 * 3600
 const vaneFutureStampTolerance = 5 * time.Minute
 
 func (s *vaneNodeState) recordSample(now time.Time, success bool) {
+	// AGE-RESET: counters stamped a full window ago are expired evidence,
+	// exactly as restoreVaneProfile drops them. Folding a new sample onto
+	// them would resurrect the old totals at full confidence instead of
+	// starting fresh — the same restamping bug recordMaxRate already fixed
+	// for the peak.
+	if !s.profileFresh(now, s.countersAt) {
+		s.successCount, s.failureCount = 0, 0
+	}
 	if success {
 		s.successCount++
 		// SWITCH-SCORE: a node that serves pays its debt back one step at a
@@ -1754,6 +1769,76 @@ func (a *Vane) hashCandidateUsableLocked(candidate *vaneRankedProxy, transport v
 	return a.selectionCandidateUsableLocked(candidate, transport, target, port, now, allowCapped, commit)
 }
 
+// hashPinnedCurrentLocked reports whether the flow's current node is the
+// hash-pinned choice for this target right now: the first usable member of
+// the scope's rendezvous pool, in the same order and with the same usability
+// guard pick uses. The caller holds a.mu; proxies is the group's current
+// proxy list.
+//
+// A pinned scope has one exit by design. A flow switch away from the pinned
+// node only cools it for five minutes, and the next connection pins straight
+// back once the cooldown lapses — A→B→A every cooldown period, defeating
+// the pin's stability guarantee. The flow-commit path must refuse what pick
+// would immediately undo. Failover still works: when the pinned member is
+// unhealthy, cooling or capped, the first usable member is someone else and
+// the switch is allowed, exactly as a fresh pick would land elsewhere.
+func (a *Vane) hashPinnedCurrentLocked(target string, port uint16, current string, proxies []C.Proxy, now time.Time) bool {
+	if len(a.hashRules) == 0 || current == "" {
+		return false
+	}
+	host := normalizeVaneTarget(target)
+	var ip C.Metadata
+	if addr, err := netip.ParseAddr(target); err == nil {
+		ip.DstIP = addr
+	}
+	metadata := &C.Metadata{Host: host, DstIP: ip.DstIP, DstPort: port, NetWork: C.TCP}
+	rule, ok := matchVaneFamilyRule(metadata, a.hashRules)
+	if !ok || rule.scope() == "" {
+		return false
+	}
+	candidates := make([]vaneRankedProxy, 0, len(proxies))
+	for _, proxy := range proxies {
+		identity := vaneProxyPersistentIdentity(proxy)
+		snapshot := vaneMetricsSnapshot{}
+		if state := a.nodes[proxy.Name()]; state != nil && state.identity == identity {
+			snapshot = state.snapshot(vaneTransportTCP, now)
+		}
+		key := vaneCooldownKey{transport: vaneTransportTCP, target: target, port: port, candidate: proxy.Name(), identity: identity}
+		until := a.cooldownUntilLocked(key, now, false)
+		if flowUntil := a.cooldownUntilLockedWithCleanup(target, port, proxy.Name(), identity, now, false); flowUntil.After(until) {
+			until = flowUntil
+		}
+		candidates = append(candidates, vaneRankedProxy{
+			proxy:              proxy,
+			vaneCandidateScore: vaneCandidateScore{name: proxy.Name()},
+			identity:           identity,
+			cooldownUntil:      until,
+			hardCapped:         vaneLatencyHardCapped(snapshot),
+			healthy:            proxy.AliveForTestUrl(a.testURL),
+		})
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	// The latency cap fails open only when every candidate is capped, same
+	// as pick: a capped pin is still the pin when nothing else is uncapped.
+	allowCapped := true
+	for i := range candidates {
+		if !candidates[i].hardCapped {
+			allowCapped = false
+			break
+		}
+	}
+	pool := vaneHashCandidates(rule.scope(), candidates)
+	for i := range pool {
+		candidate := &pool[i]
+		if a.hashCandidateUsableLocked(candidate, vaneTransportTCP, target, port, now, allowCapped, false) {
+			return candidate.name == current
+		}
+	}
+	return false
+}
+
 // peekTargetSelectionLocked is the read-only UDP view of the family's TCP
 // target memory: the live handoff lease first, then the settled preference,
 // in the same order takeTargetSelectionLocked uses. UDP-FAMILY-EXIT: the
@@ -2022,6 +2107,13 @@ func (a *Vane) recordLatencyIdentity(candidate, identity string, nodeEpoch uint6
 		}
 	}
 	if state := a.ensureNodeIdentityEpochLocked(candidate, identity, nodeEpoch, now); state != nil {
+		// AGE-RESET: an EMA stamped a full window ago is expired evidence.
+		// Folding a new sample into it (0.2*new + 0.8*old) would keep a
+		// weeks-old RTT alive at 80% weight; a stale EMA restarts from the
+		// new sample, exactly as restoreVaneProfile drops it.
+		if !state.profileFresh(now, state.latencyAt) {
+			state.latencyMs, state.latencySamples = 0, 0
+		}
 		if state.latencySamples == 0 {
 			state.latencyMs = millis
 		} else {
@@ -2046,6 +2138,14 @@ func (a *Vane) recordCloseProfileIdentity(candidate, identity string, nodeEpoch 
 	a.mu.Lock()
 	a.learning.mu.Lock()
 	if state := a.ensureNodeIdentityEpochLocked(candidate, identity, nodeEpoch, now); state != nil {
+		// AGE-RESET: totals stamped a full window ago are expired evidence.
+		// Adding to them would make duration/download lifetime totals for
+		// any node with traffic at least once per window, where restore
+		// drops them outright — the live path and the restore path must age
+		// the same way.
+		if !state.profileFresh(now, state.totalsAt) {
+			state.totalDuration, state.durationCount, state.downloadTotal = 0, 0, 0
+		}
 		if observation.Age >= time.Second {
 			state.totalDuration += observation.Age
 			state.durationCount++

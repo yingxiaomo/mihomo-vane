@@ -74,8 +74,8 @@ func TestVaneValveClosesToBetterEvidence(t *testing.T) {
 	require.NotEmpty(t, group.ledger[scopeKey], "the original commit armed the ledger")
 	group.mu.Unlock()
 
-	flow.noteEmptyWindow()
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0)
 
 	// The valve re-ran prepare, committed with the skip flag, and closed the
 	// flow through the normal policy path.
@@ -96,21 +96,21 @@ func TestVaneValveThrottlesPerTarget(t *testing.T) {
 	group, clock, alpha, beta, _, flow, observed, _, metadata, _ := newValveRig(t, 2_000_000)
 	// No candidate evidence: the first fire records the valve run but finds
 	// nothing, leaving the flow alive for the throttle assertions.
-	flow.noteEmptyWindow()
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0)
 	require.False(t, observed.policyClosed)
 	require.Equal(t, 1, valveEventCount(t, group))
 
 	// Inside the throttle: two more empty windows do not re-run.
-	flow.noteEmptyWindow()
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0)
 	require.Equal(t, 1, valveEventCount(t, group), "the throttle must suppress the second run")
 	require.False(t, observed.policyClosed)
 
 	// The old handoff's fixed deadline is shorter than the valve throttle.
 	clock.Advance(11 * time.Minute)
-	flow.noteEmptyWindow()
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0)
 	require.Equal(t, 1, valveEventCount(t, group), "an expired handoff cannot restart the valve")
 	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.HandoffInsufficient)
 
@@ -124,8 +124,8 @@ func TestVaneValveThrottlesPerTarget(t *testing.T) {
 	require.NotNil(t, next)
 	next.identity, next.nodeEpoch = decision.identity, decision.nodeEpoch
 	t.Cleanup(next.releaseActiveFlowCount)
-	next.noteEmptyWindow()
-	next.noteEmptyWindow()
+	next.noteEmptyWindow(0)
+	next.noteEmptyWindow(0)
 	require.Equal(t, 2, valveEventCount(t, group), "a fresh handoff can run after the throttle expires")
 }
 
@@ -133,8 +133,8 @@ func TestVaneValveThrottlesPerTarget(t *testing.T) {
 func TestVaneValveDoesNotArmWithoutHandoff(t *testing.T) {
 	_, _, _, _, _, flow, observed, _, _, _ := newValveRig(t, 2_000_000)
 	flow.switchedTo = false
-	flow.noteEmptyWindow()
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0)
 	require.False(t, observed.policyClosed)
 	require.Equal(t, 0, valveEventCount(t, flow.group))
 }
@@ -143,7 +143,7 @@ func TestVaneValveDoesNotArmWithoutHandoff(t *testing.T) {
 func TestVaneValveStreakResetsOnQualifiedSample(t *testing.T) {
 	group, _, _, _, _, flow, observed, _, _, _ := newValveRig(t, 2_000_000)
 
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
 	// A qualified window arrives: observe() runs and clears the streak.
 	require.Nil(t, flow.observe(vaneThroughputObservation{
 		BitsPerSecond: 12_000_000, TotalBytes: 8 * 1024 * 1024, Age: 20 * time.Second,
@@ -152,7 +152,7 @@ func TestVaneValveStreakResetsOnQualifiedSample(t *testing.T) {
 	require.Zero(t, flow.valveEmptyWindows, "the qualified sample must reset the streak")
 	flow.mu.Unlock()
 
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
 	require.False(t, observed.policyClosed, "one empty window after the reset must not fire")
 	require.Equal(t, 0, valveEventCount(t, group))
 }
@@ -169,7 +169,7 @@ func TestVaneConnEmptyWindowHook(t *testing.T) {
 		reads[i] = vaneConnTestRead{payload: make([]byte, 1024)}
 	}
 	observed := newVaneObservedConn(&vaneConnTestConn{reads: reads}, clock, nil, nil).(*vaneObservedConn)
-	observed.setOnEmptyWindow(func() { empties.Add(1) })
+	observed.setOnEmptyWindow(func(_ int64) { empties.Add(1) })
 
 	// Window 1: 6KB over 5 seconds — below the sample gate → empty.
 	for i := 0; i < 6; i++ {
