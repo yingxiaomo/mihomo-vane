@@ -217,13 +217,45 @@ func acquireVaneNativeCollector(spec *vaneNativeCollectorSpec) (*vaneNativeColle
 		stop:         make(chan struct{}), done: make(chan struct{}), started: make(chan error, 1),
 	}
 	go collector.run()
-	if err := <-collector.started; err != nil {
+	if err := waitVaneCollectorStarted(collector, vaneNativeReleaseDeadline); err != nil {
 		return nil, err
 	}
 	vaneNativeCollectorRegistry.Lock()
 	vaneNativeCollectorRegistry.entries[key] = collector
 	vaneNativeCollectorRegistry.Unlock()
 	return collector, nil
+}
+
+// waitVaneCollectorStarted bounds how long an acquire waits for the run
+// goroutine's first open+flush+sync (#244). The wait used to be unbounded:
+// a hung disk in openFile or Sync held PrepareVaneLearningStates — and the
+// config apply behind it — forever, with no log line, while the release
+// path already gave up after vaneNativeReleaseDeadline. On timeout the
+// collector is stopped, so when the run goroutine eventually unblocks it
+// sees the closed stop channel and exits instead of running orphaned; the
+// buffered started channel means its signal never blocks. The caller treats
+// the error like any other acquire failure: the group runs with native
+// events disabled and a later reload retries.
+func waitVaneCollectorStarted(collector *vaneNativeCollector, deadline time.Duration) error {
+	select {
+	case err := <-collector.started:
+		return err
+	case <-time.After(deadline):
+		collector.stopCollector()
+		return fmt.Errorf("collector startup timed out after %s", deadline)
+	}
+}
+
+// stopCollector delivers the stop signal once, from either the release path or a
+// startup timeout.
+func (c *vaneNativeCollector) stopCollector() {
+	c.stopOnce.Do(func() {
+		c.ingressMu.Lock()
+		c.stopped = true
+		c.incompleteAttempts.Store(c.activeAttempts.Load())
+		close(c.stop)
+		c.ingressMu.Unlock()
+	})
 }
 
 func releaseVaneNativeCollector(collector *vaneNativeCollector) {
@@ -243,13 +275,7 @@ func releaseVaneNativeCollector(collector *vaneNativeCollector) {
 	}
 	delete(vaneNativeCollectorRegistry.entries, collector.registryKey)
 	vaneNativeCollectorRegistry.Unlock()
-	collector.stopOnce.Do(func() {
-		collector.ingressMu.Lock()
-		collector.stopped = true
-		collector.incompleteAttempts.Store(collector.activeAttempts.Load())
-		close(collector.stop)
-		collector.ingressMu.Unlock()
-	})
+	collector.stopCollector()
 	select {
 	case <-collector.done:
 	case <-time.After(vaneNativeReleaseDeadline):
@@ -537,21 +563,61 @@ func (c *vaneNativeCollector) run() {
 func vaneNativePrivacyKey() ([]byte, string, error) {
 	path := filepath.Join(C.Path.HomeDir(), "vane-native.key")
 	payload, err := os.ReadFile(path)
+	if err == nil && len(payload) != 32 {
+		// #245: a short write used to leave a partial key behind, and every
+		// later acquire failed the size check below forever — the collector
+		// stayed disabled until someone deleted the file by hand. A stale
+		// invalid-size file is removed once, with a warning, so a fresh key
+		// is created below instead of failing forever. Rotating the key only
+		// changes the HMAC tokens in new event files; the old file was
+		// unusable anyway.
+		log.Warnln("Vane native privacy key %s has invalid size %d; removing it to create a fresh key", path, len(payload))
+		if removeErr := os.Remove(path); removeErr != nil {
+			return nil, "", fmt.Errorf("vane native privacy key has invalid size %d", len(payload))
+		}
+		payload, err = os.ReadFile(path)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		payload = make([]byte, 32)
 		if _, err = io.ReadFull(rand.Reader, payload); err != nil {
 			return nil, "", err
 		}
-		file, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if errors.Is(createErr, os.ErrExist) {
-			payload, err = os.ReadFile(path)
-		} else if createErr == nil {
-			_, err = file.Write(payload)
-			if closeErr := file.Close(); err == nil {
-				err = closeErr
+		// Publish via a temp file + link, never by writing the live path
+		// directly: a short write, a failed sync/close, or a crash
+		// mid-write leaves only the temp file behind (removed below), and
+		// the next acquire retries creation instead of tripping the size
+		// check forever. os.Link is the atomic publish and keeps the
+		// exactly-one-wins property the old O_EXCL create had: the loser
+		// re-reads the winner's key.
+		tmpPath := filepath.Join(filepath.Dir(path), "vane-native.key.tmp."+vaneNativeRandomID(8))
+		tmp, createErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if createErr != nil {
+			return nil, "", createErr
+		}
+		written, writeErr := tmp.Write(payload)
+		if writeErr == nil && written != len(payload) {
+			writeErr = io.ErrShortWrite
+		}
+		if syncErr := tmp.Sync(); writeErr == nil {
+			writeErr = syncErr
+		}
+		if closeErr := tmp.Close(); writeErr == nil {
+			writeErr = closeErr
+		}
+		if writeErr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, "", writeErr
+		}
+		if linkErr := os.Link(tmpPath, path); linkErr != nil {
+			_ = os.Remove(tmpPath)
+			if errors.Is(linkErr, os.ErrExist) {
+				payload, err = os.ReadFile(path)
+			} else {
+				return nil, "", linkErr
 			}
 		} else {
-			err = createErr
+			// The temp name is a second link to the published inode.
+			_ = os.Remove(tmpPath)
 		}
 	}
 	if err != nil {
@@ -826,9 +892,9 @@ func vaneNativeErrorClass(err error) string {
 // directory is not reclaimed automatically and must be removed by hand.
 const vaneNativeRetainedFiles = 48
 
-// vaneNativeReleaseDeadline bounds how long a reload waits for a collector to
-// drain and sync before giving up on it. A hung disk must not hold the config
-// mux forever.
+// vaneNativeReleaseDeadline bounds how long a reload waits for a collector
+// to start (first open+flush+sync, #244) and to drain and sync before giving
+// up on it. A hung disk must not hold the config mux forever.
 var vaneNativeReleaseDeadline = 2 * time.Second
 
 func vaneNativeRotatedName(name string) bool {

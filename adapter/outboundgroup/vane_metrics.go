@@ -5,14 +5,43 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/component/geodata"
 	_ "github.com/metacubex/mihomo/component/geodata/memconservative"
 	_ "github.com/metacubex/mihomo/component/geodata/standard"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 )
+
+// vaneUnresolvableRuleWarned records the (kind, value) pairs already warned
+// about, so a permanently unresolvable RULE-SET/GEOSITE/GEOIP name logs once
+// per process instead of once per flow (#246). The keys come from the user's
+// own config, not from traffic, so the map stays config-sized.
+var vaneUnresolvableRuleWarned sync.Map
+
+// warnVaneUnresolvableRuleOnce logs the first time a configured name cannot
+// be resolved. The match itself stays fail-open (false, never an error) —
+// providers register asynchronously, so a first failure may only mean "not
+// registered yet" — but a name that never resolves is otherwise
+// indistinguishable from a typo, and the rule would silently never match.
+func warnVaneUnresolvableRuleOnce(kind vaneRuleKind, value, detail string) {
+	key := struct {
+		kind  vaneRuleKind
+		value string
+	}{kind, value}
+	if _, loaded := vaneUnresolvableRuleWarned.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	name := map[vaneRuleKind]string{
+		vaneRuleRuleSet: "RULE-SET",
+		vaneRuleGeoSite: "GEOSITE",
+		vaneRuleGeoIP:   "GEOIP",
+	}[kind]
+	log.Warnln("Vane family rule %s %q did not resolve (%s); the rule never matches until it does — check the spelling if it never appears", name, value, detail)
+}
 
 // parseVaneTransport is the persistence-side counterpart of
 // vaneTransport.String (round6 item 3).
@@ -303,6 +332,7 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 		}
 		matcher, err := geodata.LoadGeoIPMatcher(r.value)
 		if err != nil {
+			warnVaneUnresolvableRuleOnce(r.kind, r.value, err.Error())
 			return false
 		}
 		return matcher.Match(metadata.DstIP)
@@ -334,6 +364,7 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 		// removals are all reflected without rebuilding the group.
 		provider, ok := tunnel.RuleProviderByName(r.value)
 		if !ok {
+			warnVaneUnresolvableRuleOnce(r.kind, r.value, "no provider registered under that name")
 			return false
 		}
 		return provider.Match(metadata, C.RuleMatchHelper{})
@@ -347,6 +378,7 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 		}
 		matcher, err := geodata.LoadGeoSiteMatcher(r.value)
 		if err != nil {
+			warnVaneUnresolvableRuleOnce(r.kind, r.value, err.Error())
 			return false
 		}
 		return matcher.ApplyDomain(host)
