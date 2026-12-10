@@ -219,7 +219,7 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 		refBPS = windowBPS
 	}
 	f.mu.Lock()
-	if f.verifying || !f.limitedAt.IsZero() || f.closed || f.aborted || f.pacedVerifiedLocked(now) {
+	if f.verifying || !f.limitedAt.IsZero() || f.closed || f.aborted || f.pacedVerifiedLocked(now) || f.pacedVouchHoldsLocked(sample.BitsPerSecond) {
 		f.mu.Unlock()
 		return
 	}
@@ -305,7 +305,7 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 		return
 	}
 	if !outcome.paced {
-		f.limitedAt, f.pacedChecks = now, 0
+		f.limitedAt, f.pacedChecks, f.pacedBPS = now, 0, 0
 		pending := f.pendingSignalLows
 		pendingBPS := f.pendingSignalBPS
 		f.pendingSignalLows = 0
@@ -327,6 +327,7 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 	f.raceToken = 0
 	if outcome.windowBPS > 0 {
 		f.steadyBPS = outcome.windowBPS
+		f.pacedBPS = outcome.windowBPS
 	}
 	f.mu.Unlock()
 }
@@ -362,10 +363,31 @@ func (f *vaneFlow) pacedVerifiedLocked(now time.Time) bool {
 	return now.Sub(f.pacedAt) < backoff
 }
 
+// pacedVouchHoldsLocked reports whether a paced vouch still describes this
+// flow's rate. A vouch is a claim about a rate — the node out-delivers the
+// window the verdict arbitrated — and while the flow keeps running at that
+// rate (within a factor of two either way, the same half-rate bound the
+// steady floor uses) the claim is still being demonstrated live by the flow
+// itself, so the vouch holds without a time limit and the flow is never
+// re-probed for the same rate. That is the #222 fix for a never-fast flow:
+// the time-based vouch (pacedVerifiedLocked) expired every few minutes and
+// the next steady window re-armed the probe, so a voice call paid the 2 MiB
+// probe tax forever. A collapse below half the vouched rate or an upshift
+// past twice it breaks the vouch — the node may be failing, or the flow may
+// want headroom the vouch never promised — and the ordinary machinery
+// (pending, probe, streak) takes over. The caller holds f.mu.
+func (f *vaneFlow) pacedVouchHoldsLocked(bps float64) bool {
+	if f.pacedAt.IsZero() || f.pacedBPS <= 0 || bps <= 0 {
+		return false
+	}
+	return bps >= f.pacedBPS/2 && bps <= f.pacedBPS*2
+}
+
 // resetCapacityVerdictLocked forgets the verdicts of a finished low episode.
 // The caller holds f.mu.
 func (f *vaneFlow) resetCapacityVerdictLocked() {
 	f.pacedAt, f.pacedChecks, f.limitedAt = time.Time{}, 0, time.Time{}
+	f.pacedBPS = 0
 }
 
 // markPathDead records that the node failed the liveness handshake: a switch

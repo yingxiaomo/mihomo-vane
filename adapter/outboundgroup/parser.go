@@ -3,6 +3,8 @@ package outboundgroup
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/dlclark/regexp2"
@@ -235,12 +237,56 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err != nil {
 			return nil, err
 		}
+		if unknown := vaneUnknownOptionKeys(opt.Remain); len(unknown) > 0 {
+			return nil, fmt.Errorf("vane group %q: unknown option(s): %s", groupName, strings.Join(unknown, ", "))
+		}
 		return NewVane(groupOption, opt, emptyFallback, providers)
 	case "relay":
 		return nil, fmt.Errorf("%w: The group [%s] with relay type was removed, please using dialer-proxy instead", errType, groupName)
 	default:
 		return nil, fmt.Errorf("%w: %s", errType, groupOption.Type)
 	}
+}
+
+// vaneKnownOptionKeys collects every `group` tag name a vane group config
+// may legally carry: the common group keys plus the vane-specific ones. The
+// set is derived from the structs, not hard-coded, so adding an option
+// cannot silently become a "typo" and removing one cannot silently stay
+// accepted. The three removed keys are included: the parser already warns
+// about them explicitly above, and rejecting them here would change that
+// warning into a load failure.
+func vaneKnownOptionKeys() map[string]struct{} {
+	known := map[string]struct{}{}
+	for _, typ := range []reflect.Type{reflect.TypeOf(GroupCommonOption{}), reflect.TypeOf(VaneOption{})} {
+		for i := 0; i < typ.NumField(); i++ {
+			name := strings.Split(typ.Field(i).Tag.Get("group"), ",")[0]
+			if name != "" {
+				known[strings.ToLower(name)] = struct{}{}
+			}
+		}
+	}
+	for _, key := range []string{"routing-mark", "interface-name", "dialer-proxy"} {
+		known[key] = struct{}{}
+	}
+	return known
+}
+
+// vaneUnknownOptionKeys returns the sorted remain keys that no known option
+// consumes: typos and keys from another version, which used to load fine and
+// run on defaults.
+func vaneUnknownOptionKeys(remain map[string]any) []string {
+	if len(remain) == 0 {
+		return nil
+	}
+	known := vaneKnownOptionKeys()
+	unknown := make([]string, 0, len(remain))
+	for key := range remain {
+		if _, ok := known[strings.ToLower(key)]; !ok {
+			unknown = append(unknown, key)
+		}
+	}
+	sort.Strings(unknown)
+	return unknown
 }
 
 func getProxies(mapping map[string]C.Proxy, list []string) ([]C.Proxy, error) {

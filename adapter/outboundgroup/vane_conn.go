@@ -151,7 +151,7 @@ type vaneObservedConn struct {
 	onNaturalCloseOwnership func()
 	// §E: fired when a settled 5-second window produced no qualified sample;
 	// wired to the flow's valve counter. Registered post-construction.
-	onEmptyWindow func()
+	onEmptyWindow func(bytes int64)
 
 	mu        sync.Mutex
 	createdAt time.Time
@@ -653,6 +653,7 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 	var observation vaneThroughputObservation
 	var throughputReason string
 	var emptyWindow bool
+	var emptyWindowBytes int64
 
 	c.mu.Lock()
 	// Resolve the raw socket once under mu; the pointer is immutable after
@@ -716,7 +717,10 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 			throughputReason = "window"
 		} else {
 			// §E: a full window with no qualified sample arms the valve.
+			// The window's byte count rides along: a sub-gate trickle is
+			// delivery, not silence, and the valve must tell them apart.
 			emptyWindow = true
+			emptyWindowBytes = c.segmentBytes
 		}
 		c.clearSegmentLocked()
 	} else if c.closing {
@@ -741,7 +745,7 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		c.onThroughput(throughput)
 	}
 	if emptyWindow && c.onEmptyWindow != nil {
-		c.onEmptyWindow()
+		c.onEmptyWindow(emptyWindowBytes)
 	}
 	if recordThroughput && c.onNativeWindow != nil {
 		c.onNativeWindow(observation, throughputReason)
@@ -786,8 +790,11 @@ func (c *vaneObservedConn) enableShadowObserve() {
 }
 
 // setOnEmptyWindow registers the §E valve counter hook (one per connection,
-// set right after construction before any read runs).
-func (c *vaneObservedConn) setOnEmptyWindow(fn func()) {
+// set right after construction before any read runs). The hook receives the
+// window's delivered byte count: a window that missed the sample gate may
+// still have delivered a trickle, and the valve must tell delivery from
+// silence.
+func (c *vaneObservedConn) setOnEmptyWindow(fn func(bytes int64)) {
 	c.mu.Lock()
 	c.onEmptyWindow = fn
 	c.mu.Unlock()

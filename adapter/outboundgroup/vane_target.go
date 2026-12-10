@@ -278,6 +278,18 @@ func (a *Vane) recordTargetFailureLocked(key vaneTargetKey, member vaneMemberLea
 	return state
 }
 
+// vaneTargetFailureFresh is the age bound for per-target loss/stall
+// evidence: the same 7-day window as the node profiles. A record older than
+// that is expired evidence, not a reputation — it must be dropped at restore,
+// ignored at seed, and pruned from the live map, so a (target, node) pair
+// that was lossy weeks ago stops excluding the node forever.
+func vaneTargetFailureFresh(now, at time.Time) bool {
+	// A stamp in the future is the newest evidence there is, not the
+	// oldest: clock skew (or a caller passing a later `now`, as tests do)
+	// must not make fresh evidence look stale.
+	return !at.IsZero() && now.Sub(at) < vaneProfileAgeReset
+}
+
 func (a *Vane) clearTargetFailureLocked(key vaneTargetKey, member vaneMemberLease) {
 	delete(a.targetFailures, vaneTargetFailureKey{target: key, member: member})
 }
@@ -460,6 +472,13 @@ func (a *Vane) seedStateFromLearning(flow *vaneFlow, state vaneTargetFailureStat
 	if !ok {
 		return state
 	}
+	// EXPIRE: a seed older than the node-profile window is expired evidence,
+	// not a reputation. Seeding it would resurrect a weeks-old loss/stall
+	// verdict with a full sample count, and feedLoss's decaying alpha would
+	// then barely move it with fresh evidence.
+	if !vaneTargetFailureFresh(a.clock.Now(), seed.LastObservedAt) {
+		return state
+	}
 	state.lossEMA = seed.LossEMA
 	state.lossSamples = seed.LossSamples
 	state.attemptCount = seed.AttemptCount
@@ -592,7 +611,8 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	memberHealthy := false
 	var challengerProxy C.Proxy
-	for _, proxy := range a.GetProxies(false) {
+	proxies := a.GetProxies(false)
+	for _, proxy := range proxies {
 		if proxy.Name() == plan.challenger && vaneProxyPersistentIdentity(proxy) == plan.challengerIdentity && proxy.AliveForTestUrl(a.testURL) {
 			memberHealthy = true
 			challengerProxy = proxy
@@ -644,6 +664,14 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	}
 	a.pruneFlowStateLocked(now)
 	a.pruneTargetStateLocked(now)
+	// HASH-PIN: the flow-commit path must honor the same pin decision as
+	// pick. Switching a pinned scope away from its pinned node is undone by
+	// the next pick, so the family would cycle A→B→A every cooldown period.
+	// Refuse before touching budget or cooldown; plans from prepare were
+	// already refused there, but the race path commits without preparing.
+	if a.hashPinnedCurrentLocked(plan.target, plan.port, plan.current, proxies, now) {
+		return "hash-pinned"
+	}
 	if now.Sub(plan.preparedAt) > a.flow.hintTTL {
 		return "plan-expired"
 	}
@@ -966,6 +994,22 @@ func (a *Vane) pruneTargetStateLocked(now time.Time) {
 	}
 	for key := range a.targetFailures {
 		if !a.memberLeaseCurrentLocked(key.member) {
+			delete(a.targetFailures, key)
+			continue
+		}
+		// EXPIRE: loss/stall evidence older than the node-profile window is
+		// dropped, not kept. The freshest stamp decides: an observation-only
+		// record ages on lastObservedAt, a failure record on lastFailureAt.
+		// Expiry needs a date: a record with no stamp at all cannot be
+		// shown to be old (live writers always stamp, so undated records
+		// are hand-built), and a stamp in the future is the newest
+		// evidence, not the oldest — neither is deleted here.
+		value := a.targetFailures[key]
+		freshest := value.lastObservedAt
+		if value.lastFailureAt.After(freshest) {
+			freshest = value.lastFailureAt
+		}
+		if !freshest.IsZero() && now.Sub(freshest) >= vaneProfileAgeReset {
 			delete(a.targetFailures, key)
 		}
 	}

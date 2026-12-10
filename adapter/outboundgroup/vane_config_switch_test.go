@@ -189,8 +189,8 @@ func TestVaneOffValveNeverSubmitsKnownGoodAction(t *testing.T) {
 		observed.submitPolicyAction(action, delivered)
 	})
 	before := group.VaneDiagnostics().Counters.ReconnectCommitted
-	flow.noteEmptyWindow()
-	flow.noteEmptyWindow()
+	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0)
 	require.Equal(t, 1, countVaneEvents(group, "reconnect-valve", ""))
 	for _, event := range vaneRecordedEvents(group) {
 		if event.Kind == "reconnect-valve" {
