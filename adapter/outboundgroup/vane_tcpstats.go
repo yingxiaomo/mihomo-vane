@@ -60,23 +60,46 @@ func (s *vaneTCPStats) lossRate() (float64, bool) {
 	return 0, false
 }
 
-// vaneLossMinSegments is how many segments must back a live window's
-// retransmission ratio before a low-window verdict may read it: on a fresh
-// socket the cumulative ratio is noise (one handshake retransmission in a
-// dozen segments reads as heavy loss).
-const vaneLossMinSegments = 100
+// vaneLossMinWindowSegments is how many NEW segments must arrive inside one
+// live window before its own retransmission ratio may be read. A 5s window
+// on a real transfer carries hundreds, so 20 keeps slow flows readable
+// without letting a handshake retransmission pose as heavy loss.
+const vaneLossMinWindowSegments = 20
 
-// windowLossRate is lossRate for a live window, held back until enough
-// segments back it. The close-time read keeps lossRate: settlement books the
-// raw counters, where every socket counts.
-func (s *vaneTCPStats) windowLossRate() (float64, bool) {
-	if s == nil {
+// vaneLossMinWindowBytes is the byte fallback for the windowed ratio when
+// the kernel reports no segment counts.
+const vaneLossMinWindowBytes = uint64(32 * 1024)
+
+// windowLossRateSince is the retransmission ratio of the window since prev:
+// (retrans - prevRetrans) / (segs - prevSegs), so a stale burst from an
+// earlier window cannot keep convicting the flow forever. Segments are the
+// primary denominator; the byte ratio is the fallback when the kernel did
+// not report segment counts. ok is false when prev is nil (the first window
+// has no delta to measure), when the counters reset, or when too few new
+// segments back the ratio. The close-time read keeps lossRate: settlement
+// books the raw counters, where every socket counts.
+func (s *vaneTCPStats) windowLossRateSince(prev *vaneTCPStats) (float64, bool) {
+	if s == nil || prev == nil {
 		return 0, false
 	}
-	if segments, _ := s.lossCounters(); segments < vaneLossMinSegments {
+	if s.segsOut > 0 && prev.segsOut > 0 {
+		if s.segsOut < prev.segsOut || s.retransSegs < prev.retransSegs {
+			return 0, false
+		}
+		if delta := s.segsOut - prev.segsOut; delta < vaneLossMinWindowSegments {
+			return 0, false
+		} else {
+			return float64(s.retransSegs-prev.retransSegs) / float64(delta), true
+		}
+	}
+	if s.bytesSent < prev.bytesSent || s.bytesRetrans < prev.bytesRetrans {
 		return 0, false
 	}
-	return s.lossRate()
+	if delta := s.bytesSent - prev.bytesSent; delta < vaneLossMinWindowBytes {
+		return 0, false
+	} else {
+		return float64(s.bytesRetrans-prev.bytesRetrans) / float64(delta), true
+	}
 }
 
 // vaneTCPUnwrapDepth bounds the wrapper walk so a malicious or buggy wrapper

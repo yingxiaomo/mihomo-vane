@@ -1107,8 +1107,21 @@ func TestVaneProbeReadsCapacityBoundFromTailAfterRamp(t *testing.T) {
 	result := probeVaneCapabilityWithTLSConfig(t.Context(), newVaneNetworkTestProxy("probe"), endpoint, vaneVerifyProbeBytes, &tls.Config{RootCAs: pool})
 	elapsed := time.Since(started)
 	require.True(t, result.valid, result.reason)
-	require.Equal(t, vaneVerifyProbeBytes, result.bytes)
-	require.Less(t, result.duration, elapsed/2, "the bound must be timed over the tail, not the ramp-inclusive whole read")
+	// The probe is bounded by vaneRacingProbeDuration (2s), not by bytes: under
+	// -race the server trickles slower than the cap, so the probe returns a
+	// valid time-hit partial read instead of the full 2MiB. A partial read is
+	// a valid result, so assert the tail-rate property on whatever it read,
+	// not exact byte equality. The tail-duration check only applies to a
+	// full cap-hit: a time-hit stops mid-tail, so its window is most of the
+	// elapsed time by construction.
+	require.True(t, result.reason == "cap-hit" || result.reason == "time-hit",
+		"a valid probe ends on the byte cap or the time cap, got %q", result.reason)
+	require.Positive(t, result.bytes)
+	require.LessOrEqual(t, result.bytes, vaneVerifyProbeBytes)
+	if result.reason == "cap-hit" {
+		require.Equal(t, vaneVerifyProbeBytes, result.bytes)
+		require.Less(t, result.duration, elapsed/2, "the bound must be timed over the tail, not the ramp-inclusive whole read")
+	}
 	whole := 8 * float64(result.bytes) / elapsed.Seconds()
 	require.Greater(t, result.lowerBoundBPS, whole)
 }

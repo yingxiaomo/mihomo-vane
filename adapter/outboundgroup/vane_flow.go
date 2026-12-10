@@ -48,6 +48,19 @@ const (
 	// 50-200 ms a healthy CDN path keeps.
 	vaneDefaultHighLossRate = 0.05
 	vaneDefaultHighLatency  = 500 * time.Millisecond
+	// vaneSteadyLowRatio: a window below this fraction of the flow's own
+	// steady rate is degraded against the flow itself and counts at once; a
+	// window between it and the global line is slow for the line but steady
+	// for the flow, so it waits for a capacity verdict instead of counting.
+	vaneSteadyLowRatio = 0.5
+	// vaneSteadyEMAAlpha is the weight one real window carries in the flow's
+	// steady-rate EMA.
+	vaneSteadyEMAAlpha = 0.25
+	// vaneVerifyPendingMinBytes is the smallest flow a pending-verification
+	// capacity check may be spent on. Below it the flow is too small to judge
+	// and the trigger's own min-bytes gate blocks a switch anyway, so the old
+	// fail-open counting applies instead of a probe.
+	vaneVerifyPendingMinBytes = int64(512 * 1024)
 	// §E: the re-evaluation valve. A flow that was just switched to and keeps
 	// producing no qualified samples gets one prepare re-run per target per
 	// throttle window, so a bad challenger cannot lock the target for the full
@@ -347,6 +360,24 @@ type vaneFlow struct {
 	pacedChecks int
 	limitedAt   time.Time
 	verifying   bool
+	// STEADY-RATE: the flow's own delivery rate (EMA of real windows that were
+	// not degraded against it). A video flow that has always run at 820 kbps
+	// is healthy at 820 kbps; the global 20M line must not call it low. A
+	// window below half the steady rate is degraded against the flow itself.
+	steadyBPS     float64
+	steadyWindows int
+	// RTT-BASELINE: the lowest smoothed RTT this flow has seen (reset when it
+	// ages out). Latency is a rise over this baseline, never the absolute
+	// value: a steady 800 ms path is not degraded, a 100 ms path that jumps
+	// to 800 ms is.
+	rttBaseline   time.Duration
+	rttBaselineAt time.Time
+	// PENDING-VERIFY: loss, latency and steady-slow lows wait for a capacity
+	// verdict instead of counting. pendingSignalLows is how many such windows
+	// arrived, pendingSignalBPS the last one's rate (for the degraded
+	// evidence a limited verdict confirms).
+	pendingSignalLows int
+	pendingSignalBPS  float64
 	// §2.4: the last real sample and when it arrived. A flow that has a
 	// sample but then goes silent is a stall candidate; a flow that never
 	// sampled is just starting and is left alone.
@@ -885,6 +916,67 @@ func (f *vaneFlow) submitPolicyAction(action vanePolicyAction, delivered bool) {
 	}
 }
 
+// effectiveDemandLocked is the demand the buffer credit is judged against:
+// the flow's own steady rate when it runs below the configured demand, else
+// the configured demand. A video flow that has always run at 820 kbps banks
+// playback at 820 kbps, not at the 20M the config assumes for media. The
+// caller holds f.mu.
+func (f *vaneFlow) effectiveDemandLocked() float64 {
+	demand := f.group.flow.demandBPS
+	if f.steadyWindows >= 2 && f.steadyBPS > 0 && f.steadyBPS < demand {
+		return f.steadyBPS
+	}
+	return demand
+}
+
+// updateRTTBaselineLocked folds a fresh RTT reading into the flow's baseline
+// and reports whether the reading is a latency low: a rise over the baseline
+// past the high-latency line. The first reading (or one after the baseline
+// aged out) establishes the baseline and is never itself a low: a steady
+// 800 ms path is not degraded. A lower reading re-bases downwards. The
+// caller holds f.mu.
+func (f *vaneFlow) updateRTTBaselineLocked(sample vaneThroughputObservation, now time.Time) bool {
+	if !sample.LatencySupported || !sample.Delivered || sample.Latency <= 0 {
+		return false
+	}
+	if f.rttBaseline == 0 || f.rttBaselineAt.IsZero() || now.Sub(f.rttBaselineAt) > vaneEvidenceMaxAge {
+		f.rttBaseline, f.rttBaselineAt = sample.Latency, now
+		return false
+	}
+	if sample.Latency < f.rttBaseline {
+		f.rttBaseline, f.rttBaselineAt = sample.Latency, now
+		return false
+	}
+	return sample.Latency-f.rttBaseline > vaneDefaultHighLatency
+}
+
+// rttDegradedLocked reports whether an RTT reading is a low against the
+// flow's current baseline, without moving the baseline. The caller holds f.mu.
+func (f *vaneFlow) rttDegradedLocked(latency time.Duration) bool {
+	if f.rttBaseline == 0 || latency <= 0 {
+		return false
+	}
+	return latency-f.rttBaseline > vaneDefaultHighLatency
+}
+
+// updateSteadyLocked folds a real window's rate into the flow's steady-rate
+// EMA. Degraded-against-self windows are excluded by the caller once the
+// steady rate is established: they would drag the steady rate down onto the
+// degradation and mask it. The first two windows always seed it — a flow
+// with no steady rate yet cannot be judged against itself, so its opening
+// windows are the only rate it has. The caller holds f.mu.
+func (f *vaneFlow) updateSteadyLocked(bps float64) {
+	if bps <= 0 {
+		return
+	}
+	if f.steadyWindows == 0 {
+		f.steadyBPS = bps
+	} else {
+		f.steadyBPS = (1-vaneSteadyEMAAlpha)*f.steadyBPS + vaneSteadyEMAAlpha*bps
+	}
+	f.steadyWindows++
+}
+
 func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	if f == nil || sample.BitsPerSecond <= 0 {
 		return nil
@@ -901,22 +993,51 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		f.mu.Unlock()
 		return nil
 	}
+	now := f.group.clock.Now()
 	lowLoss := sample.LossSupported && sample.LossRate > vaneDefaultHighLossRate
 	// B-part: throughput is no longer the only degradation signal. Loss and
-	// latency only count when the kernel actually reported them; latency also
+	// latency only count when the kernel actually reported them. Loss is the
+	// window's own retransmission ratio (the connection differences it per
+	// window, so a stale burst decays); latency is a rise over the flow's
+	// own RTT baseline, never the absolute value — a steady 800 ms path is
+	// healthy, a 100 ms path that jumps to 800 ms is not. Latency also
 	// needs delivered data this window, because srtt keeps its last value on a
 	// silent socket (a paused flow must not be judged by a stale RTT).
-	lowLatency := sample.LatencySupported && sample.Delivered && sample.Latency > vaneDefaultHighLatency
-	low := sample.BitsPerSecond < config.lowThroughputBPS || lowLoss || lowLatency
+	lowLatency := f.updateRTTBaselineLocked(sample, now)
+	// STEADY-RATE: judge throughput against the flow's own rate as well as
+	// the global line. belowSelf is true while the steady rate is still
+	// unknown (fail open to the old line) and while the window runs under
+	// half of it. A window under the line but at the flow's own rate is slow
+	// for the line and steady for the flow: it waits for a capacity verdict
+	// instead of counting at once.
+	belowGlobal := sample.BitsPerSecond < config.lowThroughputBPS
+	belowSelf := f.steadyWindows < 2 || sample.BitsPerSecond < f.steadyBPS*vaneSteadyLowRatio
+	countedThroughput := belowGlobal && belowSelf
+	low := belowGlobal || lowLoss || lowLatency
+	pendingLow := low && !countedThroughput && !sample.synthetic
 	lowSignal := ""
-	if sample.BitsPerSecond < config.lowThroughputBPS {
+	if belowGlobal {
 		lowSignal = "throughput"
 	} else if lowLoss {
 		lowSignal = "loss"
 	} else if lowLatency {
 		lowSignal = "latency"
 	}
-	now := f.group.clock.Now()
+	// PENDING-VERIFY: a pending low counts only once a capacity check says
+	// the node is the limit. When no check can run (no checker, dry-run
+	// mode, too few bytes, or the node already proven limited) the window
+	// counts at once: verification gates the signal where it exists, it
+	// never silences the signal where it cannot run.
+	limitedSet := !f.limitedAt.IsZero()
+	checkCanRun := f.group.switchMode == vaneSwitchLive &&
+		f.group.racing.capacity != nil && f.group.racing.url != nil &&
+		sample.TotalBytes >= vaneVerifyPendingMinBytes &&
+		(f.targetScoped || sample.TotalBytes >= vaneSwitchMinBytes)
+	verifyArmed := pendingLow && !limitedSet && !f.pacedVerifiedLocked(now) && (f.verifying || checkCanRun)
+	verifyRefBPS := sample.BitsPerSecond
+	if pendingLow && f.steadyBPS > 0 {
+		verifyRefBPS = f.steadyBPS
+	}
 	// D: the node's RTT EMA is fed by real kernel readings only. It is
 	// independent of the low-window decision, so it feeds before the grace
 	// bookkeeping below.
@@ -958,12 +1079,22 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			// rate; the watchdog only synthesizes one after the flow outlived
 			// its buffered playback time. It must not touch the streak.
 			graceReason = ""
-		case lowSignal == "throughput" && f.pacedVerifiedLocked(now):
+		case f.pacedVerifiedLocked(now):
 			// VERIFY-PACED: a capacity check measured the node with headroom
 			// over this flow, so the client is pacing itself: the window says
-			// nothing about the node and starts no streak.
+			// nothing about the node and starts no streak. Any signal, not
+			// just throughput: a loss or latency low on a node with headroom
+			// is not node congestion either.
 			graceReason = "verified-paced"
 			f.lowWindows = 0
+		case verifyArmed:
+			// PENDING-VERIFY: loss, latency and steady-slow lows wait for the
+			// capacity verdict. They count for nothing until the node is
+			// measured at its limit, and write no evidence either (the
+			// window is untrusted while it waits).
+			graceReason = "pending-verification"
+			f.pendingSignalLows++
+			f.pendingSignalBPS = sample.BitsPerSecond
 		case !f.lastNonLowAt.IsZero() && now.Sub(f.lastNonLowAt) < vaneFastGrace:
 			graceReason = "recently-fast"
 			f.lowWindows++
@@ -980,9 +1111,19 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		}
 		f.lastNonLowAt = now
 		f.resetCapacityVerdictLocked()
+		// A healthy window ends the pending episode: the lows it waited on
+		// were the client's, not the node's.
+		f.pendingSignalLows = 0
 		// A recovered flow invalidates any in-flight race: its result belongs
 		// to the previous low-window streak, not the next one (RACE-06).
 		f.raceToken = 0
+	}
+	// STEADY-RATE: a real window that was not degraded against the flow
+	// itself is the flow's own rate. Synthetic windows carry no rate. The
+	// first two windows always seed it: with no steady rate yet the flow
+	// cannot be judged against itself.
+	if !sample.synthetic && (!countedThroughput || f.steadyWindows < 2) {
+		f.updateSteadyLocked(sample.BitsPerSecond)
 	}
 	// §E: only a qualified sample (real AND trusted) resets the valve's
 	// empty-window streak. A synthetic watchdog window or a graced/untrusted
@@ -1030,12 +1171,15 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		handoff = f.handoff
 		f.handoff = nil
 	}
+	effectiveDemand := f.effectiveDemandLocked()
 	f.mu.Unlock()
 
-	// VERIFY-PACED: before a throughput-low streak reaches the trigger, ask
-	// the node whether it is really the limit.
-	if !sample.synthetic && low && lowSignal == "throughput" {
-		f.group.verifyFlowCapacity(f, sample, now)
+	// VERIFY: before a low streak reaches the trigger, ask the node whether
+	// it is really the limit. Throughput lows ask against the window rate;
+	// pending (loss/latency/steady-slow) lows ask against the flow's own
+	// steady rate, which is the rate the node must comfortably beat.
+	if !sample.synthetic && low {
+		f.group.verifyFlowCapacity(f, sample, now, verifyRefBPS, pendingLow)
 	}
 	// Family rules still control per-sample diagnostics. Host-scoped rescue
 	// leases and preferences use the same evidence and settlement path.
@@ -1143,8 +1287,8 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	if sample.TotalBytes < config.minBytes && !stalledSmallFlow {
 		return nil
 	}
-	creditBits := float64(sample.TotalBytes)*8 - config.demandBPS*sample.Age.Seconds()
-	guardBits := config.demandBPS * config.bufferGuard.Seconds()
+	creditBits := float64(sample.TotalBytes)*8 - effectiveDemand*sample.Age.Seconds()
+	guardBits := effectiveDemand * config.bufferGuard.Seconds()
 	// CREDIT-STALL: the credit is a lifetime average (bytes read so far minus
 	// what the demand line would have used), so it only answers "was this flow
 	// fast on average". A synthetic window is ten seconds of zero bytes: the
@@ -1467,6 +1611,12 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		// §E: valve plans skip this recheck — their flow has not produced any
 		// samples, so lowWindows == 0 means "no data", not "recovered".
 		lowWindowsNow := f.lowWindows
+		// CAPACITY-PACED: a capacity check that landed after this plan was
+		// queued proves the node has headroom, so the close it asks for is
+		// stale — the #218 cut happened exactly here, 0.5s after the paced
+		// verdict. Read under the same lock as the streak, so the verdict
+		// and the streak cannot disagree.
+		capacityPaced := f.pacedVerifiedLocked(f.group.clock.Now())
 		f.mu.Unlock()
 		if closed {
 			// The connection already won the close race. Do not turn a
@@ -1485,6 +1635,20 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		if !plan.skipReconnectCooldown && lowWindowsNow < f.group.flow.lowWindows {
 			f.group.diagnostics.record(vaneDiagnosticRecord{
 				kind: "reconnect-rejected", reason: "recovered", handoffID: plan.raceID,
+				leaseID: vaneRaceLeaseID(plan.generation, plan.raceID), target: f.target,
+				bucket: f.targetKey.target, port: f.port, from: f.candidate, to: plan.challenger,
+				bps: sample.BitsPerSecond,
+			})
+			return false
+		}
+		// CAPACITY-PACED: unlike the streak recheck above, this veto also
+		// applies to starving plans — a paced verdict proves the node is
+		// not the limit, so no queued close may fire on its watch. Valve
+		// plans skip it: they close a landing that produced no samples, not
+		// a low-window episode, so a paced verdict says nothing about them.
+		if targetCommit && capacityPaced {
+			f.group.diagnostics.record(vaneDiagnosticRecord{
+				kind: "reconnect-rejected", reason: "capacity-paced", handoffID: plan.raceID,
 				leaseID: vaneRaceLeaseID(plan.generation, plan.raceID), target: f.target,
 				bucket: f.targetKey.target, port: f.port, from: f.candidate, to: plan.challenger,
 				bps: sample.BitsPerSecond,
@@ -1592,7 +1756,7 @@ func (f *vaneFlow) needsSiblingCloseLocked(now time.Time) bool {
 	sample := f.lastSample
 	low := sample.BitsPerSecond < f.group.flow.lowThroughputBPS ||
 		sample.LossSupported && sample.LossRate > vaneDefaultHighLossRate ||
-		sample.LatencySupported && sample.Delivered && sample.Latency > vaneDefaultHighLatency
+		sample.LatencySupported && sample.Delivered && f.rttDegradedLocked(sample.Latency)
 	if !low {
 		return false
 	}
@@ -1604,8 +1768,8 @@ func (f *vaneFlow) needsSiblingCloseLocked(now time.Time) bool {
 	if sample.TotalBytes < minBytes {
 		return false
 	}
-	creditBits := float64(sample.TotalBytes)*8 - f.group.flow.demandBPS*sample.Age.Seconds()
-	guardBits := f.group.flow.demandBPS * f.group.flow.bufferGuard.Seconds()
+	creditBits := float64(sample.TotalBytes)*8 - f.effectiveDemandLocked()*sample.Age.Seconds()
+	guardBits := f.effectiveDemandLocked() * f.group.flow.bufferGuard.Seconds()
 	return creditBits >= guardBits || f.lowWindows >= f.group.flow.maxLowWindows
 }
 

@@ -188,8 +188,14 @@ type vaneObservedConn struct {
 	// not re-run the wrapper reflection on every 5s sample. Resolved once,
 	// under mu; tcpInfoResolved means the resolution was attempted (nil =
 	// unsupported, e.g. QUIC/UDP). Guarded by mu.
-	tcpInfo          *net.TCPConn
-	tcpInfoResolved  bool
+	tcpInfo         *net.TCPConn
+	tcpInfoResolved bool
+	// prevLoss is the TCP loss baseline of the previous live window. The loss
+	// signal is the window's own retransmission ratio (this window minus the
+	// previous read), not the socket's lifetime cumulative ratio: a stale
+	// burst must not keep convicting the flow. Guarded by mu.
+	prevLoss         vaneTCPStats
+	prevLossSet      bool
 	lifecycleMu      sync.Mutex
 	lifecycle        vaneConnectionLifecycle
 	closeOnce        sync.Once
@@ -809,7 +815,17 @@ func (c *vaneObservedConn) throughputObservationLocked(bitsPerSecond float64, st
 		c.tcpInfoResolved = true
 	}
 	stats := vaneReadTCPStatsConn(c.tcpInfo)
-	observation.LossRate, observation.LossSupported = stats.windowLossRate()
+	// WINDOWED-LOSS: the loss signal is this window's own retransmission
+	// ratio, differenced against the previous window's counters. The first
+	// window has no delta and stays unsupported; the baseline advances on
+	// every read, so a stale burst is confined to the window it happened in.
+	if stats != nil {
+		if c.prevLossSet {
+			observation.LossRate, observation.LossSupported = stats.windowLossRateSince(&c.prevLoss)
+		}
+		c.prevLoss = *stats
+		c.prevLossSet = true
+	}
 	observation.Latency, observation.LatencySupported = stats.rtt()
 	return observation
 }

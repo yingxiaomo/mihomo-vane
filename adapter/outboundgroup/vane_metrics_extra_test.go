@@ -51,6 +51,13 @@ func TestVaneFlowLowWindowSignalUnion(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, flow := newVaneObservationRig(t, vaneSwitchLive)
+			// LATENCY-DELTA: an RTT low is a rise over the flow's own
+			// baseline, so every case first establishes one with a healthy
+			// 100 ms window; a lone 800 ms window is a steady slow path,
+			// not a degradation.
+			baseline := healthy
+			baseline.LatencySupported, baseline.Latency = true, 100*time.Millisecond
+			require.Nil(t, flow.observe(baseline))
 			sample := healthy
 			tc.mutate(&sample)
 			require.Nil(t, flow.observe(sample))
@@ -60,9 +67,20 @@ func TestVaneFlowLowWindowSignalUnion(t *testing.T) {
 }
 
 // METRIC-LATENCY-RACE: a latency-only degradation must reach the normal
-// streak → prepare/race chain, not just bump a counter.
+// streak → prepare/race chain, not just bump a counter. The degradation is
+// an RTT rise over the flow's own baseline (a lone 800 ms window is a steady
+// slow path, not a degradation), so the flow first establishes a 100 ms
+// baseline.
 func TestVaneLatencyOnlyStreakReachesRace(t *testing.T) {
 	group, clock, flow := newVaneObservationRig(t, vaneSwitchLive)
+	flow.observe(vaneThroughputObservation{
+		BitsPerSecond:    10_000_000,
+		TotalBytes:       8 * 1024 * 1024,
+		Age:              20 * time.Second,
+		Delivered:        true,
+		LatencySupported: true,
+		Latency:          100 * time.Millisecond,
+	})
 	slowRTT := vaneThroughputObservation{
 		BitsPerSecond:    10_000_000,
 		TotalBytes:       8 * 1024 * 1024,
