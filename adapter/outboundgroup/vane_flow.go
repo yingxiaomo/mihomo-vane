@@ -263,22 +263,25 @@ func newVaneFlowConfig(option VaneOption) (vaneFlowConfig, error) {
 		config.domains = append(config.domains, domain)
 	}
 
-	demand := option.DemandBPS
-	if int64(demand) < 0 || int64(demand) > vaneMaximumThroughputBPS {
-		return vaneFlowConfig{}, fmt.Errorf("demand-bps must be between 0 and %d", vaneMaximumThroughputBPS)
-	}
-	if demand > 0 {
+	// An explicit demand-bps (including 0, "no demand floor") wins over the
+	// default; only an absent key keeps it. Same for the low line below:
+	// explicit 0 turns the throughput trigger off.
+	if option.DemandBPS != nil {
+		demand := *option.DemandBPS
+		if int64(demand) < 0 || int64(demand) > vaneMaximumThroughputBPS {
+			return vaneFlowConfig{}, fmt.Errorf("demand-bps must be between 0 and %d", vaneMaximumThroughputBPS)
+		}
 		config.demandBPS = float64(demand)
 	}
 	// LOW-LINE: the low-window trigger line stays at the flat 5M default or the
 	// explicit low-throughput-bps value. It must NOT follow demand - on a pool
 	// that peaks at 25M a 15M demand marked 71% of real samples "low" and kept
 	// the watchdog switching forever.
-	if option.LowThroughputBPS > 0 {
-		if int64(option.LowThroughputBPS) > vaneMaximumThroughputBPS {
+	if option.LowThroughputBPS != nil {
+		if int64(*option.LowThroughputBPS) < 0 || int64(*option.LowThroughputBPS) > vaneMaximumThroughputBPS {
 			return vaneFlowConfig{}, fmt.Errorf("low-throughput-bps must be between 0 and %d", vaneMaximumThroughputBPS)
 		}
-		config.lowThroughputBPS = float64(option.LowThroughputBPS)
+		config.lowThroughputBPS = float64(*option.LowThroughputBPS)
 	}
 	return config, nil
 }
@@ -2535,10 +2538,10 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	}
 	if len(candidates) == 0 {
 		if sawEvidenceFiltered {
-			log.Debugln("Vane: suppress reconnect target=%s:%d node=%s reason=no-evidence-candidate", target, port, current)
+			vaneLogAsync(false, fmt.Sprintf("Vane: suppress reconnect target=%s:%d node=%s reason=no-evidence-candidate", target, port, current))
 			return vaneReconnectPlan{}, "no-evidence-candidate"
 		}
-		log.Debugln("Vane: suppress reconnect target=%s:%d node=%s reason=no-challenger", target, port, current)
+		vaneLogAsync(false, fmt.Sprintf("Vane: suppress reconnect target=%s:%d node=%s reason=no-challenger", target, port, current))
 		return vaneReconnectPlan{}, "no-challenger"
 	}
 

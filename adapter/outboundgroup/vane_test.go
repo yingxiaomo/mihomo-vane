@@ -166,6 +166,10 @@ func newVaneGroupForTest(clock vaneClock, maxStates int, stateTTL time.Duration,
 	return group, provider
 }
 
+// vanePtr returns a pointer to v, for option tests that must distinguish an
+// explicit value (including zero) from an absent key.
+func vanePtr[T any](v T) *T { return &v }
+
 func TestNewVaneOptions(t *testing.T) {
 	fallback := newVaneTestProxy("fallback", true, false)
 
@@ -190,10 +194,10 @@ func TestNewVaneOptions(t *testing.T) {
 
 	t.Run("valid boundaries", func(t *testing.T) {
 		group, err := NewVane(GroupCommonOption{Name: "vane"}, VaneOption{
-			SwitchMargin:        10,
-			TargetCooldown:      vaneMaximumConfigSeconds,
-			StateTTL:            vaneMaximumConfigSeconds,
-			MaxStates:           1,
+			SwitchMargin:        vanePtr(10.0),
+			TargetCooldown:      vanePtr(vaneMaximumConfigSeconds),
+			StateTTL:            vanePtr(vaneMaximumConfigSeconds),
+			MaxStates:           vanePtr(1),
 			Exploration:         true,
 			ExplorationInterval: vaneMaximumExplorationInterval,
 		}, fallback, nil)
@@ -209,13 +213,13 @@ func TestNewVaneOptions(t *testing.T) {
 		name   string
 		option VaneOption
 	}{
-		{"negative switch margin", VaneOption{SwitchMargin: -0.01}},
-		{"switch margin above ten", VaneOption{SwitchMargin: 10.01}},
-		{"negative target cooldown", VaneOption{TargetCooldown: -1}},
-		{"target cooldown too large", VaneOption{TargetCooldown: vaneMaximumConfigSeconds + 1}},
-		{"negative state ttl", VaneOption{StateTTL: -1}},
-		{"state ttl too large", VaneOption{StateTTL: vaneMaximumConfigSeconds + 1}},
-		{"negative max states", VaneOption{MaxStates: -1}},
+		{"negative switch margin", VaneOption{SwitchMargin: vanePtr(-0.01)}},
+		{"switch margin above ten", VaneOption{SwitchMargin: vanePtr(10.01)}},
+		{"negative target cooldown", VaneOption{TargetCooldown: vanePtr(-1)}},
+		{"target cooldown too large", VaneOption{TargetCooldown: vanePtr(vaneMaximumConfigSeconds + 1)}},
+		{"negative state ttl", VaneOption{StateTTL: vanePtr(-1)}},
+		{"state ttl too large", VaneOption{StateTTL: vanePtr(vaneMaximumConfigSeconds + 1)}},
+		{"negative max states", VaneOption{MaxStates: vanePtr(-1)}},
 		{"interval while exploration disabled", VaneOption{ExplorationInterval: 2}},
 		{"exploration interval one", VaneOption{Exploration: true, ExplorationInterval: 1}},
 		{"negative exploration interval", VaneOption{Exploration: true, ExplorationInterval: -1}},

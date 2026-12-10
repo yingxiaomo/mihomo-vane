@@ -798,7 +798,10 @@ func TestVaneLearningPersistenceHonorsMaxStates(t *testing.T) {
 	}{
 		{name: "above default", maxStates: vaneDefaultMaxStates + 1, wantNodes: vaneDefaultMaxStates + 1},
 		{name: "default", maxStates: vaneDefaultMaxStates, wantNodes: vaneDefaultMaxStates},
-		{name: "zero falls back to default", maxStates: 0, wantNodes: vaneDefaultMaxStates},
+		// #243: max-states 0 means "retain nothing" — it used to fall back
+		// to the default, which silently kept 1024 nodes the config asked
+		// to drop. Only an absent key takes the default now.
+		{name: "zero retains nothing", maxStates: 0, wantNodes: 0},
 		{name: "small", maxStates: 3, wantNodes: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

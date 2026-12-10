@@ -228,7 +228,10 @@ func TestVanePersistProfileRoundTrip(t *testing.T) {
 	state.latencyMs, state.latencySamples, state.latencyAt = 44, 2, now
 	state.cumulSent, state.cumulRetrans, state.cumulAt = 10_000, 100, now
 
-	learning := &vaneLearningState{nodes: map[string]*vaneNodeState{"alpha": state}}
+	// #243: a bare learning state keeps no nodes now (max-states 0 means
+	// "retain nothing"), so this round-trip test states its limit
+	// explicitly — the limit is incidental here, the profile is the point.
+	learning := &vaneLearningState{nodes: map[string]*vaneNodeState{"alpha": state}, maxStates: vaneDefaultMaxStates}
 	snapshot := learning.snapshotLocked(now)
 	require.Len(t, snapshot.Nodes, 1)
 	restored, ok, _ := restoreVaneNode(snapshot.Nodes[0], now)

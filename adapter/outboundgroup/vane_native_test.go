@@ -198,14 +198,14 @@ func TestVaneNativeRecoveryNeverPromotesUnverifiableFile(t *testing.T) {
 }
 
 func TestVaneNativeCollectorConfigIsExplicit(t *testing.T) {
-	spec, err := newVaneNativeCollectorSpec(false, "", 0, 0, 0, 0)
+	spec, err := newVaneNativeCollectorSpec(false, "", nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, spec)
-	_, err = newVaneNativeCollectorSpec(false, t.TempDir(), 0, 0, 0, 0)
+	_, err = newVaneNativeCollectorSpec(false, t.TempDir(), nil, nil, nil, nil)
 	require.ErrorContains(t, err, "collect-events")
-	_, err = newVaneNativeCollectorSpec(true, "", -1, 0, 0, 0)
+	_, err = newVaneNativeCollectorSpec(true, "", vanePtr(-1), nil, nil, nil)
 	require.ErrorContains(t, err, "queue-size")
-	_, err = newVaneNativeCollectorSpec(true, "", 1, 1024, 0, 0)
+	_, err = newVaneNativeCollectorSpec(true, "", vanePtr(1), vanePtr[int64](1024), nil, nil)
 	require.ErrorContains(t, err, "max-file-size")
 	blocked := filepath.Join(t.TempDir(), "not-a-directory")
 	require.NoError(t, os.WriteFile(blocked, []byte("x"), 0o600))

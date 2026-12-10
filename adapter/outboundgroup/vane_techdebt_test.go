@@ -356,10 +356,10 @@ func TestVaneTriggerLineIgnoresDemand(t *testing.T) {
 		option := VaneOption{
 			Reconnect:        true,
 			ReconnectDomains: []string{"googlevideo.com"},
-			DemandBPS:        vaneBandwidth(demandBPS),
+			DemandBPS:        vanePtr(vaneBandwidth(demandBPS)),
 		}
 		if lowBPS > 0 {
-			option.LowThroughputBPS = vaneBandwidth(lowBPS)
+			option.LowThroughputBPS = vanePtr(vaneBandwidth(lowBPS))
 		}
 		config, err := newVaneFlowConfig(option)
 		require.NoError(t, err)

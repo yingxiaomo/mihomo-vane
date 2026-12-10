@@ -136,6 +136,11 @@ type VaneDiagnosticExplorationScope struct {
 }
 
 type VaneDiagnosticRuntime struct {
+	// RuntimeAt is the single instant every runtime expiry in this payload
+	// was judged at. It is captured before the counters snapshot is loaded,
+	// so it is never newer than the load — but it may be newer than
+	// UpdatedAt, which is the counters' last publish instant.
+	RuntimeAt                 time.Time                        `json:"runtimeAt"`
 	ActiveHints               int                              `json:"activeHints"`
 	ActiveSlowCooldowns       int                              `json:"activeSlowCooldowns"`
 	ActiveBudgets             int                              `json:"activeBudgets"`
@@ -183,6 +188,12 @@ type VaneDiagnosticTransportProfile struct {
 // VaneDiagnosticsSnapshot is returned by GET /group/{name}/vane.
 // PlayerTelemetryAvailable remains false until an application-side player
 // supplies rebuffer data; transport recovery must not be described as no-stall.
+//
+// The payload is best-effort stitched, not atomic: Counters (and the maps
+// beside them) are the last published copy-on-write version, as of UpdatedAt,
+// while Config and Runtime are read live at Runtime.RuntimeAt. A reader
+// comparing updatedAt against runtime expiries must use runtimeAt for the
+// runtime half — runtime state may be newer than updatedAt claims.
 type VaneDiagnosticsSnapshot struct {
 	SchemaVersion            int                       `json:"schemaVersion"`
 	Group                    string                    `json:"group"`
@@ -317,17 +328,54 @@ func vaneInfoKind(kind string) bool {
 	return false
 }
 
-// vaneLogLineAtLevel is the single level decision: conclusions at Info, process
-// at Debug. Callers pass the already-formatted line from emitLocked.
-func vaneLogLineAtLevel(kind, line string) {
+// vaneLogEntry is one line for the background log writer.
+type vaneLogEntry struct {
+	info bool
+	line string
+}
+
+// vaneLogQueueSize bounds how many log lines may wait for the writer. The
+// queue exists so a slow log subscriber can never stall a pick or a commit:
+// the emitter never blocks, it drops instead. The counters already carry
+// every event; the line is observability only, so dropping it loses no
+// decision data.
+const vaneLogQueueSize = 1024
+
+var (
+	vaneLogQueue  = make(chan vaneLogEntry, vaneLogQueueSize)
+	vaneLogWriter sync.Once
+)
+
+// vaneLogAsync enqueues one preformatted line for the background writer. It
+// never blocks and never fails: when the queue is full the line is dropped
+// rather than stalling the pick/commit path that emitted it. The writer
+// starts on first use and lives for the process.
+func vaneLogAsync(info bool, line string) {
 	if line == "" {
 		return
 	}
-	if vaneInfoKind(kind) {
-		log.Infoln(line)
-	} else {
-		log.Debugln(line)
+	vaneLogWriter.Do(func() {
+		go func() {
+			for entry := range vaneLogQueue {
+				if entry.info {
+					log.Infoln(entry.line)
+				} else {
+					log.Debugln(entry.line)
+				}
+			}
+		}()
+	})
+	select {
+	case vaneLogQueue <- vaneLogEntry{info: info, line: line}:
+	default:
 	}
+}
+
+// vaneLogLineAsync is the [vane] emitter's log step: the level comes from
+// the kind, the write happens on the background writer — never under the
+// caller's a.mu or learning.mu.
+func vaneLogLineAsync(kind, line string) {
+	vaneLogAsync(vaneInfoKind(kind), line)
 }
 
 // emitLocked is the single carrier for every Vane event: a test sink, or one
@@ -436,7 +484,7 @@ func (d *vaneDiagnostics) record(record vaneDiagnosticRecord) {
 		return d.recordLocked(next, record)
 	})
 	d.writeMu.Unlock()
-	vaneLogLineAtLevel(record.kind, line)
+	vaneLogLineAsync(record.kind, line)
 }
 
 func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *vaneHandoffToken {
@@ -459,7 +507,7 @@ func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *va
 		return d.recordLocked(next, record)
 	})
 	d.writeMu.Unlock()
-	vaneLogLineAtLevel(record.kind, line)
+	vaneLogLineAsync(record.kind, line)
 	return &vaneHandoffToken{
 		id:          record.handoffID,
 		leaseID:     record.leaseID,
@@ -493,7 +541,7 @@ func (d *vaneDiagnostics) recordExplorationSelection(selection vaneExplorationSe
 		return d.recordLocked(next, record)
 	})
 	d.writeMu.Unlock()
-	vaneLogLineAtLevel(record.kind, line)
+	vaneLogLineAsync(record.kind, line)
 	return &vaneExplorationToken{
 		diagnostics:            d,
 		id:                     record.explorationID,

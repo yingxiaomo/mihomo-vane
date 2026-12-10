@@ -180,6 +180,25 @@ func (a *Vane) recordLiveness(name, identity string, alive bool) {
 				delete(a.racingRuntime.liveness, node)
 			}
 		}
+		// The sweep above only drops entries no verdict can still vouch
+		// for. When every entry is fresh it deletes nothing, so the map
+		// would grow past the limit without bound — the limit is a bound,
+		// not a suggestion. Evict oldest first until it holds again;
+		// ties break on the key, so the choice is deterministic and does
+		// not depend on map iteration order.
+		for len(a.racingRuntime.liveness) > vaneLivenessStateLimit {
+			var oldestKey vaneLivenessKey
+			var oldestAt time.Time
+			first := true
+			for node, entry := range a.racingRuntime.liveness {
+				if first || entry.at.Before(oldestAt) ||
+					(entry.at.Equal(oldestAt) && (node.name < oldestKey.name ||
+						(node.name == oldestKey.name && node.identity < oldestKey.identity))) {
+					oldestKey, oldestAt, first = node, entry.at, false
+				}
+			}
+			delete(a.racingRuntime.liveness, oldestKey)
+		}
 	}
 	a.racingRuntime.mu.Unlock()
 	reason := "dead"
