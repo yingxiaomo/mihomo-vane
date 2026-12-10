@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1456,7 +1457,14 @@ func TestVaneObservedConnWindowStatsReadOutsideLock(t *testing.T) {
 	require.False(t, observation.LossSupported, "the first window has no baseline to difference against")
 	require.Equal(t, directLatencyOk, observation.LatencySupported)
 	require.Equal(t, directLatency, observation.Latency)
-	require.True(t, directLatencyOk, "a loopback socket after a round trip must carry an RTT sample")
+	if runtime.GOOS == "linux" {
+		require.True(t, directLatencyOk, "on Linux a loopback socket after a round trip must carry an RTT sample")
+	} else {
+		// RTT sampling is implemented on Linux only (vane_tcpstats_other.go
+		// returns nil elsewhere): the contract is "unsupported", never a fake
+		// zero sample, and the observation must stay in sync either way.
+		require.False(t, directLatencyOk, "RTT stats are unsupported outside Linux; must report no sample, never a fabricated one")
+	}
 
 	// Second fill after another round trip: the loss signal is the window's
 	// own ratio, so it must match a direct windowLossRateSince against the

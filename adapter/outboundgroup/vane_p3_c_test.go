@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -148,7 +149,11 @@ func TestVaneP3C_PrivacyKeyHealsPartialFile(t *testing.T) {
 	require.Equal(t, key, payload)
 	info, err := os.Stat(keyPath)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		// 0o600 is a Unix-mode guarantee; Windows does not map os.Chmod
+		// permission bits (the file would still read as 0666).
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
 
 	// No temp litter, and a second call returns the same key (no re-heal).
 	temps, err := filepath.Glob(filepath.Join(home, "vane-native.key.tmp.*"))
