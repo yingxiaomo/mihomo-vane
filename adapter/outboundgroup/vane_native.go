@@ -118,9 +118,9 @@ var vaneNativeCollectorRegistry = struct {
 
 var vaneNativeCollectorAcquireMu sync.Mutex
 
-func newVaneNativeCollectorSpec(enabled bool, directory string, queueSize int, maxFileSize int64, maxFileAgeSeconds, flushSeconds int) (*vaneNativeCollectorSpec, error) {
+func newVaneNativeCollectorSpec(enabled bool, directory string, queueSize *int, maxFileSize *int64, maxFileAgeSeconds, flushSeconds *int) (*vaneNativeCollectorSpec, error) {
 	if !enabled {
-		if directory != "" || queueSize != 0 || maxFileSize != 0 || maxFileAgeSeconds != 0 || flushSeconds != 0 {
+		if directory != "" || queueSize != nil || maxFileSize != nil || maxFileAgeSeconds != nil || flushSeconds != nil {
 			return nil, errors.New("vane collector options require collect-events: true")
 		}
 		return nil, nil
@@ -133,35 +133,41 @@ func newVaneNativeCollectorSpec(enabled bool, directory string, queueSize int, m
 	if !C.Path.IsSafePath(directory) {
 		return nil, C.Path.ErrNotSafePath(directory)
 	}
-	if queueSize == 0 {
-		queueSize = vaneNativeDefaultQueueSize
+	// Collector numerics have no meaningful zero (a queue of 0 could never
+	// enqueue, a file of 0 bytes could never hold an event), so unlike the
+	// switch knobs an explicit 0 is a range error, not a setting. Only an
+	// absent key takes the default.
+	queue := vaneNativeDefaultQueueSize
+	if queueSize != nil {
+		queue = *queueSize
 	}
-	if queueSize < 1 || queueSize > vaneNativeMaximumQueueSize {
+	if queue < 1 || queue > vaneNativeMaximumQueueSize {
 		return nil, fmt.Errorf("collector-queue-size must be between 1 and %d", vaneNativeMaximumQueueSize)
 	}
-	if maxFileSize == 0 {
-		maxFileSize = vaneNativeDefaultMaxFileSize
+	size := vaneNativeDefaultMaxFileSize
+	if maxFileSize != nil {
+		size = *maxFileSize
 	}
-	if maxFileSize < 1<<20 || maxFileSize > vaneNativeMaximumFileSize {
+	if size < 1<<20 || size > vaneNativeMaximumFileSize {
 		return nil, fmt.Errorf("collector-max-file-size must be between %d and %d", 1<<20, vaneNativeMaximumFileSize)
 	}
 	maxFileAge := vaneNativeDefaultMaxFileAge
-	if maxFileAgeSeconds != 0 {
-		if maxFileAgeSeconds < 1 || maxFileAgeSeconds > vaneMaximumConfigSeconds {
+	if maxFileAgeSeconds != nil {
+		if *maxFileAgeSeconds < 1 || *maxFileAgeSeconds > vaneMaximumConfigSeconds {
 			return nil, fmt.Errorf("collector-max-file-age must be between 1 and %d", vaneMaximumConfigSeconds)
 		}
-		maxFileAge = time.Duration(maxFileAgeSeconds) * time.Second
+		maxFileAge = time.Duration(*maxFileAgeSeconds) * time.Second
 	}
 	flushInterval := vaneNativeDefaultFlush
-	if flushSeconds != 0 {
-		if flushSeconds < 1 || flushSeconds > 300 {
+	if flushSeconds != nil {
+		if *flushSeconds < 1 || *flushSeconds > 300 {
 			return nil, errors.New("collector-flush-interval must be between 1 and 300")
 		}
-		flushInterval = time.Duration(flushSeconds) * time.Second
+		flushInterval = time.Duration(*flushSeconds) * time.Second
 	}
 	return &vaneNativeCollectorSpec{
-		directory: filepath.Clean(directory), queueSize: queueSize,
-		maxFileSize: maxFileSize, maxFileAge: maxFileAge, flushInterval: flushInterval,
+		directory: filepath.Clean(directory), queueSize: queue,
+		maxFileSize: size, maxFileAge: maxFileAge, flushInterval: flushInterval,
 	}, nil
 }
 

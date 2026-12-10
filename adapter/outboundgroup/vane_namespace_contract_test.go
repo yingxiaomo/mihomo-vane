@@ -22,7 +22,7 @@ func TestVaneNamespaceNamesAndPrivacyIsolation(t *testing.T) {
 	require.Equal(t, 3, VaneLearningSchemaVersion)
 	require.Equal(t, 3, VaneDiagnosticsSchemaVersion)
 	require.Contains(t, vaneLearningStorageKey("test"), "vane-state-v1:")
-	spec, err := newVaneNativeCollectorSpec(true, "", 0, 0, 0, 0)
+	spec, err := newVaneNativeCollectorSpec(true, "", nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(home, "vane-events"), spec.directory)
 	oldKey := filepath.Join(home, previousProduct+"-native.key")

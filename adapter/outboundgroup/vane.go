@@ -36,27 +36,32 @@ const (
 )
 
 type VaneOption struct {
-	CollectEvents          bool          `group:"collect-events,omitempty"`
-	CollectorDir           string        `group:"collector-dir,omitempty"`
-	CollectorQueueSize     int           `group:"collector-queue-size,omitempty"`
-	CollectorMaxFileSize   int64         `group:"collector-max-file-size,omitempty"`
-	CollectorMaxFileAge    int           `group:"collector-max-file-age,omitempty"`
-	CollectorFlushInterval int           `group:"collector-flush-interval,omitempty"`
-	Families               []string      `group:"families,omitempty"`
-	HashRules              []string      `group:"hash-rules,omitempty"`
-	SwitchMargin           float64       `group:"switch-margin,omitempty"`
-	TargetCooldown         int           `group:"target-cooldown,omitempty"`
-	StateTTL               int           `group:"state-ttl,omitempty"`
-	MaxStates              int           `group:"max-states,omitempty"`
-	Exploration            bool          `group:"exploration,omitempty"`
-	ExplorationInterval    int           `group:"exploration-interval,omitempty"`
-	GrayFailureObservation bool          `group:"gray-failure-observation,omitempty"`
-	Reconnect              bool          `group:"reconnect,omitempty"`
-	ReconnectDomains       []string      `group:"reconnect-domains,omitempty"`
-	DemandBPS              vaneBandwidth `group:"demand-bps,omitempty"`
-	LowThroughputBPS       vaneBandwidth `group:"low-throughput-bps,omitempty"`
-	Vane                   *bool         `group:"vane,omitempty"`
-	RacingURL              string        `group:"racing-url,omitempty"`
+	CollectEvents          bool     `group:"collect-events,omitempty"`
+	CollectorDir           string   `group:"collector-dir,omitempty"`
+	CollectorQueueSize     *int     `group:"collector-queue-size,omitempty"`
+	CollectorMaxFileSize   *int64   `group:"collector-max-file-size,omitempty"`
+	CollectorMaxFileAge    *int     `group:"collector-max-file-age,omitempty"`
+	CollectorFlushInterval *int     `group:"collector-flush-interval,omitempty"`
+	Families               []string `group:"families,omitempty"`
+	HashRules              []string `group:"hash-rules,omitempty"`
+	// The numeric knobs below are pointers, not values: an explicit 0 is a
+	// meaningful setting (switch on any improvement, no cooldown, retain
+	// nothing, no demand floor, trigger off), and only an ABSENT key takes
+	// the default. A plain zero value could not tell the two apart, so 0
+	// silently became the default — the bug this fixes.
+	SwitchMargin           *float64       `group:"switch-margin,omitempty"`
+	TargetCooldown         *int           `group:"target-cooldown,omitempty"`
+	StateTTL               *int           `group:"state-ttl,omitempty"`
+	MaxStates              *int           `group:"max-states,omitempty"`
+	Exploration            bool           `group:"exploration,omitempty"`
+	ExplorationInterval    int            `group:"exploration-interval,omitempty"`
+	GrayFailureObservation bool           `group:"gray-failure-observation,omitempty"`
+	Reconnect              bool           `group:"reconnect,omitempty"`
+	ReconnectDomains       []string       `group:"reconnect-domains,omitempty"`
+	DemandBPS              *vaneBandwidth `group:"demand-bps,omitempty"`
+	LowThroughputBPS       *vaneBandwidth `group:"low-throughput-bps,omitempty"`
+	Vane                   *bool          `group:"vane,omitempty"`
+	RacingURL              string         `group:"racing-url,omitempty"`
 	// Remain collects every config key no VaneOption field consumed, so a
 	// typo'd key can be rejected at construction instead of silently
 	// running on defaults. It also catches the GroupCommonOption keys
@@ -438,9 +443,9 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 		return nil, err
 	}
 
-	switchMargin := vaneOption.SwitchMargin
-	if switchMargin == 0 {
-		switchMargin = vaneDefaultSwitchMargin
+	switchMargin := vaneDefaultSwitchMargin
+	if vaneOption.SwitchMargin != nil {
+		switchMargin = *vaneOption.SwitchMargin
 	}
 	if switchMargin < 0 || switchMargin > 10 || math.IsNaN(switchMargin) {
 		return nil, fmt.Errorf("switch-margin must be between 0 and 10")
@@ -454,9 +459,9 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 	if err != nil {
 		return nil, err
 	}
-	maxStates := vaneOption.MaxStates
-	if maxStates == 0 {
-		maxStates = vaneDefaultMaxStates
+	maxStates := vaneDefaultMaxStates
+	if vaneOption.MaxStates != nil {
+		maxStates = *vaneOption.MaxStates
 	}
 	if maxStates < 0 {
 		return nil, fmt.Errorf("max-states must not be negative")
@@ -645,17 +650,17 @@ func ReleaseVaneNativeCollectors(proxies map[string]C.Proxy) {
 	}
 }
 
-func vaneDurationOption(name string, seconds int, fallback time.Duration) (time.Duration, error) {
-	if seconds < 0 {
-		return 0, fmt.Errorf("%s must not be negative", name)
-	}
-	if seconds == 0 {
+func vaneDurationOption(name string, seconds *int, fallback time.Duration) (time.Duration, error) {
+	if seconds == nil {
 		return fallback, nil
 	}
-	if seconds > vaneMaximumConfigSeconds {
+	if *seconds < 0 {
+		return 0, fmt.Errorf("%s must not be negative", name)
+	}
+	if *seconds > vaneMaximumConfigSeconds {
 		return 0, fmt.Errorf("%s is too large", name)
 	}
-	return time.Duration(seconds) * time.Second, nil
+	return time.Duration(*seconds) * time.Second, nil
 }
 
 func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
@@ -780,7 +785,7 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 		},
 		onWindow,
 		func(observation vaneConnectionCloseObservation) {
-			a.observeChurnClose(proxy.Name(), churnMetadata, observation)
+			a.observeChurnClose(proxy.Name(), identity, churnMetadata, observation)
 			a.gray.recordClose(vaneGraySelection{
 				candidate: proxy.Name(), identity: identity, transport: vaneTransportTCP,
 				reportedAliveAtSelect: decision.reportedAliveAtSelection,
@@ -946,8 +951,16 @@ func (a *Vane) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// VaneDiagnostics builds the API payload: the atomically published counters
+// plus live Config and Runtime. The runtime half is stitched across a.mu +
+// learning.mu, flowsMu, racingRuntime.mu, churnMu and the gray lock, so it is
+// best-effort, not atomic — one read instant (now, captured before the
+// counters load) judges every expiry, and RuntimeAt records it. Counters are
+// as of UpdatedAt; Config and Runtime are as of RuntimeAt.
 func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
+	now := a.clock.Now()
 	snapshot := a.diagnostics.snapshot()
+	snapshot.Runtime.RuntimeAt = now
 	racingURL := ""
 	if a.racing.url != nil {
 		racingURL = a.racing.url.String()
@@ -981,7 +994,6 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 		RacingBudgetBytesHour:         a.racing.budgetBytesHour,
 	}
 
-	now := a.clock.Now()
 	a.mu.Lock()
 	// Reload generations share canonical node profiles and cooldowns.
 	a.learning.mu.Lock()

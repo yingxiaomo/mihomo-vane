@@ -24,6 +24,10 @@ type vaneChurnKey struct {
 	target    string
 	port      uint16
 	candidate string
+	// identity distinguishes backends behind one display name: a provider
+	// rebinding "alpha" to a new backend must not inherit the old backend's
+	// churn streak. The gray-failure series key already reads it this way.
+	identity string
 }
 
 type vaneChurnState struct {
@@ -60,7 +64,7 @@ func vaneChurnDNSBootstrap(target string, port uint16) bool {
 	return false
 }
 
-func (a *Vane) observeChurnClose(candidate string, metadata *C.Metadata, observation vaneConnectionCloseObservation) {
+func (a *Vane) observeChurnClose(candidate, identity string, metadata *C.Metadata, observation vaneConnectionCloseObservation) {
 	if a == nil || a.diagnostics == nil {
 		return
 	}
@@ -83,7 +87,7 @@ func (a *Vane) observeChurnClose(candidate string, metadata *C.Metadata, observa
 	}
 
 	now := a.clock.Now()
-	key := vaneChurnKey{target: target, port: port, candidate: candidate}
+	key := vaneChurnKey{target: target, port: port, candidate: candidate, identity: identity}
 	// A data-carrying settlement is positive evidence for this exact pair and
 	// resets prior tiny-close suspicion regardless of wrapper age or whether a
 	// client payload write was visible. Check it before candidate-only gates.
@@ -187,7 +191,10 @@ func churnStateOlder(leftKey vaneChurnKey, left *vaneChurnState, rightKey vaneCh
 	if leftKey.port != rightKey.port {
 		return leftKey.port < rightKey.port
 	}
-	return leftKey.candidate < rightKey.candidate
+	if leftKey.candidate != rightKey.candidate {
+		return leftKey.candidate < rightKey.candidate
+	}
+	return leftKey.identity < rightKey.identity
 }
 
 func (a *Vane) activeChurnStates(now time.Time) int {

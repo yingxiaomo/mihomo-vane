@@ -347,7 +347,19 @@ func (a *Vane) recordLoss(flow *vaneFlow, observation vaneConnectionCloseObserva
 	state.feedLoss(observation.LossRate, now)
 	a.targetFailures[failureKey] = state
 	a.pruneTargetStateLocked(now)
-	a.learning.pushTarget(a.targetSnapshot(flow, state), now)
+	// RELOAD-FENCE: the push below writes the shared learning store the
+	// reload successor seeds from, so it needs the learning lock and a live
+	// group — a retired group's late close observation must not pollute the
+	// successor. The fence check and the write share this lock acquisition,
+	// so the generation bump (which takes the same lock) cannot slip
+	// between them. The group-local targetFailures update above is
+	// unaffected: it is this group's own record, not shared state.
+	snapshot := a.targetSnapshot(flow, state)
+	a.learning.mu.Lock()
+	if a.sharedStateWritableLocked() {
+		a.learning.pushTargetLocked(snapshot, now)
+	}
+	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	a.diagnostics.record(vaneDiagnosticRecord{
 		kind: "loss-sample", target: flow.target, bucket: flow.targetKey.target,
@@ -424,7 +436,14 @@ func (a *Vane) recordStall(flow *vaneFlow, observation vaneConnectionCloseObserv
 	state.lastObservedAt = now
 	a.targetFailures[failureKey] = state
 	a.pruneTargetStateLocked(now)
-	a.learning.pushTarget(a.targetSnapshot(flow, state), now)
+	// RELOAD-FENCE: same as recordLoss — the shared-store push is fenced
+	// under the learning lock; the group-local update above is not.
+	snapshot := a.targetSnapshot(flow, state)
+	a.learning.mu.Lock()
+	if a.sharedStateWritableLocked() {
+		a.learning.pushTargetLocked(snapshot, now)
+	}
+	a.learning.mu.Unlock()
 	a.mu.Unlock()
 	a.diagnostics.record(vaneDiagnosticRecord{
 		kind: "stall-attempt", target: flow.target, bucket: flow.targetKey.target,

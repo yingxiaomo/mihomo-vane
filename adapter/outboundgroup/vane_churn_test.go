@@ -39,6 +39,7 @@ func TestVaneChurnTargetAndOrderingEdges(t *testing.T) {
 	require.True(t, churnStateOlder(vaneChurnKey{target: "a"}, older, vaneChurnKey{target: "b"}, older))
 	require.True(t, churnStateOlder(vaneChurnKey{target: "a", port: 1}, older, vaneChurnKey{target: "a", port: 2}, older))
 	require.True(t, churnStateOlder(vaneChurnKey{target: "a", port: 1, candidate: "a"}, older, vaneChurnKey{target: "a", port: 1, candidate: "b"}, older))
+	require.True(t, churnStateOlder(vaneChurnKey{target: "a", port: 1, candidate: "a", identity: "a"}, older, vaneChurnKey{target: "a", port: 1, candidate: "a", identity: "b"}, older))
 }
 
 func TestVaneChurnShadowDetectsOnlyRepeatedExactPair(t *testing.T) {
@@ -52,14 +53,14 @@ func TestVaneChurnShadowDetectsOnlyRepeatedExactPair(t *testing.T) {
 	}
 
 	for i := 0; i < vaneChurnLimit-1; i++ {
-		group.observeChurnClose("alpha", metadata, observation)
+		group.observeChurnClose("alpha", "test:alpha", metadata, observation)
 		clock.Advance(time.Second)
 	}
 	snapshot := group.VaneDiagnostics()
 	require.Equal(t, uint64(vaneChurnLimit-1), snapshot.Counters.ChurnCandidates)
 	require.Zero(t, snapshot.Counters.ChurnSuspected)
 
-	group.observeChurnClose("alpha", metadata, observation)
+	group.observeChurnClose("alpha", "test:alpha", metadata, observation)
 	snapshot = group.VaneDiagnostics()
 	require.Equal(t, uint64(vaneChurnLimit), snapshot.Counters.ChurnCandidates)
 	require.Equal(t, uint64(1), snapshot.Counters.ChurnSuspected)
@@ -80,11 +81,11 @@ func TestVaneChurnShadowDataResetAndPartitions(t *testing.T) {
 	data := vaneConnectionCloseObservation{TotalReadBytes: vaneChurnMaxDownloadBytes, Age: vaneChurnMaxLifetime + time.Second}
 
 	for i := 0; i < vaneChurnLimit-1; i++ {
-		group.observeChurnClose("alpha", base, tiny)
+		group.observeChurnClose("alpha", "test:alpha", base, tiny)
 	}
-	group.observeChurnClose("alpha", base, data)
+	group.observeChurnClose("alpha", "test:alpha", base, data)
 	for i := 0; i < vaneChurnLimit-1; i++ {
-		group.observeChurnClose("alpha", base, tiny)
+		group.observeChurnClose("alpha", "test:alpha", base, tiny)
 	}
 	require.Zero(t, group.VaneDiagnostics().Counters.ChurnSuspected)
 	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.ChurnResets)
@@ -98,7 +99,7 @@ func TestVaneChurnShadowDataResetAndPartitions(t *testing.T) {
 		{candidate: "alpha", metadata: &C.Metadata{Host: "api.example.com", DstPort: 8443, NetWork: C.TCP}},
 	}
 	for _, variant := range variants {
-		group.observeChurnClose(variant.candidate, variant.metadata, tiny)
+		group.observeChurnClose(variant.candidate, "test:"+variant.candidate, variant.metadata, tiny)
 	}
 	require.Zero(t, group.VaneDiagnostics().Counters.ChurnSuspected)
 }
@@ -125,7 +126,7 @@ func TestVaneChurnShadowSuppressionsAndWindow(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			group.observeChurnClose("alpha", test.metadata, test.observation)
+			group.observeChurnClose("alpha", "test:alpha", test.metadata, test.observation)
 		})
 	}
 	snapshot := group.VaneDiagnostics()
@@ -136,10 +137,10 @@ func TestVaneChurnShadowSuppressionsAndWindow(t *testing.T) {
 
 	tiny := vaneConnectionCloseObservation{WrotePayload: true, Age: time.Second}
 	for i := 0; i < vaneChurnLimit-1; i++ {
-		group.observeChurnClose("alpha", valid, tiny)
+		group.observeChurnClose("alpha", "test:alpha", valid, tiny)
 	}
 	clock.Advance(vaneChurnWindow)
-	group.observeChurnClose("alpha", valid, tiny)
+	group.observeChurnClose("alpha", "test:alpha", valid, tiny)
 	require.Zero(t, group.VaneDiagnostics().Counters.ChurnSuspected)
 }
 
@@ -153,7 +154,7 @@ func TestVaneChurnShadowStateIsBoundedAndConcurrent(t *testing.T) {
 		wait.Add(1)
 		go func(port int) {
 			defer wait.Done()
-			group.observeChurnClose("alpha", &C.Metadata{Host: "api.example.com", DstPort: uint16(port + 1), NetWork: C.TCP}, tiny)
+			group.observeChurnClose("alpha", "test:alpha", &C.Metadata{Host: "api.example.com", DstPort: uint16(port + 1), NetWork: C.TCP}, tiny)
 		}(i)
 	}
 	wait.Wait()

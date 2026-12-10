@@ -742,7 +742,7 @@ func TestVaneFlowFixedPolicyBoundaries(t *testing.T) {
 	rules, err := parseVaneFamilyRules([]string{"DOMAIN-SUFFIX,googlevideo.com"})
 	require.NoError(t, err)
 	group.rules = rules
-	group.flow, err = newVaneFlowConfig(VaneOption{Reconnect: true, DemandBPS: 5_000_000})
+	group.flow, err = newVaneFlowConfig(VaneOption{Reconnect: true, DemandBPS: vanePtr(vaneBandwidth(5_000_000))})
 	require.NoError(t, err)
 	flow := vaneFlow{group: group}
 	require.Equal(t, float64(5_000_000), flow.raceRequest(vaneThroughputObservation{BitsPerSecond: 2_000_000}, 3).requiredBPS)
@@ -765,7 +765,7 @@ func TestVaneFlowConfigValidation(t *testing.T) {
 	fallback := newVaneTestProxy("fallback", true, false)
 	group, err := NewVane(GroupCommonOption{Name: "vane"}, VaneOption{
 		Reconnect:        true,
-		DemandBPS:        2_000_000,
+		DemandBPS:        vanePtr(vaneBandwidth(2_000_000)),
 		ReconnectDomains: []string{"GoogleVideo.Com."},
 	}, fallback, nil)
 	require.NoError(t, err)
@@ -786,8 +786,8 @@ func TestVaneFlowConfigValidation(t *testing.T) {
 	require.Equal(t, vaneDefaultBudgetWindow, group.flow.budgetWindow)
 
 	invalid := []VaneOption{
-		{DemandBPS: vaneBandwidth(-1)},
-		{DemandBPS: vaneBandwidth(vaneMaximumThroughputBPS + 1)},
+		{DemandBPS: vanePtr(vaneBandwidth(-1))},
+		{DemandBPS: vanePtr(vaneBandwidth(vaneMaximumThroughputBPS + 1))},
 		{ReconnectDomains: []string{".."}},
 		{ReconnectDomains: []string{".googlevideo.com"}},
 		{ReconnectDomains: []string{"rr..googlevideo.com"}},
@@ -811,7 +811,7 @@ func TestVaneDemandBPSSetsDemand(t *testing.T) {
 		return group
 	}
 
-	require.Equal(t, float64(8_000_000), newGroup(VaneOption{DemandBPS: 8_000_000}).flow.demandBPS,
+	require.Equal(t, float64(8_000_000), newGroup(VaneOption{DemandBPS: vanePtr(vaneBandwidth(8_000_000))}).flow.demandBPS,
 		"demand-bps sets the demand")
 	require.Equal(t, float64(1_000_000), newGroup(VaneOption{}).flow.demandBPS,
 		"the default demand is unchanged")
@@ -1071,7 +1071,7 @@ func TestVaneLowThroughputBPSRange(t *testing.T) {
 	fallback := newVaneTestProxy("fallback", true, false)
 	_, err := NewVane(GroupCommonOption{Name: "vane"}, VaneOption{
 		Reconnect:        true,
-		LowThroughputBPS: vaneBandwidth(vaneMaximumThroughputBPS + 1),
+		LowThroughputBPS: vanePtr(vaneBandwidth(vaneMaximumThroughputBPS + 1)),
 	}, fallback, nil)
 	require.ErrorContains(t, err, "low-throughput-bps must be between 0 and")
 }

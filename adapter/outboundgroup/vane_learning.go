@@ -97,9 +97,13 @@ type vanePersistedNode struct {
 	// C batch: node profile counters. Durable because a restart must not throw
 	// away weeks of evidence, but each group carries its own ObservedAt so the
 	// restore can drop stale counters (see vaneProfileAgeReset).
-	SuccessCount    uint64    `json:"successCount,omitempty"`
-	FailureCount    uint64    `json:"failureCount,omitempty"`
-	CountersAt      time.Time `json:"countersAt,omitempty"`
+	SuccessCount uint64    `json:"successCount,omitempty"`
+	FailureCount uint64    `json:"failureCount,omitempty"`
+	CountersAt   time.Time `json:"countersAt,omitempty"`
+	// SWITCH-SCORE: the switch-away debt is reputation, not coordination
+	// state — good service erodes it one step at a time, and a restart
+	// must not erase it, or a chronic offender comes back clean.
+	SwitchAway      int       `json:"switchAway,omitempty"`
 	MaxDownloadRate float64   `json:"maxDownloadRate,omitempty"`
 	MaxRateAt       time.Time `json:"maxRateAt,omitempty"`
 	TotalDuration   int64     `json:"totalDurationMs,omitempty"`
@@ -620,6 +624,15 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 	}
 	if fresh(node.CountersAt) {
 		state.successCount, state.failureCount, state.countersAt = node.SuccessCount, node.FailureCount, node.CountersAt
+		// SWITCH-SCORE: the debt is restored with the counters it was
+		// earned against, so a stale debt cannot outlive its evidence.
+		// A negative debt is out of domain (the store never writes one):
+		// the node is flagged invalid and the debt is dropped, not kept.
+		if node.SwitchAway < 0 {
+			invalid = true
+		} else {
+			state.switchAway = node.SwitchAway
+		}
 	}
 	if fresh(node.MaxRateAt) {
 		switch {
@@ -761,16 +774,30 @@ func persistVaneMetrics(metrics vaneMetrics, now time.Time) vanePersistedMetrics
 // ever reaching back for a.mu. Over the cap the oldest entries evict first
 // (lastObservedAt ascending, key text breaking ties), matching the snapshot
 // ordering.
+//
+// A caller that must fence the write against a reload (the generation bump
+// runs under this same lock) uses pushTargetLocked with the lock already
+// held, so the fence check and the write are atomic against the bump.
 func (s *vaneLearningState) pushTarget(target vanePersistedTarget, now time.Time) {
 	if s == nil || target.TargetScope == "" || target.Candidate == "" || target.Identity == "" {
 		return
 	}
-	transport, transportOK := parseVaneTransport(target.Transport)
-	if !transportOK {
+	if _, transportOK := parseVaneTransport(target.Transport); !transportOK {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pushTargetLocked(target, now)
+}
+
+// pushTargetLocked is pushTarget with the learning lock already held: the
+// caller checked the reload fence under this same lock, so the generation
+// cannot have been bumped between the check and the write.
+func (s *vaneLearningState) pushTargetLocked(target vanePersistedTarget, now time.Time) {
+	transport, transportOK := parseVaneTransport(target.Transport)
+	if !transportOK {
+		return
+	}
 	s.targets[vaneLearningTargetKey(transport, target.TargetScope, target.Port, target.Candidate, target.Identity)] = target
 	for len(s.targets) > vaneLearningTargetLimit {
 		oldestKey, oldestAt := "", time.Time{}
@@ -862,8 +889,11 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 		return candidates[i].key < candidates[j].key
 	})
 	nodeLimit := s.maxStates
-	if nodeLimit <= 0 {
-		nodeLimit = vaneDefaultMaxStates
+	// max-states 0 means "retain nothing": the snapshot keeps no nodes.
+	// Only a negative limit (which construction rejects, but a direct
+	// learning state can still carry) is clamped to 0.
+	if nodeLimit < 0 {
+		nodeLimit = 0
 	}
 	if len(candidates) > nodeLimit {
 		candidates = candidates[:nodeLimit]
@@ -882,6 +912,7 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 			SuccessCount:    state.successCount,
 			FailureCount:    state.failureCount,
 			CountersAt:      state.countersAt,
+			SwitchAway:      state.switchAway,
 			MaxDownloadRate: state.maxDownloadRate,
 			MaxRateAt:       state.maxRateAt,
 			TotalDuration:   int64(state.totalDuration / time.Millisecond),
