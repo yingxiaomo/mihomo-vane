@@ -362,10 +362,14 @@ func TestVaneRacingProbePartialReadIsLowerBound(t *testing.T) {
 	defer zeroCancel()
 	result = probeVaneCapabilityWithTLSConfig(zeroCtx, proxy, parse("/stall-before-bytes"), 4<<20, &tls.Config{RootCAs: pool})
 	require.False(t, result.valid, "no bytes means nothing was measured")
-	// Which phase the budget interrupts depends on the runner: a slow host can
-	// still be handshaking. The contract is "zero bytes is not a measurement",
-	// not a specific phase.
-	require.Contains(t, []string{"read-timeout", "header-timeout", "tls-timeout", "canceled"}, result.reason)
+	// Which phase gives up depends on the runner: a slow host can still be
+	// handshaking, and a heavily loaded one can fail the loopback dial outright
+	// before the TLS layer even starts. The contract is "zero bytes is not a
+	// measurement", not a specific phase, so every zero-byte failure mode is
+	// accepted and the byte count below is what actually pins the contract.
+	require.Contains(t,
+		[]string{"read-timeout", "header-timeout", "tls-timeout", "write-timeout", "dial-timeout", "canceled", "dial-error"},
+		result.reason)
 	require.Zero(t, result.bytes)
 
 	result = probeVaneCapabilityWithTLSConfig(t.Context(), proxy, parse("/short-flush"), 4<<20, &tls.Config{RootCAs: pool})

@@ -509,7 +509,12 @@ func testTLSMirrorRoundTrip(t *testing.T, cfg Config, firstWriteDelayAtLeast tim
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = serverLn.Close() })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// Bound the whole round trip. Both the carrier TLS handshake inside Dial and the
+	// eight read/write rounds below block forever when the peer stalls, so an
+	// unlucky runner turns a broken test into a ten minute `go test` timeout
+	// instead of a failure that names the step it hung on.
+	const roundTripBudget = 30 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), roundTripBudget)
 	t.Cleanup(cancel)
 
 	serverDone := make(chan error, 1)
@@ -519,6 +524,7 @@ func testTLSMirrorRoundTrip(t *testing.T, cfg Config, firstWriteDelayAtLeast tim
 			serverDone <- err
 			return
 		}
+		_ = carrier.SetDeadline(time.Now().Add(roundTripBudget))
 		dialer := net.Dialer{}
 		forward, err := dialer.DialContext(ctx, "tcp", forwardAddr)
 		if err != nil {
@@ -530,6 +536,7 @@ func testTLSMirrorRoundTrip(t *testing.T, cfg Config, firstWriteDelayAtLeast tim
 			serverDone <- err
 			return
 		}
+		_ = conn.SetDeadline(time.Now().Add(roundTripBudget))
 		for i := 0; i < 8; i++ {
 			size := 4 + i*8192
 			buf := make([]byte, size)
@@ -559,6 +566,7 @@ func testTLSMirrorRoundTrip(t *testing.T, cfg Config, firstWriteDelayAtLeast tim
 		SkipCertVerify: true,
 	})
 	require.NoError(t, err)
+	_ = client.SetDeadline(time.Now().Add(roundTripBudget))
 	for i := 0; i < 8; i++ {
 		size := 4 + i*8192
 		start := time.Now()
