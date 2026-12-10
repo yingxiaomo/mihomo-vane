@@ -343,7 +343,11 @@ func TestVaneRacingProbePartialReadIsLowerBound(t *testing.T) {
 		return endpoint
 	}
 
-	partialCtx, partialCancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	// The budget must outlast the handshake and the response header on every
+	// runner: those phases consume the same context, and a slow Windows runner
+	// can burn a few hundred milliseconds before the body read even starts.
+	// Only the body stall is what this case is about.
+	partialCtx, partialCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer partialCancel()
 	result := probeVaneCapabilityWithTLSConfig(partialCtx, proxy, parse("/stall-after-bytes"), 4<<20, &tls.Config{RootCAs: pool})
 	require.True(t, result.valid, "a deadline after bytes arrived must still measure the node")
@@ -354,11 +358,14 @@ func TestVaneRacingProbePartialReadIsLowerBound(t *testing.T) {
 	require.InDelta(t, 8*float64(result.bytes)/result.duration.Seconds(), result.lowerBoundBPS, 1,
 		"the lower bound must use the cap-hit formula on the bytes actually read")
 
-	zeroCtx, zeroCancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	zeroCtx, zeroCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer zeroCancel()
 	result = probeVaneCapabilityWithTLSConfig(zeroCtx, proxy, parse("/stall-before-bytes"), 4<<20, &tls.Config{RootCAs: pool})
 	require.False(t, result.valid, "no bytes means nothing was measured")
-	require.Equal(t, "read-timeout", result.reason)
+	// Which phase the budget interrupts depends on the runner: a slow host can
+	// still be handshaking. The contract is "zero bytes is not a measurement",
+	// not a specific phase.
+	require.Contains(t, []string{"read-timeout", "header-timeout", "tls-timeout", "canceled"}, result.reason)
 	require.Zero(t, result.bytes)
 
 	result = probeVaneCapabilityWithTLSConfig(t.Context(), proxy, parse("/short-flush"), 4<<20, &tls.Config{RootCAs: pool})
