@@ -121,9 +121,10 @@ func (a *Vane) proxyForNode(name string) C.Proxy {
 // flow's own target, and whether that was verified. Without a checker there is
 // nothing to verify with: the silence is judged on its own, as before.
 //
-// The handshake runs on the watchdog tick, so it delays the other flows of the
-// same tick by its duration. That is bounded twice: a verdict is reused for
-// its trust window, and at most vaneLivenessPerTick checks run per tick.
+// The handshake runs on a watchdog pool worker, concurrently with the other
+// flows' checks, so one slow node no longer stalls the tick for everyone
+// else. That is bounded twice: a verdict is reused for its trust window, and
+// at most vaneLivenessPerTick checks run per tick.
 func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if a.racing.liveness == nil || f.target == "" {
 		return true, false
@@ -138,10 +139,10 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if cached && !state.at.IsZero() && now.Sub(state.at) < state.trust {
 		return !state.ok, true
 	}
-	if a.livenessThisTick >= vaneLivenessPerTick {
+	if a.livenessThisTick.Load() >= vaneLivenessPerTick {
 		return false, false
 	}
-	a.livenessThisTick++
+	a.livenessThisTick.Add(1)
 	proxy := a.proxyForNode(f.candidate)
 	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 	defer cancel()

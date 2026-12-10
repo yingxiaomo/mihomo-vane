@@ -67,6 +67,50 @@ func TestVaneTargetCapControlProbeOnlyPicksBeta(t *testing.T) {
 		"with no settlement record the fresh probe must rank beta first")
 }
 
+// FRESHNESS-DEMOTED (#231): a probe that real traffic demoted is no probe
+// evidence at all, so it must not veto the older per-target cap record the
+// way a fresh healthy probe does. Same setup as the freshness test above,
+// except the 50 Mbps probe is demoted by a 400 kbps real-traffic window
+// before the pick: the 300 kbps cap from T0 must win and alpha must rank
+// first. Without the fix the demoted probe still counts as "fresher
+// evidence", the cap is dropped, and beta keeps its learned score.
+func TestVaneTargetCapDemotedProbeDoesNotVetoCap(t *testing.T) {
+	group, clock, alpha, beta, metadata := newTargetGroupForTest(t)
+	chain01ProductionValues(t, group, 2_000_000)
+
+	// Settle beta at 300 kbps at T0.
+	plan := prepareTargetHandoffForTest(t, group, metadata, beta)
+	require.Empty(t, group.commitTargetHandoff(plan))
+	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.NotNil(t, decision.handoff)
+	require.Equal(t, beta.Name(), decision.handoff.to)
+	require.True(t, group.settleTargetHandoff(decision.handoff, decision.handoff.toLease, vaneThroughputObservation{
+		BitsPerSecond: 300_000,
+		TotalBytes:    4 * 1024 * 1024,
+		Age:           20 * time.Second,
+	}))
+
+	// Four minutes later the racing probe re-measures beta at 50 Mbps —
+	// then real traffic comes in at 400 kbps, far below the probe claim,
+	// and demotes the probe. The demotion keeps the probe's observedAt, so
+	// a freshness comparison that ignores the demoted flag still reads it
+	// as newer than the T0 cap.
+	clock.Advance(4 * time.Minute)
+	group.mu.Lock()
+	betaLease := group.memberLeaseLocked(beta.Name(), beta.identity)
+	group.mu.Unlock()
+	seedChain01Capability(t, group, betaLease, 50_000_000, clock.Now())
+	group.demoteProbeCapabilityLease(betaLease, 400_000, clock.Now())
+
+	// Step past the no-gain rest; the cap record (T0) is the only live
+	// evidence left, so it must drag beta below alpha.
+	clock.Advance(time.Minute + time.Second)
+	picked := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.NotNil(t, picked.proxy)
+	require.Equal(t, alpha.Name(), picked.proxy.Name(),
+		"a demoted probe must not veto the older per-target cap record")
+}
+
 // FRESHNESS: a cap record older than the node's latest probe must not
 // overwrite that probe — 10 seconds of fresh probe evidence (50 Mbps, capHit
 // lower bound) outweighs a settlement from four minutes ago (300 kbps), which
