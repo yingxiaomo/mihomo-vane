@@ -25,9 +25,9 @@ func TestVaneLogDedupeMapResets(t *testing.T) {
 		})
 		clock.Advance(time.Millisecond)
 	}
-	diagnostics.mu.Lock()
+	diagnostics.writeMu.Lock()
 	size := len(diagnostics.logDedupe)
-	diagnostics.mu.Unlock()
+	diagnostics.writeMu.Unlock()
 	require.LessOrEqual(t, size, 512)
 
 	var nilDiagnostics *vaneDiagnostics

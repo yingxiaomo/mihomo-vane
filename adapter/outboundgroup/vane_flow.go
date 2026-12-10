@@ -1592,7 +1592,7 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 	})
 	if !scheduled {
 		f.clearRaceToken(token)
-		if !suppressionRecorded && reason != "race-in-flight" && reason != "no-winner-cooldown" {
+		if !suppressionRecorded && reason != "race-in-flight" && reason != "race-concurrency-cap" && reason != "no-winner-cooldown" {
 			f.recordReconnectSuppressed(reason, sample, lowWindows)
 		}
 	}

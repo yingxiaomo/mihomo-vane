@@ -36,7 +36,13 @@ const (
 	// still running one window later is slower or stuck in its handshake.
 	vaneRacingCompareWait = vaneRacingProbeDuration
 	// Allow dial/TLS setup and the bounded download to finish within one probe.
-	vaneRacingProbeTimeout       = 8 * time.Second
+	vaneRacingProbeTimeout = 8 * time.Second
+	// vaneRacingMaxConcurrentRaces bounds how many races may run at once
+	// across all targets. Per-target dedup (inFlightTargets) stops one target
+	// racing twice; this cap stops independent targets from burning the probe
+	// budget together. The old global inFlight bool did both jobs with one
+	// flag and serialized every target behind a single race.
+	vaneRacingMaxConcurrentRaces = 3
 	vaneRacingMaxChallengers     = 2
 	vaneRacingCapabilityTTL      = 10 * time.Minute
 	vaneRacingProbeCursorTTL     = 10 * time.Minute // idle expiry, not a per-candidate failure ban
@@ -209,19 +215,28 @@ type vaneRaceProbeCursor struct {
 }
 
 type vaneRacingRuntime struct {
-	mu            sync.Mutex
-	ctx           context.Context
-	cancel        context.CancelFunc
-	inFlight      bool
-	nextTaskID    uint64
-	activeTasks   map[uint64]context.CancelFunc
-	capabilities  map[vaneMemberLease]vaneCapabilityRecord
-	noWinnerUntil map[vaneTargetKey]time.Time
-	probeCursors  map[vaneTargetKey]vaneRaceProbeCursor
-	liveness      map[vaneLivenessKey]vaneLivenessState
-	budget        vaneRacingBudget
-	budgetResets  int64
-	closed        bool
+	mu     sync.Mutex
+	ctx    context.Context
+	cancel context.CancelFunc
+	// inFlightTargets tracks the targets with a race currently running, by the
+	// task ID that owns the slot. Per-target dedup: the same target cannot
+	// race twice at once. This replaces the old single inFlight bool, which
+	// conflated dedup with bounding total probe usage and serialized every
+	// target behind one race. Total concurrency is bounded separately by
+	// vaneRacingMaxConcurrentRaces, so independent targets race independently
+	// while probe resources stay capped. A slot and its task are always
+	// created and released together under racingRuntime.mu (schedule and
+	// finishRaceTask), so a slot can never outlive its race.
+	inFlightTargets map[vaneTargetKey]uint64
+	nextTaskID      uint64
+	activeTasks     map[uint64]context.CancelFunc
+	capabilities    map[vaneMemberLease]vaneCapabilityRecord
+	noWinnerUntil   map[vaneTargetKey]time.Time
+	probeCursors    map[vaneTargetKey]vaneRaceProbeCursor
+	liveness        map[vaneLivenessKey]vaneLivenessState
+	budget          vaneRacingBudget
+	budgetResets    int64
+	closed          bool
 }
 
 func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
@@ -253,13 +268,14 @@ func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 func newVaneRacingRuntime() vaneRacingRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	return vaneRacingRuntime{
-		ctx:           ctx,
-		cancel:        cancel,
-		activeTasks:   make(map[uint64]context.CancelFunc),
-		capabilities:  make(map[vaneMemberLease]vaneCapabilityRecord),
-		noWinnerUntil: make(map[vaneTargetKey]time.Time),
-		probeCursors:  make(map[vaneTargetKey]vaneRaceProbeCursor),
-		liveness:      make(map[vaneLivenessKey]vaneLivenessState),
+		ctx:             ctx,
+		cancel:          cancel,
+		inFlightTargets: make(map[vaneTargetKey]uint64),
+		activeTasks:     make(map[uint64]context.CancelFunc),
+		capabilities:    make(map[vaneMemberLease]vaneCapabilityRecord),
+		noWinnerUntil:   make(map[vaneTargetKey]time.Time),
+		probeCursors:    make(map[vaneTargetKey]vaneRaceProbeCursor),
+		liveness:        make(map[vaneLivenessKey]vaneLivenessState),
 	}
 }
 
@@ -316,18 +332,25 @@ func (a *Vane) scheduleReconnectRace(request vaneRaceRequest, callback func(vane
 		a.racingRuntime.mu.Unlock()
 		return false, "group-closed"
 	}
-	if a.racingRuntime.inFlight {
+	a.pruneRaceStateLocked(now)
+	// Per-target dedup: this target already has a race running.
+	if _, ok := a.racingRuntime.inFlightTargets[request.targetKey]; ok {
 		a.racingRuntime.mu.Unlock()
 		return false, "race-in-flight"
 	}
-	a.pruneRaceStateLocked(now)
+	// Resource bound: independent targets race independently, but total
+	// concurrent races stay capped so probes cannot burn the budget together.
+	if len(a.racingRuntime.inFlightTargets) >= vaneRacingMaxConcurrentRaces {
+		a.racingRuntime.mu.Unlock()
+		return false, "race-concurrency-cap"
+	}
 	if until := a.racingRuntime.noWinnerUntil[request.targetKey]; until.After(now) {
 		a.racingRuntime.mu.Unlock()
 		return false, "no-winner-cooldown"
 	}
-	a.racingRuntime.inFlight = true
 	a.racingRuntime.nextTaskID++
 	taskID := a.racingRuntime.nextTaskID
+	a.racingRuntime.inFlightTargets[request.targetKey] = taskID
 	ctx, cancel := context.WithCancel(a.racingRuntime.ctx)
 	a.racingRuntime.activeTasks[taskID] = cancel
 	a.racingRuntime.mu.Unlock()
@@ -352,7 +375,12 @@ func (a *Vane) finishRaceTask(taskID uint64, request vaneRaceRequest, noWinner, 
 	now := a.clock.Now()
 	a.racingRuntime.mu.Lock()
 	delete(a.racingRuntime.activeTasks, taskID)
-	a.racingRuntime.inFlight = false
+	// Only the owning task releases the target's slot: a newer race for the
+	// same target cannot exist while this one holds it, but the check keeps a
+	// stale finish from freeing a slot it does not own.
+	if owner, ok := a.racingRuntime.inFlightTargets[request.targetKey]; ok && owner == taskID {
+		delete(a.racingRuntime.inFlightTargets, request.targetKey)
+	}
 	// A stale race says nothing about the current candidates, so it must not
 	// suppress the next race for this target.
 	if noWinner && !stale && !a.racingRuntime.closed {

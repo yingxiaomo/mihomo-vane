@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/log"
@@ -211,11 +212,18 @@ type vaneHandoffToken struct {
 }
 
 type vaneDiagnostics struct {
-	// RWMutex: record() takes the write lock, snapshot() the read lock, so
-	// concurrent diagnostics reads no longer serialize against each other.
-	mu           sync.RWMutex
-	clock        vaneClock
-	snapshotData VaneDiagnosticsSnapshot
+	// published holds the current immutable diagnostics snapshot. Writers
+	// publish a new version on every record (copy-on-write with structural
+	// sharing: only the map a record touches is cloned, the rest is shared).
+	// A published version is never mutated after publication, so snapshot()
+	// loads it atomically with no lock and no deep clone, and event recording
+	// never blocks on a reader. This replaces the old single RWMutex over one
+	// mutable snapshot, where a deep clone under RLock stalled every event
+	// write for the whole copy.
+	published atomic.Pointer[VaneDiagnosticsSnapshot]
+	// writeMu serializes writers only. It never blocks a snapshot() reader.
+	writeMu sync.Mutex
+	clock   vaneClock
 	// nextBaselineTokenID allocates IDs for baseline reconnect tokens. It
 	// lives far away from the race task ID space (nextTaskID counts up from
 	// 1) so a stale race settlement can never present an ID that matches a
@@ -334,7 +342,7 @@ func (d *vaneDiagnostics) emitLocked(record vaneDiagnosticRecord, now time.Time)
 		d.logDedupe = make(map[string]time.Time)
 	}
 	d.logDedupe[key] = now
-	// Return the line; the caller logs it AFTER releasing d.mu so log I/O never
+	// Return the line; the caller logs it AFTER releasing writeMu so log I/O never
 	// blocks the event-recording path that every flow touches.
 	return vaneLogLine(record)
 }
@@ -378,30 +386,45 @@ func newVaneDiagnostics(group string, clock vaneClock) *vaneDiagnostics {
 		clock = vaneSystemClock{}
 	}
 	now := clock.Now().UTC()
-	return &vaneDiagnostics{
+	diagnostics := &vaneDiagnostics{
 		clock: clock,
-		snapshotData: VaneDiagnosticsSnapshot{
-			SchemaVersion:     VaneDiagnosticsSchemaVersion,
-			Group:             group,
-			Since:             now,
-			UpdatedAt:         now,
-			Suppressions:      make(map[string]uint64),
-			Rejections:        make(map[string]uint64),
-			ChurnSuppressions: make(map[string]uint64),
-			GrayFailure: VaneDiagnosticGrayFailure{
-				Exclusions: newVaneGrayExclusions(),
-			},
-		},
 	}
+	diagnostics.published.Store(&VaneDiagnosticsSnapshot{
+		SchemaVersion:     VaneDiagnosticsSchemaVersion,
+		Group:             group,
+		Since:             now,
+		UpdatedAt:         now,
+		Suppressions:      make(map[string]uint64),
+		Rejections:        make(map[string]uint64),
+		ChurnSuppressions: make(map[string]uint64),
+		GrayFailure: VaneDiagnosticGrayFailure{
+			Exclusions: newVaneGrayExclusions(),
+		},
+	})
+	return diagnostics
+}
+
+// publishNextLocked is the single writer path and must be called with writeMu
+// held: clone the published version (the struct copy shares every map the
+// record does not touch), apply the record to the clone with copy-on-write
+// per map, then publish. Readers only ever see complete immutable versions.
+func (d *vaneDiagnostics) publishNextLocked(apply func(next *VaneDiagnosticsSnapshot) string) string {
+	current := d.published.Load()
+	next := *current
+	line := apply(&next)
+	d.published.Store(&next)
+	return line
 }
 
 func (d *vaneDiagnostics) record(record vaneDiagnosticRecord) {
 	if d == nil {
 		return
 	}
-	d.mu.Lock()
-	line := d.recordLocked(record)
-	d.mu.Unlock()
+	d.writeMu.Lock()
+	line := d.publishNextLocked(func(next *VaneDiagnosticsSnapshot) string {
+		return d.recordLocked(next, record)
+	})
+	d.writeMu.Unlock()
 	vaneLogLineAtLevel(record.kind, line)
 }
 
@@ -409,7 +432,7 @@ func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *va
 	if d == nil {
 		return nil
 	}
-	d.mu.Lock()
+	d.writeMu.Lock()
 	if record.kind == "" {
 		record.kind = "reconnect-committed"
 	}
@@ -421,8 +444,10 @@ func (d *vaneDiagnostics) recordReconnectCommit(record vaneDiagnosticRecord) *va
 		d.nextBaselineTokenID++
 		record.handoffID = vaneBaselineTokenIDBase + d.nextBaselineTokenID
 	}
-	line := d.recordLocked(record)
-	d.mu.Unlock()
+	line := d.publishNextLocked(func(next *VaneDiagnosticsSnapshot) string {
+		return d.recordLocked(next, record)
+	})
+	d.writeMu.Unlock()
 	vaneLogLineAtLevel(record.kind, line)
 	return &vaneHandoffToken{
 		id:          record.handoffID,
@@ -440,7 +465,7 @@ func (d *vaneDiagnostics) recordExplorationSelection(selection vaneExplorationSe
 	if d == nil {
 		return nil
 	}
-	d.mu.Lock()
+	d.writeMu.Lock()
 	record := vaneDiagnosticRecord{
 		kind:                   "exploration-selected",
 		transport:              selection.transport.String(),
@@ -453,8 +478,10 @@ func (d *vaneDiagnostics) recordExplorationSelection(selection vaneExplorationSe
 	}
 	d.nextExplorationID++
 	record.explorationID = d.nextExplorationID
-	line := d.recordLocked(record)
-	d.mu.Unlock()
+	line := d.publishNextLocked(func(next *VaneDiagnosticsSnapshot) string {
+		return d.recordLocked(next, record)
+	})
+	d.writeMu.Unlock()
 	vaneLogLineAtLevel(record.kind, line)
 	return &vaneExplorationToken{
 		diagnostics:            d,
@@ -471,170 +498,185 @@ func (d *vaneDiagnostics) recordExplorationSelection(selection vaneExplorationSe
 
 // countProbeInvalidReasonLocked splits invalid probes by failure reason. The
 // map is created on first use because a snapshot restored from an older
-// version carries no map at all.
-func (d *vaneDiagnostics) countProbeInvalidReasonLocked(reason string) {
+// version carries no map at all. It clones the map before writing so the
+// published version it shares with is never mutated.
+func (d *vaneDiagnostics) countProbeInvalidReasonLocked(next *VaneDiagnosticsSnapshot, reason string) {
 	if reason == "" {
 		reason = "unknown"
 	}
-	if d.snapshotData.Counters.ProbeInvalidReasons == nil {
-		d.snapshotData.Counters.ProbeInvalidReasons = make(map[string]uint64)
-	}
-	d.snapshotData.Counters.ProbeInvalidReasons[reason]++
+	next.Counters.ProbeInvalidReasons = cloneVaneUint64Map(next.Counters.ProbeInvalidReasons)
+	next.Counters.ProbeInvalidReasons[reason]++
 }
 
-func (d *vaneDiagnostics) recordLocked(record vaneDiagnosticRecord) string {
+// cloneVaneUint64Map copies a reason-count map for copy-on-write: a nil map
+// becomes a fresh empty one so the caller can write into it. Every map in a
+// published snapshot is immutable, so a writer must clone before mutating.
+func cloneVaneUint64Map(source map[string]uint64) map[string]uint64 {
+	cloned := make(map[string]uint64, len(source))
+	for reason, count := range source {
+		cloned[reason] = count
+	}
+	return cloned
+}
+
+func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record vaneDiagnosticRecord) string {
 	now := d.clock.Now().UTC()
-	d.snapshotData.UpdatedAt = now
+	next.UpdatedAt = now
 
 	switch record.kind {
 	case "flow-started":
-		d.snapshotData.Counters.Flows++
+		next.Counters.Flows++
 	case "throughput-sample":
-		d.snapshotData.Counters.ThroughputSamples++
+		next.Counters.ThroughputSamples++
 		if record.low {
-			d.snapshotData.Counters.LowThroughputSamples++
+			next.Counters.LowThroughputSamples++
 			switch record.lowSignal {
 			case "loss":
-				d.snapshotData.Counters.LowWindowsByLoss++
+				next.Counters.LowWindowsByLoss++
 			case "latency":
-				d.snapshotData.Counters.LowWindowsByLatency++
+				next.Counters.LowWindowsByLatency++
 			}
 		}
 	case "buffer-credit-deferred":
-		d.snapshotData.Counters.BufferCreditDeferrals++
+		next.Counters.BufferCreditDeferrals++
 	case "latency-cap-excluded":
 		excluded := record.occurrences
 		if excluded <= 0 {
 			excluded = 1
 		}
-		d.snapshotData.Counters.LatencyCapExcluded += uint64(excluded)
+		next.Counters.LatencyCapExcluded += uint64(excluded)
 	case "pick-scored":
 		if record.throughputMissing {
-			d.snapshotData.Counters.ThroughputMissingPicks++
+			next.Counters.ThroughputMissingPicks++
 		}
 	case "reconnect-suppressed":
-		d.snapshotData.Counters.ReconnectSuppressed++
-		d.snapshotData.Suppressions[record.reason]++
+		next.Counters.ReconnectSuppressed++
+		next.Suppressions = cloneVaneUint64Map(next.Suppressions)
+		next.Suppressions[record.reason]++
 	case "reconnect-prepared":
-		d.snapshotData.Counters.ReconnectPrepared++
+		next.Counters.ReconnectPrepared++
 	case "reconnect-committed":
-		d.snapshotData.Counters.ReconnectCommitted++
+		next.Counters.ReconnectCommitted++
 	case "reconnect-rejected":
-		d.snapshotData.Counters.ReconnectRejected++
-		d.snapshotData.Rejections[record.reason]++
+		next.Counters.ReconnectRejected++
+		next.Rejections = cloneVaneUint64Map(next.Rejections)
+		next.Rejections[record.reason]++
 	case "handoff-selected":
-		d.snapshotData.Counters.HandoffSelections++
+		next.Counters.HandoffSelections++
 	case "handoff-measured":
-		d.snapshotData.Counters.HandoffMeasured++
+		next.Counters.HandoffMeasured++
 	case "handoff-dial-failed":
-		d.snapshotData.Counters.HandoffDialFailed++
+		next.Counters.HandoffDialFailed++
 	case "churn-candidate":
-		d.snapshotData.Counters.ChurnCandidates++
+		next.Counters.ChurnCandidates++
 	case "churn-suspected":
-		d.snapshotData.Counters.ChurnSuspected++
+		next.Counters.ChurnSuspected++
 	case "churn-reset":
-		d.snapshotData.Counters.ChurnResets++
+		next.Counters.ChurnResets++
 	case "churn-suppressed":
-		d.snapshotData.ChurnSuppressions[record.reason]++
+		next.ChurnSuppressions = cloneVaneUint64Map(next.ChurnSuppressions)
+		next.ChurnSuppressions[record.reason]++
 	case "exploration-selected":
-		d.snapshotData.Counters.ExplorationSelections++
+		next.Counters.ExplorationSelections++
 	case "exploration-succeeded":
-		d.snapshotData.Counters.ExplorationSucceeded++
+		next.Counters.ExplorationSucceeded++
 	case "exploration-failed":
-		d.snapshotData.Counters.ExplorationFailed++
+		next.Counters.ExplorationFailed++
 	case "exploration-neutral":
-		d.snapshotData.Counters.ExplorationNeutral++
+		next.Counters.ExplorationNeutral++
 	case "race-probe-success":
-		d.snapshotData.Counters.ProbeCount++
-		d.snapshotData.Counters.ProbeSuccess++
-		d.snapshotData.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
+		next.Counters.ProbeCount++
+		next.Counters.ProbeSuccess++
+		next.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
 	case "race-probe-invalid":
-		d.snapshotData.Counters.ProbeCount++
-		d.snapshotData.Counters.ProbeInvalid++
-		d.snapshotData.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
-		d.countProbeInvalidReasonLocked(record.reason)
+		next.Counters.ProbeCount++
+		next.Counters.ProbeInvalid++
+		next.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
+		d.countProbeInvalidReasonLocked(next, record.reason)
 	case "race-probe-canceled":
-		d.snapshotData.Counters.ProbeCount++
-		d.snapshotData.Counters.ProbeCanceled++
-		d.snapshotData.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
+		next.Counters.ProbeCount++
+		next.Counters.ProbeCanceled++
+		next.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
 	case "handoff-would-commit":
-		d.snapshotData.Counters.WouldHandoff++
+		next.Counters.WouldHandoff++
 	case "handoff-committed":
-		d.snapshotData.Counters.HandoffCommitted++
+		next.Counters.HandoffCommitted++
 	case "handoff-reconnect-selected":
-		d.snapshotData.Counters.ReconnectSelected++
+		next.Counters.ReconnectSelected++
 	case "handoff-reconnect-positive":
-		d.snapshotData.Counters.ReconnectPositive++
+		next.Counters.ReconnectPositive++
 	case "handoff-improved":
-		d.snapshotData.Counters.HandoffImproved++
+		next.Counters.HandoffImproved++
 	case "handoff-no-gain":
-		d.snapshotData.Counters.HandoffNoGain++
+		next.Counters.HandoffNoGain++
 	case "handoff-failed":
-		d.snapshotData.Counters.HandoffFailed++
+		next.Counters.HandoffFailed++
 	case "handoff-cancelled":
-		d.snapshotData.Counters.HandoffCancelled++
+		next.Counters.HandoffCancelled++
 	case "handoff-expired":
-		d.snapshotData.Counters.HandoffExpired++
+		next.Counters.HandoffExpired++
 	case "handoff-discarded":
-		d.snapshotData.Counters.HandoffDiscarded++
+		next.Counters.HandoffDiscarded++
 	case "handoff-insufficient":
-		d.snapshotData.Counters.HandoffInsufficient++
+		next.Counters.HandoffInsufficient++
 	case "stall-alive-escalated":
-		d.snapshotData.Counters.StallAliveEscalated++
+		next.Counters.StallAliveEscalated++
 	case "race-budget-denied":
-		d.snapshotData.Counters.RaceBudgetDenied++
+		next.Counters.RaceBudgetDenied++
 	case "probe-skipped-no-evidence":
-		d.snapshotData.Counters.ProbeSkippedNoEvidence++
+		next.Counters.ProbeSkippedNoEvidence++
 	case "race-no-winner":
-		d.snapshotData.Counters.RaceNoWinner++
+		next.Counters.RaceNoWinner++
 		if record.reason == "stale-generation" {
-			d.snapshotData.Counters.RaceStaleGeneration++
+			next.Counters.RaceStaleGeneration++
 		}
 	case "race-canceled":
 		if record.reason == "stale-generation" {
-			d.snapshotData.Counters.RaceStaleGeneration++
+			next.Counters.RaceStaleGeneration++
 		}
 	case "loss-sample":
-		d.snapshotData.Counters.LossSamples++
+		next.Counters.LossSamples++
 	case "loss-unsupported":
-		d.snapshotData.Counters.LossUnsupported++
+		next.Counters.LossUnsupported++
 	case "stall-attempt":
-		d.snapshotData.Counters.StallAttempts++
+		next.Counters.StallAttempts++
 	case "stall-suspected":
-		d.snapshotData.Counters.StallSuspected++
+		next.Counters.StallSuspected++
 	case "liveness-check":
-		d.snapshotData.Counters.LivenessChecks++
+		next.Counters.LivenessChecks++
 		if record.reason == "alive" {
-			d.snapshotData.Counters.LivenessAlive++
+			next.Counters.LivenessAlive++
 		} else {
-			d.snapshotData.Counters.LivenessDead++
+			next.Counters.LivenessDead++
 		}
 	case "capacity-check":
-		d.snapshotData.Counters.CapacityChecks++
+		next.Counters.CapacityChecks++
 		if record.reason == "paced" {
-			d.snapshotData.Counters.CapacityPaced++
+			next.Counters.CapacityPaced++
 		} else {
-			d.snapshotData.Counters.CapacityLimited++
+			next.Counters.CapacityLimited++
 		}
 	case "gray-attempt-succeeded":
-		d.snapshotData.GrayFailure.Counters.AttemptEligible++
-		d.snapshotData.GrayFailure.Counters.AttemptSucceeded++
+		next.GrayFailure.Counters.AttemptEligible++
+		next.GrayFailure.Counters.AttemptSucceeded++
 	case "gray-attempt-failed":
-		d.snapshotData.GrayFailure.Counters.AttemptEligible++
-		d.snapshotData.GrayFailure.Counters.AttemptFailed++
+		next.GrayFailure.Counters.AttemptEligible++
+		next.GrayFailure.Counters.AttemptFailed++
 	case "gray-close-progress":
-		d.snapshotData.GrayFailure.Counters.CloseEligible++
-		d.snapshotData.GrayFailure.Counters.CloseProgress++
+		next.GrayFailure.Counters.CloseEligible++
+		next.GrayFailure.Counters.CloseProgress++
 	case "gray-close-tiny":
-		d.snapshotData.GrayFailure.Counters.CloseEligible++
-		d.snapshotData.GrayFailure.Counters.CloseTiny++
+		next.GrayFailure.Counters.CloseEligible++
+		next.GrayFailure.Counters.CloseTiny++
 	case "gray-attempt-excluded":
 		if vaneGrayKnownExclusion("attempt", record.reason) {
-			d.snapshotData.GrayFailure.Exclusions.Attempt[record.reason]++
+			next.GrayFailure.Exclusions.Attempt = cloneVaneUint64Map(next.GrayFailure.Exclusions.Attempt)
+			next.GrayFailure.Exclusions.Attempt[record.reason]++
 		}
 	case "gray-close-excluded":
 		if vaneGrayKnownExclusion("close", record.reason) {
-			d.snapshotData.GrayFailure.Exclusions.Close[record.reason]++
+			next.GrayFailure.Exclusions.Close = cloneVaneUint64Map(next.GrayFailure.Exclusions.Close)
+			next.GrayFailure.Exclusions.Close[record.reason]++
 		}
 	}
 
@@ -648,52 +690,18 @@ func vaneDiagnosticBytes(value int64) uint64 {
 	return uint64(value)
 }
 
+// snapshot returns the current published diagnostics snapshot. It takes no
+// lock and performs no deep clone: it atomically loads the latest immutable
+// version. The returned value is a read-only view — its maps and slices are
+// shared with the published version and must not be mutated. Callers that
+// enrich it (VaneDiagnostics fills Config and Runtime) only replace whole
+// fields with fresh values, never writing into a shared map.
 func (d *vaneDiagnostics) snapshot() VaneDiagnosticsSnapshot {
 	if d == nil {
 		return VaneDiagnosticsSnapshot{}
 	}
-	d.mu.RLock()
-	snapshot := cloneVaneDiagnosticsSnapshot(d.snapshotData)
-	d.mu.RUnlock()
-	return snapshot
-}
-
-func cloneVaneDiagnosticsSnapshot(source VaneDiagnosticsSnapshot) VaneDiagnosticsSnapshot {
-	cloned := source
-	cloned.Suppressions = make(map[string]uint64, len(source.Suppressions))
-	for reason, count := range source.Suppressions {
-		cloned.Suppressions[reason] = count
+	if published := d.published.Load(); published != nil {
+		return *published
 	}
-	cloned.Rejections = make(map[string]uint64, len(source.Rejections))
-	for reason, count := range source.Rejections {
-		cloned.Rejections[reason] = count
-	}
-	cloned.ChurnSuppressions = make(map[string]uint64, len(source.ChurnSuppressions))
-	for reason, count := range source.ChurnSuppressions {
-		cloned.ChurnSuppressions[reason] = count
-	}
-	// ProbeInvalidReasons must not be shared with the live counters: the
-	// snapshot is marshalled outside the diagnostics lock, and a concurrent
-	// write to a shared map is a fatal runtime error. A nil source stays nil.
-	if source.Counters.ProbeInvalidReasons != nil {
-		cloned.Counters.ProbeInvalidReasons = make(map[string]uint64, len(source.Counters.ProbeInvalidReasons))
-		for reason, count := range source.Counters.ProbeInvalidReasons {
-			cloned.Counters.ProbeInvalidReasons[reason] = count
-		}
-	}
-	cloned.GrayFailure.Exclusions.Attempt = make(map[string]uint64, len(source.GrayFailure.Exclusions.Attempt))
-	for reason, count := range source.GrayFailure.Exclusions.Attempt {
-		cloned.GrayFailure.Exclusions.Attempt[reason] = count
-	}
-	cloned.GrayFailure.Exclusions.Close = make(map[string]uint64, len(source.GrayFailure.Exclusions.Close))
-	for reason, count := range source.GrayFailure.Exclusions.Close {
-		cloned.GrayFailure.Exclusions.Close[reason] = count
-	}
-	cloned.GrayFailure.Series = append([]VaneDiagnosticGraySeries(nil), source.GrayFailure.Series...)
-	for index := range cloned.GrayFailure.Series {
-		cloned.GrayFailure.Series[index].Reasons = append([]string(nil), source.GrayFailure.Series[index].Reasons...)
-	}
-	cloned.Config.FlowDomains = append([]string(nil), source.Config.FlowDomains...)
-	cloned.Runtime.ExplorationScopes = append([]VaneDiagnosticExplorationScope(nil), source.Runtime.ExplorationScopes...)
-	return cloned
+	return VaneDiagnosticsSnapshot{}
 }
