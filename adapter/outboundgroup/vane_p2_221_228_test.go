@@ -106,10 +106,16 @@ func TestVaneP2SteadyVoiceFlowIsNotLow(t *testing.T) {
 		clock.Advance(5 * time.Second)
 		require.Nil(t, flow.observe(vaneThroughputObservation{BitsPerSecond: 40_000, TotalBytes: 8 << 20, Age: 25 * time.Second, Delivered: true}))
 	}
+	// The collapse windows wait for the async capacity verdict: they hold
+	// pendingSignalLows until a limited verdict settles them into lowWindows.
+	// Wait for the verdict before asserting the streak, or the assertion races
+	// the goroutine (flaky on windows-latest 1.25).
+	require.Eventually(t, func() bool { return limitedCalls.Load() == 1 }, time.Second, 10*time.Millisecond, "the collapse is verified once")
+	require.Eventually(t, func() bool {
+		return countVaneEvents(group, "capacity-check", "limited") == 1
+	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, vaneDefaultLowWindows, vaneFlowLowWindows(flow),
 		"a collapse below the flow's own steady rate must still count")
-	require.Eventually(t, func() bool { return limitedCalls.Load() == 1 }, time.Second, 10*time.Millisecond, "the collapse is verified once")
-	require.Equal(t, 1, countVaneEvents(group, "capacity-check", "limited"))
 }
 
 // #223: a trickling flow is not a dead landing. Windows that delivered bytes
