@@ -12,6 +12,10 @@ on:
     branches:
       - dev-vane
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   test:
     if: ${{ github.ref == 'refs/heads/dev-vane' || github.event_name == 'pull_request' }}
