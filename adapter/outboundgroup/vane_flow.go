@@ -560,21 +560,51 @@ func (a *Vane) flowWatchdogLoop() {
 // trigger, race and prepare chain all apply unchanged — the
 // watchdog only makes "fully stalled" visible to a trigger that is otherwise
 // sample-driven.
+// vaneWatchdogWorkers bounds how many flows one watchdog tick judges
+// concurrently. The liveness handshake behind a silent flow can take up to
+// 5 s, so judging flows serially let two slow handshakes stall every other
+// flow's stall detection past the 5 s tick granularity. The pool keeps the
+// handshakes concurrent (the per-tick handshake cap still bounds how many
+// run) while a tick never fans out beyond this many goroutines.
+const vaneWatchdogWorkers = 16
+
 func (a *Vane) runFlowWatchdogTick(now time.Time) {
 	a.expireHandoffs(now)
-	// Only this goroutine touches the per-tick liveness allowance.
-	a.livenessThisTick = 0
+	// The per-tick liveness allowance is now shared by the pool workers, so
+	// it is an atomic: two flows on different nodes must not both spend the
+	// last slot.
+	a.livenessThisTick.Store(0)
 	a.flowsMu.Lock()
 	flows := make([]*vaneFlow, 0, len(a.flowSet))
 	for flow := range a.flowSet {
 		flows = append(flows, flow)
 	}
 	a.flowsMu.Unlock()
-	for _, flow := range flows {
-		// Backlog first: the synthetic window below must already see it.
-		flow.noteBacklog(now)
-		flow.observeSyntheticStall(now)
+	if len(flows) == 0 {
+		return
 	}
+	workers := vaneWatchdogWorkers
+	if len(flows) < workers {
+		workers = len(flows)
+	}
+	jobs := make(chan *vaneFlow)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for flow := range jobs {
+				// Backlog first: the synthetic window below must already see it.
+				flow.noteBacklog(now)
+				flow.observeSyntheticStall(now)
+			}
+		}()
+	}
+	for _, flow := range flows {
+		jobs <- flow
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 // observeSyntheticStall synthesizes one silent window for a stalled flow.
@@ -620,7 +650,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 				threshold = vanePartialSilence
 			}
 		}
-		threshold = f.group.handoffSilenceThreshold(token, started, threshold)
+		threshold = f.group.handoffSilenceThreshold(token, started, threshold, false)
 		if now.Sub(since) < threshold || stallAlreadyJudged(verdictAt, since, now) {
 			return
 		}
@@ -674,7 +704,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		}
 	}
 	silence := now.Sub(lastRead)
-	tolerance = f.group.handoffSilenceThreshold(token, started, tolerance)
+	tolerance = f.group.handoffSilenceThreshold(token, started, tolerance, true)
 	if silence < tolerance || stallAlreadyJudged(verdictAt, lastRead, now) {
 		return
 	}
@@ -1346,7 +1376,6 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			age:        sample.Age,
 			lowWindows: lowWindows,
 		})
-		log.Debugln("Vane: defer reconnect target=%s:%d node=%s reason=buffer-credit bps=%.0f credit=%.0f guard=%.0f low-windows=%d/%d", f.target, f.port, f.candidate, sample.BitsPerSecond, creditBits, guardBits, lowWindows, config.maxLowWindows)
 		return nil
 	}
 
@@ -1694,7 +1723,6 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		f.mu.Lock()
 		f.aborted = true
 		f.mu.Unlock()
-		log.Infoln("Vane: reconnect target=%s:%d bucket=%s from=%s to=%s bps=%.0f low-windows=%d", f.target, f.port, f.targetKey.target, f.candidate, plan.challenger, sample.BitsPerSecond, lowWindows)
 		// FANOUT: also close degraded siblings on the node we just left, so
 		// parallel streams do not stay stalled after a switch. Each sibling
 		// rechecks its own evidence; healthy or unmeasured flows stay open.

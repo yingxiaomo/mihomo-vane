@@ -114,10 +114,19 @@ func (a *Vane) claimedHandoffLocked(token *vaneHandoffToken, now time.Time) *van
 }
 
 // Leave two watchdog ticks before the fixed deadline for a late reconnect's
-// single recovery attempt. Ordinary and already measured flows keep their gap.
-func (a *Vane) handoffSilenceThreshold(token *vaneHandoffToken, started time.Time, threshold time.Duration) time.Duration {
+// single recovery attempt. The shortening exists only for a flow that has
+// not yet delivered any real sample since the switch: an unmeasured
+// landing must be judged before its token expires, or the recovery valve
+// has nothing to act on. A measured flow already proved the landing, so its
+// buffer-derived tolerance governs and the deadline must not cut it short —
+// a well-buffered video flow going quiet after the switch is a paused
+// player, not a stall, until its buffer runs out.
+func (a *Vane) handoffSilenceThreshold(token *vaneHandoffToken, started time.Time, threshold time.Duration, measured bool) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if measured {
+		return threshold
+	}
 	pending := a.pendingHandoffLocked(token)
 	if pending == nil || !pending.claimed {
 		return threshold

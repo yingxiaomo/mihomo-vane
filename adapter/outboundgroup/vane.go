@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -418,8 +419,9 @@ type Vane struct {
 	flowSet      map[*vaneFlow]struct{}
 	watchdogOnce sync.Once
 	// livenessThisTick counts the VERIFY-STALL handshakes of the current
-	// watchdog tick. Only the watchdog goroutine touches it.
-	livenessThisTick int
+	// watchdog tick. It is shared by the tick's worker pool, so it is an
+	// atomic instead of a plain counter.
+	livenessThisTick atomic.Int32
 }
 
 func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Vane, error) {
@@ -1206,6 +1208,16 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		a.mu.Unlock()
 		return vanePickDecision{proxy: a.EmptyFallback()}
 	}
+	// WEAK-HANDOFF-DEBT: a weak commit's old-node rest was recorded by an
+	// a.mu-only discard (cancel, close-settle, supersede) and is only
+	// materialized inside the target-memory branch below, so a pinned or
+	// UDP pick — which never reaches that branch — would re-select the
+	// unrested node until the next watchdog tick. Apply the debt here,
+	// before ranking, on every committing live pick. Read-only picks never
+	// steer shared state, and observe mode never steers at all.
+	if commit && a.switchMode == vaneSwitchLive {
+		a.applyWeakHandoffDebtsLocked()
+	}
 	ranked := make([]vaneRankedProxy, 0, len(compatible))
 	allCandidates := make([]vaneRankedProxy, 0, len(allProxies))
 	var capped []vaneRankedProxy
@@ -1353,7 +1365,12 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				// the node's newest probe observedAt: a cap recorded BEFORE
 				// that probe must not silence it.
 				capAt := a.targetFailures[vaneTargetFailureKey{target: targetCapKey, member: lease}].capAt
-				if !capFound || !capAt.Before(latestCap.observedAt) {
+				// A demoted probe is no probe evidence at all (the scoring
+				// branch above already reads it that way): real traffic
+				// came in far below the probe claim, so it must not veto
+				// the older per-target cap record the way a fresh healthy
+				// probe does.
+				if !capFound || latestCap.demoted || !capAt.Before(latestCap.observedAt) {
 					logBPS := vaneLogClamp(capBPS, 8_192, 1_000_000_000)
 					snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
 				}

@@ -65,6 +65,12 @@ type VaneDiagnosticCounters struct {
 	HandoffDiscarded       uint64 `json:"handoffDiscarded"`
 	HandoffInsufficient    uint64 `json:"handoffInsufficient"`
 	StallAliveEscalated    uint64 `json:"stallAliveEscalated"`
+	// LongStallEscalated counts the token-less long-stall rescue: a live
+	// path silent past the long line with no handoff token to rescue it.
+	// It is distinct from StallAliveEscalated, which counts the
+	// unmeasured-landing valve path — the two escalations must be told
+	// apart in counters, not just in the log.
+	LongStallEscalated     uint64 `json:"longStallEscalated"`
 	RaceBudgetDenied       uint64 `json:"raceBudgetDenied"`
 	ProbeSkippedNoEvidence uint64 `json:"probeSkippedNoEvidence"`
 	RaceNoWinner           uint64 `json:"raceNoWinner"`
@@ -593,6 +599,14 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		next.Counters.ProbeCount++
 		next.Counters.ProbeSuccess++
 		next.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
+	case "race-probe-surplus":
+		// A valid probe that landed after the race decided is still a paid,
+		// banked measurement: it counts as a success with its bytes, like
+		// every other valid probe. Leaving it uncounted under-reported
+		// probe spend and skewed the success rate down.
+		next.Counters.ProbeCount++
+		next.Counters.ProbeSuccess++
+		next.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
 	case "race-probe-invalid":
 		next.Counters.ProbeCount++
 		next.Counters.ProbeInvalid++
@@ -626,6 +640,8 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		next.Counters.HandoffInsufficient++
 	case "stall-alive-escalated":
 		next.Counters.StallAliveEscalated++
+	case "long-stall-escalated":
+		next.Counters.LongStallEscalated++
 	case "race-budget-denied":
 		next.Counters.RaceBudgetDenied++
 	case "probe-skipped-no-evidence":
