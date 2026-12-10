@@ -58,7 +58,31 @@ func vaneTargetEvidenceDegraded(group *Vane, flow *vaneFlow) (float64, bool, boo
 // are graced — the node is never blamed for loss it did not cause.
 func TestVaneLossLowWaitsForCapacityVerdict(t *testing.T) {
 	group, clock, flow := newVaneObservationRig(t, vaneSwitchLive)
-	calls := installVaneVideoCapacityChecker(t, group, 40_000_000)
+	endpoint, err := url.Parse("https://speed.example/__down?bytes=33554432")
+	require.NoError(t, err)
+	group.racing.url = endpoint
+	group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour << 20
+	calls := &atomic.Int32{}
+	// The verdict is delivered by an async goroutine. Gate it so the
+	// pendingSignalLows assertion below runs before the paced verdict clears
+	// the pending counts; without the gate the assertion races the goroutine
+	// (flaky on windows with_gvisor). The buffered send in defer guarantees a
+	// failing test still releases the goroutine.
+	release := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case release <- struct{}{}:
+		default:
+		}
+	}()
+	group.racing.capacity = func(ctx context.Context, _ C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
+		calls.Add(1)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return vaneProbeResult{valid: true, reason: "time-hit", bytes: limit, duration: 2 * time.Second, lowerBoundBPS: 40_000_000}
+	}
 
 	healthy := vaneThroughputObservation{BitsPerSecond: 10_000_000, TotalBytes: 8 << 20, Age: 20 * time.Second, Delivered: true}
 	require.Nil(t, flow.observe(healthy))
@@ -70,6 +94,10 @@ func TestVaneLossLowWaitsForCapacityVerdict(t *testing.T) {
 	require.Zero(t, vaneFlowLowWindows(flow), "an unverified loss low must not count")
 	require.Equal(t, 1, vaneFlowPendingSignalLows(flow))
 	require.Equal(t, 1, countVaneEvents(group, "low-window-graced", "pending-verification"))
+	// The pending count is asserted above; only now release the capacity
+	// check so its paced verdict lands, resets the pending episode and makes
+	// the later CapacityPaced Eventually deterministically satisfiable.
+	release <- struct{}{}
 	_, degraded, present := vaneTargetEvidenceDegraded(group, flow)
 	require.True(t, present, "the healthy baseline still writes evidence")
 	require.False(t, degraded, "an unverified loss low must not write degraded evidence")
