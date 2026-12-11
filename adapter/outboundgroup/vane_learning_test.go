@@ -608,7 +608,7 @@ func TestVaneLearningRestartRestoresOnlyMetricEvidenceAndChangesRanking(t *testi
 		first.observeConnect("beta", vaneTransportUDP, clock.Now(), 10*time.Millisecond)
 	}
 	first.mu.Lock()
-	first.anchors[vaneAnchorKey{transport: vaneTransportTCP}] = vaneAnchor{name: "alpha", scoreMicros: 1}
+	first.anchors[vaneAnchorKey{transport: vaneTransportTCP}] = vaneAnchor{name: "alpha"}
 	first.cooldowns[vaneCooldownKey{transport: vaneTransportTCP, target: "example.com", port: 443, candidate: "beta"}] = clock.Now().Add(time.Hour)
 	first.mu.Unlock()
 	first.mu.Lock()
