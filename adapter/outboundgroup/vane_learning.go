@@ -28,6 +28,18 @@ const (
 	vaneLearningPayloadLimit       = 2 * 1024 * 1024
 )
 
+// Sanity ceilings for restored scalars: a corrupted or hand-edited state file
+// must not pin a node as "best" with an absurd finite value (#257).
+const (
+	vaneLearningMaximumRateBPS    = 1e12    // 1 Tbps
+	vaneLearningMaximumTotalBytes = 1 << 50 // 1 PiB
+)
+
+// errVaneStateUnusable marks a payload that failed a whole-snapshot check
+// (decode/schema/group/timestamp) before any entry was adopted, so the caller
+// reports it as discarded rather than "partially restored" (#257).
+var errVaneStateUnusable = errors.New("node-state payload unusable")
+
 type vaneLearningStore interface {
 	Load(key string) (payload, token []byte, err error)
 	Save(key string, expectedToken, payload []byte) (token []byte, err error)
@@ -288,9 +300,15 @@ func newVaneLearningState(group string, clock vaneClock, store vaneLearningStore
 	}
 	if err := state.restore(payload); err != nil {
 		state.lastError = err.Error()
-		// AUDIT-2026-11-28: valid entries were already adopted into the state,
-		// so "ignored" was misleading — say what actually happened.
-		log.Warnln("Vane: node state for group %s partially restored with %s", group, err.Error())
+		if errors.Is(err, errVaneStateUnusable) {
+			// Nothing was adopted: a whole-snapshot check failed, so "partially
+			// restored" would be a lie. Say the state was discarded (#257).
+			log.Warnln("Vane: node state for group %s is unusable and was discarded: %s", group, err.Error())
+		} else {
+			// AUDIT-2026-11-28: valid entries were already adopted into the
+			// state, so "ignored" was misleading — say what actually happened.
+			log.Warnln("Vane: node state for group %s partially restored with %s", group, err.Error())
+		}
 	}
 	return state
 }
@@ -488,23 +506,23 @@ func FlushVaneLearningStatesContext(ctx context.Context) error {
 func (s *vaneLearningState) restore(payload []byte) error {
 	var snapshot vaneLearningSnapshot
 	if err := json.Unmarshal(payload, &snapshot); err != nil {
-		return fmt.Errorf("decode node state: %w", err)
+		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 	}
 	if snapshot.SchemaVersion != VaneLearningSchemaVersion {
 		if snapshot.SchemaVersion > VaneLearningSchemaVersion {
 			s.writeBlocked = true
 		}
-		return fmt.Errorf("unsupported node-state schema %d", snapshot.SchemaVersion)
+		return fmt.Errorf("%w: unsupported node-state schema %d", errVaneStateUnusable, snapshot.SchemaVersion)
 	}
 	if snapshot.Group != s.group {
-		return fmt.Errorf("node-state group mismatch")
+		return fmt.Errorf("%w: node-state group mismatch", errVaneStateUnusable)
 	}
 	if snapshot.UpdatedAt.IsZero() {
-		return fmt.Errorf("node-state timestamp missing")
+		return fmt.Errorf("%w: node-state timestamp missing", errVaneStateUnusable)
 	}
 	now := s.clock.Now().UTC()
 	if snapshot.UpdatedAt.After(now.Add(vaneLearningFutureSkew)) {
-		return fmt.Errorf("node-state timestamp is in the future")
+		return fmt.Errorf("%w: node-state timestamp is in the future", errVaneStateUnusable)
 	}
 
 	byKey := make(map[string]vanePersistedNode, len(snapshot.Nodes))
@@ -638,6 +656,8 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 		switch {
 		case math.IsNaN(node.MaxDownloadRate) || math.IsInf(node.MaxDownloadRate, 0) || node.MaxDownloadRate < 0:
 			invalid = true
+		case node.MaxDownloadRate > vaneLearningMaximumRateBPS:
+			invalid = true
 		case node.MaxDownloadRate > 0:
 			state.maxDownloadRate, state.maxRateAt = node.MaxDownloadRate, node.MaxRateAt
 		}
@@ -661,7 +681,9 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 				state.totalDuration = time.Duration(node.TotalDuration) * time.Millisecond
 				state.durationCount = node.DurationCount
 			}
-			if node.DownloadTotal > 0 {
+			if node.DownloadTotal > vaneLearningMaximumTotalBytes {
+				invalid = true
+			} else if node.DownloadTotal > 0 {
 				state.downloadTotal = node.DownloadTotal
 			}
 			if state.downloadTotal > 0 || state.durationCount > 0 {
