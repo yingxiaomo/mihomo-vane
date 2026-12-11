@@ -689,11 +689,19 @@ func vaneDurationOption(name string, seconds *int, fallback time.Duration) (time
 // a stale reference cannot open a fresh connection through a dead group (#256).
 var errVaneClosed = errors.New("vane group is closed")
 
-func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+// isClosed reports whether Close has run. a.mu is the only guard for a.closed.
+// Both dial paths re-check it after the underlying dial returns: a Close that
+// lands mid-dial must not hand out a live connection through a dead group
+// (#256). Holding a.mu across the dial itself is not an option — the dial can
+// block indefinitely, and Close needs a.mu to set the flag.
+func (a *Vane) isClosed() bool {
 	a.mu.Lock()
-	closed := a.closed
-	a.mu.Unlock()
-	if closed {
+	defer a.mu.Unlock()
+	return a.closed
+}
+
+func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	if a.isClosed() {
 		return nil, errVaneClosed
 	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportTCP, true, true)
@@ -707,6 +715,25 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 	}, metadata)
 	conn, err := proxy.DialContext(ctx, metadata)
 	finished := a.clock.Now()
+	if err == nil && a.isClosed() {
+		// The group closed while this dial was in flight. The connection must
+		// not escape through a dead group: settle the bookkeeping as neutral,
+		// finalize the native attempt so the collector does not leak an active
+		// attempt, drop the connection, and report the close. Nothing below
+		// may run — the post-dial observations would write shared learning
+		// state for a dead group, and the wrapped conn would reach the caller.
+		// (The handoff needs no action here: Close already cancelled every
+		// handoff pending at close time, and pick's reload fence refuses to
+		// claim a new one once closed, so decision.handoff is nil or already
+		// cancelled on this path.)
+		grayAttempt.settle("neutral")
+		exploration.settle("exploration-neutral", "group-closed")
+		attempt.end(finished, "group-closed", vaneConnectionCloseObservation{Age: vaneElapsed(start, finished)})
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, errVaneClosed
+	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
 		attempt.setup(finished, vaneElapsed(start, finished), "error", false)
@@ -875,6 +902,11 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 }
 
 func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	// Same closed gate as DialContext (#256): UDP had none, so a stale group
+	// reference could open a fresh packet conn through a dead group.
+	if a.isClosed() {
+		return nil, errVaneClosed
+	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportUDP, true, true)
 	proxy, exploration := decision.proxy, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
@@ -886,6 +918,17 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	}, metadata)
 	packetConn, err := proxy.ListenPacketContext(ctx, metadata)
 	finished := a.clock.Now()
+	if err == nil && a.isClosed() {
+		// Same mid-listen Close race as DialContext: drop the packet conn
+		// instead of handing it out through a dead group (#256).
+		grayAttempt.settle("neutral")
+		exploration.settle("exploration-neutral", "group-closed")
+		attempt.end(finished, "group-closed", vaneConnectionCloseObservation{Age: vaneElapsed(start, finished)})
+		if packetConn != nil {
+			_ = packetConn.Close()
+		}
+		return nil, errVaneClosed
+	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
 		attempt.setup(finished, vaneElapsed(start, finished), "error", true)
