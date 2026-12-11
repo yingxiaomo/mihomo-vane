@@ -22,6 +22,8 @@ func (b *vaneBandwidth) UnmarshalText(text []byte) error {
 	if err != nil {
 		return err
 	}
+	// The cast truncates the fractional bit/s from the float parse; a bps config
+	// value is an integer count, so this is intentional (#258).
 	*b = vaneBandwidth(parsed)
 	return nil
 }

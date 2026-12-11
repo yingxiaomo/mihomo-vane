@@ -311,7 +311,10 @@ type vaneAnchorKey struct {
 }
 
 type vaneAnchor struct {
-	name        string
+	name string
+	// scoreMicros is written when the anchor is set but read nowhere yet; it is
+	// kept only because vane_test pins it. Remove it together with that test
+	// when the anchor-score bookkeeping is either used or dropped (#258).
 	scoreMicros int64
 }
 
