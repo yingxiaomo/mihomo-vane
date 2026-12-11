@@ -109,8 +109,10 @@ const (
 	// vaneRacingPreflightReadIdle bounds a single blocking preflight body Read.
 	// A silently stalled body used to hold until the ≤12s transfer budget; with
 	// this it ends at one idle window, while a peer that keeps trickling returns
-	// sooner and the transfer budget still bounds the total (#255).
-	vaneRacingPreflightReadIdle = vaneRacingProbeReadIdle
+	// sooner and the transfer budget still bounds the total (#255). It is a
+	// literal, not an alias of vaneRacingProbeReadIdle, so tuning one window can
+	// never silently retune the other; the two are equal by design.
+	vaneRacingPreflightReadIdle = 2 * time.Second
 	// vaneRacingMaxHeaderBytes caps how many bytes http.ReadResponse may pull
 	// while parsing response headers. Go's textproto has its own ~10MB cap,
 	// which is far more than a throughput probe needs from a hostile server.
@@ -1505,6 +1507,13 @@ func preflightVaneRange(ctx context.Context, proxy C.Proxy, metadata C.Metadata,
 			want = remaining
 		}
 		n, err := body.Read(buffer[:want])
+		if n == 0 && err == nil {
+			// Mirror the full probe's zero-progress guard (#255 review): a reader
+			// that keeps returning (0, nil) would otherwise spin until the
+			// transfer budget. TLS http bodies never do this in practice, but the
+			// guard makes the loop bounded on its own.
+			return vanePreflightResult{reason: "zero-progress", bytes: read}, 0
+		}
 		read += int64(n)
 		if err != nil {
 			readErr = err
