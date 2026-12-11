@@ -129,9 +129,10 @@ func TestVaneMetricsDecayAndValidity(t *testing.T) {
 func TestVaneMetricsMissingCosts(t *testing.T) {
 	t.Run("MISS-01 all missing is conservative rather than perfect", func(t *testing.T) {
 		score := scoreVaneMetricsFlat(vaneMetricsSnapshot{})
-		// Eleven dimensions: latency and the five profile dimensions sit at their
-		// 0.5 neutral, so the whole table still reads "unknown = mediocre".
-		require.Equal(t, int64(4_740_000), score)
+		// Eleven dimensions: latency and the profile dimensions sit at their
+		// neutrals, but throughput (0.80) and maxRate (0.78) priors are trimmed
+		// below neutral (#253), so "unknown" now reads clearly below mediocre.
+		require.Equal(t, int64(3_860_000), score)
 		require.Greater(t, score, int64(0))
 	})
 
@@ -140,7 +141,7 @@ func TestVaneMetricsMissingCosts(t *testing.T) {
 			connect: vaneMetricEstimate{value: math.Log(1), confidence: 1, valid: true},
 		}
 		score := scoreVaneMetricsFlat(snapshot)
-		require.Equal(t, int64(5_015_000), score)
+		require.Equal(t, int64(4_135_000), score)
 		require.Greater(t, score, int64(0))
 	})
 }

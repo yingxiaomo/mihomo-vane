@@ -47,7 +47,7 @@ func TestVaneRenameBehaviorReplay(t *testing.T) {
 	// "better connect alone does not justify a switch".
 	require.Equal(t, []string{"alpha", "alpha", "alpha", "beta"}, choices)
 	// Absolute scores shift by the neutral profile blend; the ordering is the contract.
-	require.Equal(t, []int64{4_952_369}, scores)
+	require.Equal(t, []int64{4_661_071}, scores)
 }
 
 // TestVaneStickyYieldsToAFasterNode keeps the sticky window from turning into
