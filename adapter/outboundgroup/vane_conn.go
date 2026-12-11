@@ -896,7 +896,26 @@ func (c *vaneObservedConn) requestAbort(action vanePolicyAction) {
 	// Running the action under lifecycleMu let two sibling commits cross-wait
 	// forever, so the lock now only reserves the one policy-close slot — the
 	// same reserve/work/finalize shape Close() already uses.
-	policyClosed := action()
+	//
+	// P1-4/#256: the action drives a switch commit and a sibling fan-out; if it
+	// panics, the finalize below must still run — otherwise onClose never fires
+	// and the flow's active count leaks forever. Recover the panic and treat it
+	// as a policy close so the settle path runs. (emitCloseObservation and
+	// closeUnderlying are once-guarded, so a concurrent natural Close cannot
+	// double-emit, and a natural Close still owns its own closedAt.)
+	policyClosed := false
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+			}
+		}()
+		policyClosed = action()
+	}()
+	if panicked {
+		policyClosed = true
+	}
 	closedAt := c.clock.Now()
 	c.lifecycleMu.Lock()
 	if c.lifecycle == vaneConnectionNaturalClosing {
