@@ -450,7 +450,10 @@ func vaneSpec(kind vaneMetricKind) vaneMetricSpec {
 	case vaneMetricResponse:
 		return vaneMetricSpec{5 * time.Minute, 2 * time.Hour, 6, 0.55}
 	case vaneMetricThroughput:
-		return vaneMetricSpec{10 * time.Minute, 6 * time.Hour, 4, 0.60}
+		// 0.80 (2.0/10): an unmeasured line is not assumed fast. The old 0.60
+		// neutral let "never measured" outrank a node a probe showed to be
+		// merely ordinary, so exploring a node could only hurt it (#253).
+		return vaneMetricSpec{10 * time.Minute, 6 * time.Hour, 4, 0.80}
 	case vaneMetricJitter:
 		return vaneMetricSpec{5 * time.Minute, 2 * time.Hour, 6, 0.55}
 	case vaneMetricLoss:
@@ -464,7 +467,11 @@ func vaneSpec(kind vaneMetricKind) vaneMetricSpec {
 	case vaneMetricSuccess:
 		return vaneMetricSpec{2 * time.Minute, 30 * time.Minute, 10, 0.50}
 	case vaneMetricMaxRate:
-		return vaneMetricSpec{10 * time.Minute, 6 * time.Hour, 1, 0.50}
+		// A peak rate is a lower bound proven by one sample, so a seen peak
+		// keeps confidence 1. But "never proven" must not sit at the 5.0/10
+		// neutral and outrank a proven-ordinary peak (#253): 0.78 => 2.2/10
+		// until a peak is observed.
+		return vaneMetricSpec{10 * time.Minute, 6 * time.Hour, 1, 0.78}
 	case vaneMetricDuration:
 		return vaneMetricSpec{5 * time.Minute, 2 * time.Hour, 10, 0.50}
 	case vaneMetricDownloadTotal:
@@ -849,9 +856,10 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	// learned EMA — but only while the evidence is fresh. As it fades we
 	// interpolate back towards the LEARNED cost, not towards the neutral
 	// missing cost: vaneMetricCost mixes confidence decay towards missing,
-	// and for throughput missing is 0.60 (a middling 4.0/10), so a stale
-	// slow probe used to wash a proven-fast node down to the middle of the
-	// scale (PROBE-EVIDENCE-DECAY regression, 2026-12-03).
+	// and for throughput missing is 0.80 (a low 2.0/10, #253), so a stale
+	// slow probe would drag a proven-fast node even further down; blending
+	// towards the learned cost instead avoids that (PROBE-EVIDENCE-DECAY,
+	// 2026-12-03).
 	hasProbeHint := snapshot.probeHint.valid && snapshot.probeHint.confidence > 0
 	if hasProbeHint {
 		hintCost := vaneClamp(vaneThroughputCost(snapshot.probeHint.value, config.throughputLowBPS, config.throughputHighBPS), 0, 1)

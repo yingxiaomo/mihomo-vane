@@ -182,10 +182,21 @@ func TestVanePersistProfileInvalidValues(t *testing.T) {
 // SCORE-MISSING-01: every new dimension must declare a neutral missing cost;
 // a missing spec would silently score it as "best".
 func TestVaneScoreProfileMissingCosts(t *testing.T) {
-	for _, kind := range []vaneMetricKind{vaneMetricLoss, vaneMetricSuccess, vaneMetricMaxRate,
-		vaneMetricDuration, vaneMetricDownloadTotal} {
-		require.InDelta(t, 0.5, vaneSpec(kind).missingCost, 1e-9)
-		require.InDelta(t, 0.5, vaneMetricCost(vaneMetricEstimate{}, kind, func(float64) float64 { return 0 }), 1e-9)
+	// #253: maxRate's "never proven" prior is deliberately below the 0.5
+	// neutral so an unmeasured peak cannot outrank a proven-ordinary one; the
+	// rest stay neutral. Every dimension must still be > 0 -- a zero missing
+	// cost would silently score an absent sample as "best".
+	want := map[vaneMetricKind]float64{
+		vaneMetricLoss:          0.5,
+		vaneMetricSuccess:       0.5,
+		vaneMetricMaxRate:       0.78,
+		vaneMetricDuration:      0.5,
+		vaneMetricDownloadTotal: 0.5,
+	}
+	for kind, cost := range want {
+		require.InDelta(t, cost, vaneSpec(kind).missingCost, 1e-9)
+		require.InDelta(t, cost, vaneMetricCost(vaneMetricEstimate{}, kind, func(float64) float64 { return 0 }), 1e-9)
+		require.Greater(t, vaneSpec(kind).missingCost, 0.0)
 	}
 }
 
