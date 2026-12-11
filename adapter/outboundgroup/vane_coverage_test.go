@@ -18,6 +18,7 @@ func TestVaneFlowRTTDegradedLocked(t *testing.T) {
 	require.False(t, f.rttDegradedLocked(100*time.Millisecond), "no baseline -> never degraded")
 
 	f.rttBaseline = 100 * time.Millisecond
+	require.False(t, f.rttDegradedLocked(50*time.Millisecond), "below baseline is not degraded")
 	require.False(t, f.rttDegradedLocked(100*time.Millisecond), "equal to baseline is not degraded")
 	require.False(t, f.rttDegradedLocked(100*time.Millisecond+vaneDefaultHighLatency), "exactly at the threshold is not degraded")
 	require.True(t, f.rttDegradedLocked(100*time.Millisecond+vaneDefaultHighLatency+time.Millisecond), "above the threshold is degraded")
@@ -63,4 +64,17 @@ func TestVaneLivenessVanePath(t *testing.T) {
 
 	require.True(t, livenessVanePath(ctx, proxy, "127.0.0.1", 8443), "non-443: a completed dial is enough")
 	require.True(t, livenessVanePath(ctx, proxy, "127.0.0.1", 443), "443: TLS handshake against the endpoint succeeds")
+
+	// Reverse control: a plain-HTTP endpoint on 443 cannot complete a TLS
+	// handshake, so the path must be reported dead. This case fails if the
+	// handshake step is ever dropped from livenessVanePath.
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(plain.Close)
+	plainProxy := &vanePreflightDialProxy{
+		vaneTestProxy: newVaneTestProxy("plain", true, true),
+		addr:          plain.Listener.Addr().String(),
+	}
+	require.False(t, livenessVanePath(ctx, plainProxy, "127.0.0.1", 443), "443 over plain HTTP fails the TLS handshake -> dead")
 }
