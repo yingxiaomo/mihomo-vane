@@ -1,6 +1,8 @@
 package outboundgroup
 
 import (
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,6 +187,17 @@ type VaneDiagnosticTransportProfile struct {
 	Hours   []float64 `json:"hours,omitempty"`
 }
 
+// VaneDiagnosticDistribution is the node-pool distribution of one scoring
+// dimension: p10/p50/p90 over the nodes holding a valid estimate, plus how
+// many nodes contributed. A dimension with no measured node is absent from
+// the Distributions map, never a fabricated zero.
+type VaneDiagnosticDistribution struct {
+	Nodes int     `json:"nodes"`
+	P10   float64 `json:"p10"`
+	P50   float64 `json:"p50"`
+	P90   float64 `json:"p90"`
+}
+
 // VaneDiagnosticsSnapshot is returned by GET /group/{name}/vane.
 // PlayerTelemetryAvailable remains false until an application-side player
 // supplies rebuffer data; transport recovery must not be described as no-stall.
@@ -208,6 +221,16 @@ type VaneDiagnosticsSnapshot struct {
 	GrayFailure              VaneDiagnosticGrayFailure `json:"grayFailure"`
 	Config                   VaneDiagnosticConfig      `json:"config"`
 	Runtime                  VaneDiagnosticRuntime     `json:"runtime"`
+	// Distributions is the per-dimension node-pool distribution, computed
+	// live from the learning state when VaneDiagnostics is called (same
+	// instant as Runtime, not part of the published counters version).
+	// Units are human units, not scoring log-space: milliseconds for
+	// connect/response/latency/jitter, bits per second for throughput/
+	// maxRate, bytes for downloadTotal, seconds for duration, 0-1 rates
+	// for failure/loss/success. A dimension with no measured node is
+	// absent, never zero-filled. Additive and omitempty, so the schema
+	// version stays 3: older readers ignore the unknown field.
+	Distributions map[string]VaneDiagnosticDistribution `json:"distributions,omitempty"`
 }
 
 // VaneDiagnosticsProvider is the read-only Controller capability exposed by
@@ -781,4 +804,136 @@ func (d *vaneDiagnostics) snapshot() VaneDiagnosticsSnapshot {
 		return *published
 	}
 	return VaneDiagnosticsSnapshot{}
+}
+
+// vaneDistributionDimension names one scoring dimension in the
+// Distributions map and converts its estimate to human units. The scoring
+// estimates store several dimensions in log space (connect, response,
+// throughput, latency, maxRate in natural log; downloadTotal in log10);
+// the distribution exposes plain units so a reader can tell what the pool
+// actually looks like without inverting the scoring math.
+type vaneDistributionDimension struct {
+	name    string
+	extract func(vaneMetricsSnapshot) (float64, bool)
+}
+
+// vaneDistributionValue validates and converts one estimate: invalid,
+// NaN, or infinite values are unmeasured and skipped, never fabricated.
+func vaneDistributionValue(estimate vaneMetricEstimate, convert func(float64) float64) (float64, bool) {
+	if !estimate.valid {
+		return 0, false
+	}
+	value := convert(estimate.value)
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	return value, true
+}
+
+// vaneDistributionDimensions is the full scoring set: eleven dimensions,
+// in scoring order. The extract closures only read the snapshot.
+var vaneDistributionDimensions = []vaneDistributionDimension{
+	{name: "failure", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.failure, func(v float64) float64 { return v })
+	}},
+	{name: "connect", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.connect, math.Exp)
+	}},
+	{name: "response", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.response, math.Exp)
+	}},
+	{name: "throughput", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.throughput, math.Exp)
+	}},
+	{name: "jitter", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.jitter, func(v float64) float64 { return v })
+	}},
+	{name: "loss", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.loss, func(v float64) float64 { return v })
+	}},
+	{name: "latency", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.latency, math.Exp)
+	}},
+	{name: "success", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.success, func(v float64) float64 { return v })
+	}},
+	{name: "maxRate", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.maxRate, math.Exp)
+	}},
+	{name: "duration", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.duration, func(v float64) float64 { return v })
+	}},
+	{name: "downloadTotal", extract: func(s vaneMetricsSnapshot) (float64, bool) {
+		return vaneDistributionValue(s.downloadTotal, func(v float64) float64 { return math.Pow(10, v) })
+	}},
+}
+
+// vaneDistributionQuantiles returns p10/p50/p90 of values by linear
+// interpolation (type-7 quantiles: rank p*(n-1)). A single value returns
+// it for all three; an empty slice returns zeros (the caller never asks
+// for a dimension with no samples).
+func vaneDistributionQuantiles(values []float64) (p10, p50, p90 float64) {
+	if len(values) == 0 {
+		return 0, 0, 0
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	at := func(p float64) float64 {
+		if len(sorted) == 1 {
+			return sorted[0]
+		}
+		rank := p * float64(len(sorted)-1)
+		lo := int(rank)
+		hi := lo + 1
+		if hi >= len(sorted) {
+			return sorted[len(sorted)-1]
+		}
+		frac := rank - float64(lo)
+		return sorted[lo]*(1-frac) + sorted[hi]*frac
+	}
+	return at(0.1), at(0.5), at(0.9)
+}
+
+// vaneDistributionsFromSnapshots builds the per-dimension distributions
+// from one merged snapshot per node. Only nodes holding a valid estimate
+// for a dimension contribute to it; a dimension with no measured node is
+// absent from the map.
+func vaneDistributionsFromSnapshots(snapshots []vaneMetricsSnapshot) map[string]VaneDiagnosticDistribution {
+	samples := make(map[string][]float64, len(vaneDistributionDimensions))
+	for _, snapshot := range snapshots {
+		for _, dimension := range vaneDistributionDimensions {
+			if value, ok := dimension.extract(snapshot); ok {
+				samples[dimension.name] = append(samples[dimension.name], value)
+			}
+		}
+	}
+	distributions := make(map[string]VaneDiagnosticDistribution, len(samples))
+	for name, values := range samples {
+		p10, p50, p90 := vaneDistributionQuantiles(values)
+		distributions[name] = VaneDiagnosticDistribution{Nodes: len(values), P10: p10, P50: p50, P90: p90}
+	}
+	return distributions
+}
+
+// vaneMergedNodeSnapshot is the one snapshot per node the distributions
+// read: the TCP snapshot, with the UDP snapshot filling failure/connect/
+// jitter when TCP has none (UDP never observes response or throughput, so
+// those stay TCP-only). A node that carried only UDP traffic still
+// contributes its three UDP-observed dimensions instead of vanishing.
+func vaneMergedNodeSnapshot(state *vaneNodeState, now time.Time) vaneMetricsSnapshot {
+	snapshot := state.snapshot(vaneTransportTCP, now)
+	if snapshot.failure.valid && snapshot.connect.valid && snapshot.jitter.valid {
+		return snapshot
+	}
+	udp := state.snapshot(vaneTransportUDP, now)
+	if !snapshot.failure.valid && udp.failure.valid {
+		snapshot.failure = udp.failure
+	}
+	if !snapshot.connect.valid && udp.connect.valid {
+		snapshot.connect = udp.connect
+	}
+	if !snapshot.jitter.valid && udp.jitter.valid {
+		snapshot.jitter = udp.jitter
+	}
+	return snapshot
 }
