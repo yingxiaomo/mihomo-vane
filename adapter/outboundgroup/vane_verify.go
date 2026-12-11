@@ -263,9 +263,9 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 			if limit := vaneProbeLimitFor(a.racing.url); limit < per {
 				per = limit
 			}
-			if limits := a.reserveRaceBudgetBytes(1, per, a.clock.Now()); len(limits) > 0 {
+			if limits := a.reserveCapacityBudgetBytes(1, per, a.clock.Now()); len(limits) > 0 {
 				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0])
-				a.settleRaceBudget(limits[0], result.bytes)
+				a.settleCapacityBudget(limits[0], result.bytes)
 				outcome.bps = result.lowerBoundBPS
 				if result.valid {
 					outcome.measured = true
