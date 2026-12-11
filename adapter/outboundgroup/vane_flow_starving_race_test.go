@@ -62,7 +62,7 @@ func TestVaneCreditStarvingRaceKeepsObservationExemption(t *testing.T) {
 			group.budget[budgetKeyForTarget(metadata.Host, 443)] = vaneSwitchBudget{windowFrom: clock.Now(), count: count}
 			group.mu.Unlock()
 			closed := make(chan vaneConnectionCloseObservation, 1)
-			conn := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, nil, nil, func(o vaneConnectionCloseObservation) { closed <- o }, nil, flow.markClosed)
+			conn := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, nil, func(o vaneConnectionCloseObservation) { closed <- o }, flow.markClosed)
 			observed := conn.(*vaneObservedConn)
 			flow.setPolicySubmitter(observed.submitPolicyAction)
 			t.Cleanup(func() { _ = conn.Close() })

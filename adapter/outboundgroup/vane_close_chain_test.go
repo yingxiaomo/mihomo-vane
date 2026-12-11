@@ -452,7 +452,7 @@ func TestVaneNaturalCloseInvalidatesInFlightRace(t *testing.T) {
 	require.NotNil(t, flow)
 	flow.identity, flow.nodeEpoch = decision.identity, decision.nodeEpoch
 	conn := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock,
-		nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil,
 		func() { flow.markClosed() })
 
 	low := vaneThroughputObservation{
@@ -497,10 +497,10 @@ func TestVaneConnectionLifecycleArbitration(t *testing.T) {
 		t.Helper()
 		observations := make([]vaneConnectionCloseObservation, 0, 2)
 		conn := newVaneControlledConnWithNative(&vaneConnTestConn{}, newVaneConnTestClock(),
-			nil, nil, nil, nil,
+			nil, nil, nil,
 			func(observation vaneConnectionCloseObservation) {
 				observations = append(observations, observation)
-			}, nil, nil)
+			}, nil)
 		return conn.(*vaneObservedConn), &observations
 	}
 
@@ -586,10 +586,10 @@ func TestVaneNaturalCloseWinsOverBlockedPolicySubmitter(t *testing.T) {
 
 	var observations []vaneConnectionCloseObservation
 	conn := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock,
-		nil, nil, nil, nil,
+		nil, nil, nil,
 		func(observation vaneConnectionCloseObservation) {
 			observations = append(observations, observation)
-		}, nil,
+		},
 		func() { flow.markClosed() })
 	observed := conn.(*vaneObservedConn)
 

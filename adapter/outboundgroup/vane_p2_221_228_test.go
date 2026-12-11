@@ -359,5 +359,13 @@ func TestVaneP2UnknownVaneKeysRejected(t *testing.T) {
 		require.Error(t, err, key)
 		require.Contains(t, err.Error(), key)
 	}
+	// The removed event collector's keys are unknown now (#286): a config
+	// that still carries them must fail loudly instead of silently
+	// running without the collector.
+	for _, key := range []string{"collect-events", "collector-dir", "collector-queue-size", "collector-max-file-size", "collector-max-file-age", "collector-flush-interval"} {
+		err := parse(map[string]any{key: 1})
+		require.Error(t, err, key)
+		require.Contains(t, err.Error(), key)
+	}
 	require.NoError(t, parse(map[string]any{"demand-bps": "20M", "switch-margin": 2.0}))
 }

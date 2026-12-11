@@ -22,7 +22,7 @@ func TestVaneRenamedRouteUsesRealGroup(t *testing.T) {
 	C.SetHomeDir(t.TempDir())
 	defer C.SetHomeDir(home)
 	direct := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "DIRECT"}))
-	group, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "rename", "type": "vane", "proxies": []string{"DIRECT"}, "exploration": true, "collect-events": true}, map[string]C.Proxy{"DIRECT": direct, "COMPATIBLE": direct}, map[string]P.ProxyProvider{}, nil, nil)
+	group, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "rename", "type": "vane", "proxies": []string{"DIRECT"}, "exploration": true}, map[string]C.Proxy{"DIRECT": direct, "COMPATIBLE": direct}, map[string]P.ProxyProvider{}, nil, nil)
 	require.NoError(t, err)
 	defer group.Close()
 	tunnel.UpdateProxies(map[string]C.Proxy{"rename": adapter.NewProxy(group)}, oldProviders)

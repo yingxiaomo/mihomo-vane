@@ -22,7 +22,6 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/log"
 )
 
 const (
@@ -36,14 +35,8 @@ const (
 )
 
 type VaneOption struct {
-	CollectEvents          bool     `group:"collect-events,omitempty"`
-	CollectorDir           string   `group:"collector-dir,omitempty"`
-	CollectorQueueSize     *int     `group:"collector-queue-size,omitempty"`
-	CollectorMaxFileSize   *int64   `group:"collector-max-file-size,omitempty"`
-	CollectorMaxFileAge    *int     `group:"collector-max-file-age,omitempty"`
-	CollectorFlushInterval *int     `group:"collector-flush-interval,omitempty"`
-	Families               []string `group:"families,omitempty"`
-	HashRules              []string `group:"hash-rules,omitempty"`
+	Families  []string `group:"families,omitempty"`
+	HashRules []string `group:"hash-rules,omitempty"`
 	// The numeric knobs below are pointers, not values: an explicit 0 is a
 	// meaningful setting (switch on any improvement, no cooldown, retain
 	// nothing, no demand floor, trigger off), and only an ABSENT key takes
@@ -379,9 +372,6 @@ type Vane struct {
 	switchMode         vaneSwitchMode
 	racingRuntime      vaneRacingRuntime
 	exploration        vaneExplorationConfig
-	collectorSpec      *vaneNativeCollectorSpec
-	collector          *vaneNativeCollector
-	collectorReleased  bool
 	explorationSince   time.Time
 	diagnostics        *vaneDiagnostics
 	gray               *vaneGrayObserver
@@ -500,24 +490,12 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 	if err != nil {
 		return nil, err
 	}
-	collectorSpec, err := newVaneNativeCollectorSpec(
-		vaneOption.CollectEvents,
-		vaneOption.CollectorDir,
-		vaneOption.CollectorQueueSize,
-		vaneOption.CollectorMaxFileSize,
-		vaneOption.CollectorMaxFileAge,
-		vaneOption.CollectorFlushInterval,
-	)
-	if err != nil {
-		return nil, err
-	}
 	group := newVaneWithClock(option, emptyFallback, providers, rules, switchMargin, targetCooldown, stateTTL, maxStates, vaneSystemClock{})
 	group.hashRules = hashRules
 	group.flow = flowCfg
 	group.racing = racing
 	group.switchMode = vaneSwitchModeFor(vaneOption)
 	group.exploration = exploration
-	group.collectorSpec = collectorSpec
 	group.gray = newVaneGrayObserver(vaneOption.GrayFailureObservation, group.clock, group.diagnostics)
 	return group, nil
 }
@@ -599,9 +577,8 @@ func (a *Vane) attachLearningState(learning *vaneLearningState, generation uint6
 }
 
 type vaneLearningActivationEntry struct {
-	group     *Vane
-	owner     *vaneLearningState
-	collector *vaneNativeCollector
+	group *Vane
+	owner *vaneLearningState
 }
 
 type VaneLearningActivation struct {
@@ -609,8 +586,7 @@ type VaneLearningActivation struct {
 }
 
 // PrepareVaneLearningStates performs persistence I/O before the tunnel
-// publication lock is taken. It does not advance any active generation and
-// cannot fail: a collector error only disables that group's native events.
+// publication lock is taken. It does not advance any active generation.
 func PrepareVaneLearningStates(proxies map[string]C.Proxy) *VaneLearningActivation {
 	batch := &VaneLearningActivation{}
 	for _, proxy := range proxies {
@@ -620,16 +596,7 @@ func PrepareVaneLearningStates(proxies map[string]C.Proxy) *VaneLearningActivati
 			vane.activationMu.Unlock()
 			if !activated {
 				owner := acquireVaneLearningState(vane.Name(), vane.clock, vane.stateTTL, vane.maxStates)
-				collector, err := acquireVaneNativeCollector(vane.collectorSpec)
-				if err != nil {
-					// AUDIT-2026-11-28: native events are opt-in observability —
-					// an unwritable event directory or a broken key file must
-					// not keep the whole config from applying. The group runs
-					// with events disabled; a later reload retries.
-					log.Warnln("Vane: native event collector for group %s disabled: %s", vane.Name(), err.Error())
-					collector = nil
-				}
-				batch.entries = append(batch.entries, vaneLearningActivationEntry{group: vane, owner: owner, collector: collector})
+				batch.entries = append(batch.entries, vaneLearningActivationEntry{group: vane, owner: owner})
 			}
 		}
 	}
@@ -649,8 +616,6 @@ func (b *VaneLearningActivation) Commit() {
 			generation := activateVaneLearningState(entry.owner, a.stateTTL, a.maxStates)
 			a.mu.Lock()
 			a.attachLearningState(entry.owner, generation)
-			a.collector = entry.collector
-			a.collectorReleased = false
 			a.learningActivated = true
 			a.mu.Unlock()
 		}
@@ -662,14 +627,6 @@ func (b *VaneLearningActivation) Commit() {
 // tests and embedders that do not publish through tunnel.UpdateProxies.
 func ActivateVaneLearningStates(proxies map[string]C.Proxy) {
 	PrepareVaneLearningStates(proxies).Commit()
-}
-
-func ReleaseVaneNativeCollectors(proxies map[string]C.Proxy) {
-	for _, proxy := range proxies {
-		if vane, ok := proxy.Adapter().(*Vane); ok {
-			_ = vane.Close()
-		}
-	}
 }
 
 func vaneDurationOption(name string, seconds *int, fallback time.Duration) (time.Duration, error) {
@@ -708,7 +665,6 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 	proxy, handoff, exploration := decision.proxy, decision.handoff, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
-	attempt := a.newNativeAttempt(decision, metadata, vaneTransportTCP, start)
 	grayAttempt := a.gray.newAttempt(vaneGraySelection{
 		candidate: decision.proxy.Name(), identity: identity, transport: vaneTransportTCP,
 		reportedAliveAtSelect: decision.reportedAliveAtSelection,
@@ -718,8 +674,7 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 	if err == nil && a.isClosed() {
 		// The group closed while this dial was in flight. The connection must
 		// not escape through a dead group: settle the bookkeeping as neutral,
-		// finalize the native attempt so the collector does not leak an active
-		// attempt, drop the connection, and report the close. Nothing below
+		// drop the connection, and report the close. Nothing below
 		// may run — the post-dial observations would write shared learning
 		// state for a dead group, and the wrapped conn would reach the caller.
 		// (The handoff needs no action here: Close already cancelled every
@@ -728,7 +683,6 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 		// cancelled on this path.)
 		grayAttempt.settle("neutral")
 		exploration.settle("exploration-neutral", "group-closed")
-		attempt.end(finished, "group-closed", vaneConnectionCloseObservation{Age: vaneElapsed(start, finished)})
 		if conn != nil {
 			_ = conn.Close()
 		}
@@ -736,13 +690,10 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
-		attempt.setup(finished, vaneElapsed(start, finished), "error", false)
 		if neutral {
-			attempt.outcome(finished, "neutral", "dial_error", vaneNativeErrorClass(err))
 			grayAttempt.settle("neutral")
 			exploration.settle("exploration-neutral", "dial-neutral")
 		} else {
-			attempt.outcome(finished, "failure", "dial_error", vaneNativeErrorClass(err))
 			grayAttempt.settle("failure")
 			exploration.settle("exploration-failed", "dial-failed")
 		}
@@ -763,12 +714,10 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			})
 		}
 		a.recordDialFailureEpoch(ctx, metadata, vaneTransportTCP, proxy, identity, nodeEpoch, err, finished)
-		attempt.end(finished, "dial_error", vaneConnectionCloseObservation{Age: vaneElapsed(start, finished)})
 		return nil, err
 	}
 
 	deferredAvailability := N.NeedHandshake(conn)
-	attempt.setup(finished, vaneElapsed(start, finished), "returned", deferredAvailability)
 	a.observeConnectEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportTCP, finished, vaneElapsed(start, finished))
 	conn.AppendToChains(a)
 	activeFlow := newVaneFlow(a, proxy.Name(), metadata, handoff)
@@ -781,7 +730,6 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 		conn = newFirstWriteVaneCallbackConn(conn, func(writeErr error) {
 			now := a.clock.Now()
 			if writeErr == nil {
-				attempt.outcome(now, "success", "first_positive_write", "none")
 				grayAttempt.settle("success")
 				a.recordDialSuccessEpoch(metadata, vaneTransportTCP, proxy.Name(), identity, nodeEpoch, now)
 				a.onDialSuccess()
@@ -789,13 +737,11 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 				return
 			}
 			if activeFlow != nil && activeFlow.policyAborted() {
-				attempt.outcome(now, "neutral", "policy_abort", "closed")
 				grayAttempt.settle("neutral")
 				exploration.settle("exploration-neutral", "policy-aborted")
 				return
 			}
 			if vaneNeutralDialError(ctx, writeErr) {
-				attempt.outcome(now, "neutral", "first_positive_write", vaneNativeErrorClass(writeErr))
 				grayAttempt.settle("neutral")
 				exploration.settle("exploration-neutral", "first-write-neutral")
 				if activeFlow != nil {
@@ -807,12 +753,10 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 				activeFlow.failHandoff("first-write-failed")
 			}
 			exploration.settle("exploration-failed", "first-write-failed")
-			attempt.outcome(now, "failure", "first_positive_write", vaneNativeErrorClass(writeErr))
 			grayAttempt.settle("failure")
 			a.recordDialFailureEpoch(ctx, metadata, vaneTransportTCP, proxy, identity, nodeEpoch, writeErr, now)
 		})
 	} else {
-		attempt.outcome(finished, "success", "dial_return", "none")
 		grayAttempt.settle("success")
 		a.recordDialSuccessEpoch(metadata, vaneTransportTCP, proxy.Name(), identity, nodeEpoch, finished)
 		a.onDialSuccess()
@@ -837,7 +781,6 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 		func(elapsed time.Duration) {
 			now := a.clock.Now()
 			a.observeResponseEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportTCP, now, elapsed)
-			attempt.response(now, elapsed)
 		},
 		func(bitsPerSecond float64) {
 			a.observeThroughputEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportTCP, a.clock.Now(), bitsPerSecond)
@@ -849,13 +792,6 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 				candidate: proxy.Name(), identity: identity, transport: vaneTransportTCP,
 				reportedAliveAtSelect: decision.reportedAliveAtSelection,
 			}, churnMetadata, observation)
-		},
-		func(observation vaneConnectionCloseObservation) {
-			reason := "caller_close"
-			if observation.PolicyClosed {
-				reason = "policy_close"
-			}
-			attempt.end(a.clock.Now(), reason, observation)
 			// B.3: fold this socket's raw segment counters into the node's
 			// lifetime loss ratio. Unsupported reads book nothing.
 			a.recordCumulativeLossIdentity(proxy.Name(), identity, nodeEpoch, observation)
@@ -870,9 +806,6 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 				// Release the flow's per-node count once.
 				activeFlow.releaseActiveFlowCount()
 			}
-		},
-		func(observation vaneThroughputObservation, reason string) {
-			attempt.throughput(a.clock.Now(), observation, reason)
 		},
 		func() {
 			if activeFlow != nil {
@@ -911,7 +844,6 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	proxy, exploration := decision.proxy, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
-	attempt := a.newNativeAttempt(decision, metadata, vaneTransportUDP, start)
 	grayAttempt := a.gray.newAttempt(vaneGraySelection{
 		candidate: decision.proxy.Name(), identity: identity, transport: vaneTransportUDP,
 		reportedAliveAtSelect: decision.reportedAliveAtSelection,
@@ -923,7 +855,6 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 		// instead of handing it out through a dead group (#256).
 		grayAttempt.settle("neutral")
 		exploration.settle("exploration-neutral", "group-closed")
-		attempt.end(finished, "group-closed", vaneConnectionCloseObservation{Age: vaneElapsed(start, finished)})
 		if packetConn != nil {
 			_ = packetConn.Close()
 		}
@@ -931,28 +862,22 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
-		attempt.setup(finished, vaneElapsed(start, finished), "error", true)
 		if neutral {
-			attempt.outcome(finished, "neutral", "listen_error", vaneNativeErrorClass(err))
 			grayAttempt.settle("neutral")
 			exploration.settle("exploration-neutral", "listen-neutral")
 		} else {
-			attempt.outcome(finished, "failure", "listen_error", vaneNativeErrorClass(err))
 			grayAttempt.settle("failure")
 			exploration.settle("exploration-failed", "listen-failed")
 		}
 		a.recordDialFailureEpoch(ctx, metadata, vaneTransportUDP, proxy, identity, nodeEpoch, err, finished)
-		attempt.end(finished, "listen_error", vaneConnectionCloseObservation{Age: vaneElapsed(start, finished)})
 		return nil, err
 	}
 
-	attempt.setup(finished, vaneElapsed(start, finished), "returned", true)
 	a.observeConnectEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportUDP, finished, vaneElapsed(start, finished))
 	packetConn.AppendToChains(a)
-	return newFirstPacketWriteVaneCallbackConnWithClose(packetConn, func(writeErr error) {
+	return newFirstPacketWriteVaneCallbackConn(packetConn, func(writeErr error) {
 		now := a.clock.Now()
 		if writeErr == nil {
-			attempt.outcome(now, "success", "first_positive_datagram", "none")
 			grayAttempt.settle("success")
 			a.recordDialSuccessEpoch(metadata, vaneTransportUDP, proxy.Name(), identity, nodeEpoch, now)
 			a.onDialSuccess()
@@ -960,18 +885,13 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 			return
 		}
 		if vaneNeutralDialError(ctx, writeErr) {
-			attempt.outcome(now, "neutral", "first_positive_datagram", vaneNativeErrorClass(writeErr))
 			grayAttempt.settle("neutral")
 			exploration.settle("exploration-neutral", "first-packet-neutral")
 		} else {
-			attempt.outcome(now, "failure", "first_positive_datagram", vaneNativeErrorClass(writeErr))
 			grayAttempt.settle("failure")
 			exploration.settle("exploration-failed", "first-packet-failed")
 		}
 		a.recordDialFailureEpoch(ctx, metadata, vaneTransportUDP, proxy, identity, nodeEpoch, writeErr, now)
-	}, func() {
-		now := a.clock.Now()
-		attempt.end(now, "caller_close", vaneConnectionCloseObservation{Age: vaneElapsed(start, now)})
 	}), nil
 }
 
@@ -1243,15 +1163,9 @@ func (a *Vane) waitWatchdogQuiet(timeout time.Duration) {
 }
 
 func (a *Vane) Close() error {
-	// Learning generations share one canonical durable owner. The native
-	// collector has independent reference counting, so a changed collector
-	// spec can drain without stopping a collector reused by the new group.
+	// activationMu serializes Close against activation Commit, so no
+	// learning state is attached to a group that is already closed.
 	a.activationMu.Lock()
-	var collector *vaneNativeCollector
-	if !a.collectorReleased {
-		collector = a.collector
-		a.collectorReleased = true
-	}
 	a.mu.Lock()
 	a.closed = true
 	a.mu.Unlock()
@@ -1262,7 +1176,6 @@ func (a *Vane) Close() error {
 	// to actually exit so Close leaves no residual goroutine (#268). The
 	// watchdog never takes a lock Close still holds, so this cannot deadlock.
 	a.waitWatchdogQuiet(vaneWatchdogCloseWait)
-	releaseVaneNativeCollector(collector)
 	return nil
 }
 

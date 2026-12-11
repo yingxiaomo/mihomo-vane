@@ -144,8 +144,6 @@ func TestVaneP3B_ExplicitZeroIsNotTheDefault(t *testing.T) {
 		require.NoError(t, decoder.Decode(map[string]any{
 			"switch-margin": 0, "target-cooldown": 0, "state-ttl": 0, "max-states": 0,
 			"demand-bps": 0, "low-throughput-bps": "0",
-			"collector-queue-size": 0, "collector-max-file-size": 0,
-			"collector-max-file-age": 0, "collector-flush-interval": 0,
 		}, &opt))
 		for _, field := range []struct {
 			name string
@@ -154,10 +152,6 @@ func TestVaneP3B_ExplicitZeroIsNotTheDefault(t *testing.T) {
 			{"switch-margin", opt.SwitchMargin}, {"target-cooldown", opt.TargetCooldown},
 			{"state-ttl", opt.StateTTL}, {"max-states", opt.MaxStates},
 			{"demand-bps", opt.DemandBPS}, {"low-throughput-bps", opt.LowThroughputBPS},
-			{"collector-queue-size", opt.CollectorQueueSize},
-			{"collector-max-file-size", opt.CollectorMaxFileSize},
-			{"collector-max-file-age", opt.CollectorMaxFileAge},
-			{"collector-flush-interval", opt.CollectorFlushInterval},
 		} {
 			require.NotNil(t, field.got, "%s: an explicit 0 must decode to a non-nil pointer", field.name)
 		}
@@ -167,10 +161,6 @@ func TestVaneP3B_ExplicitZeroIsNotTheDefault(t *testing.T) {
 		require.Zero(t, *opt.MaxStates)
 		require.Zero(t, int64(*opt.DemandBPS))
 		require.Zero(t, int64(*opt.LowThroughputBPS))
-		require.Zero(t, *opt.CollectorQueueSize)
-		require.Zero(t, *opt.CollectorMaxFileSize)
-		require.Zero(t, *opt.CollectorMaxFileAge)
-		require.Zero(t, *opt.CollectorFlushInterval)
 
 		// Absent keys stay nil — the default applies.
 		var absent VaneOption
@@ -181,10 +171,6 @@ func TestVaneP3B_ExplicitZeroIsNotTheDefault(t *testing.T) {
 		require.Nil(t, absent.MaxStates)
 		require.Nil(t, absent.DemandBPS)
 		require.Nil(t, absent.LowThroughputBPS)
-		require.Nil(t, absent.CollectorQueueSize)
-		require.Nil(t, absent.CollectorMaxFileSize)
-		require.Nil(t, absent.CollectorMaxFileAge)
-		require.Nil(t, absent.CollectorFlushInterval)
 
 		// The suffixed bandwidth form still decodes through the pointer.
 		var suffixed VaneOption
@@ -226,23 +212,6 @@ func TestVaneP3B_ExplicitZeroIsNotTheDefault(t *testing.T) {
 		require.Empty(t, snapshot.Nodes, "max-states 0 must persist no nodes")
 	})
 
-	t.Run("collector zeros are range errors", func(t *testing.T) {
-		_, err := newVaneNativeCollectorSpec(true, "", vanePtr(0), nil, nil, nil)
-		require.ErrorContains(t, err, "collector-queue-size")
-		_, err = newVaneNativeCollectorSpec(true, "", nil, vanePtr[int64](0), nil, nil)
-		require.ErrorContains(t, err, "collector-max-file-size")
-		_, err = newVaneNativeCollectorSpec(true, "", nil, nil, vanePtr(0), nil)
-		require.ErrorContains(t, err, "collector-max-file-age")
-		_, err = newVaneNativeCollectorSpec(true, "", nil, nil, nil, vanePtr(0))
-		require.ErrorContains(t, err, "collector-flush-interval")
-		// Absent keys still take the defaults.
-		spec, err := newVaneNativeCollectorSpec(true, "", nil, nil, nil, nil)
-		require.NoError(t, err)
-		require.Equal(t, vaneNativeDefaultQueueSize, spec.queueSize)
-		require.Equal(t, vaneNativeDefaultMaxFileSize, spec.maxFileSize)
-		require.Equal(t, vaneNativeDefaultMaxFileAge, spec.maxFileAge)
-		require.Equal(t, vaneNativeDefaultFlush, spec.flushInterval)
-	})
 }
 
 // #242: churn observation is keyed by node name only, so a provider

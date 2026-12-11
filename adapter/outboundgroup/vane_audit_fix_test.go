@@ -4,12 +4,9 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
-	A "github.com/metacubex/mihomo/adapter"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/stretchr/testify/require"
 )
@@ -59,107 +56,6 @@ func TestVaneStickySweepExpiresWithoutReconnect(t *testing.T) {
 	later := now.Add(vaneStickyTTL + vaneStickySweepInterval)
 	group.rememberStickyLocked("host-0.example.com", 443, alpha.Name(), later)
 	require.Len(t, group.stickiness, 1, "expired stickies are swept by the write path alone")
-}
-
-// AUDIT-2026-11-28 opt-in fixes: a broken collector must degrade (native
-// events off), not fail the whole config apply; rotated files are bounded;
-// a stuck release cannot hold
-// the config mux forever.
-func TestVaneNativeCollectorFailureDegradesActivation(t *testing.T) {
-	blocked := filepath.Join(t.TempDir(), "not-a-dir")
-	require.NoError(t, os.WriteFile(blocked, []byte("file"), 0o600))
-	// Built directly: the constructor would reject the non-home path before
-	// the acquire could exercise its own directory failure.
-	spec := &vaneNativeCollectorSpec{directory: blocked, queueSize: 8, maxFileSize: 1 << 20, maxFileAge: time.Minute, flushInterval: 5 * time.Second}
-	_, err := acquireVaneNativeCollector(spec)
-	require.Error(t, err, "a file in place of the directory must fail the acquire")
-
-	clock := newVaneConnTestClock()
-	group, _ := newVaneGroupForTest(clock, 16, time.Hour, newVaneTestProxy("alpha", true, true))
-	group.collectorSpec = spec
-	batch := PrepareVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(group)})
-	require.Len(t, batch.entries, 1)
-	require.Nil(t, batch.entries[0].collector, "the group runs with events disabled")
-	require.NotNil(t, batch.entries[0].owner, "learning activation is unaffected")
-	batch.Commit()
-	group.Close()
-}
-
-func TestVaneNativePreparePreservesForeignAndActiveDirs(t *testing.T) {
-	// The collector creates its privacy key under the home directory; a
-	// fresh one keeps the test off the developer's real profile and makes
-	// it pass on runners where ~/.config/mihomo does not exist. The test
-	// store keeps the learning state out of cache.db, which Windows could
-	// not remove from the temporary home while the singleton holds it.
-	oldHome := C.Path.HomeDir()
-	C.SetHomeDir(t.TempDir())
-	t.Cleanup(func() { C.SetHomeDir(oldHome) })
-	useVaneLearningRegistryStoreForTest(t, "vane-test", newVaneLearningTestStore())
-
-	parent := t.TempDir()
-	foreign := filepath.Join(parent, "g-backup", "sentinel.txt")
-	require.NoError(t, os.MkdirAll(filepath.Dir(foreign), 0o700))
-	require.NoError(t, os.WriteFile(foreign, []byte("user backup"), 0o600))
-	oldSpec := &vaneNativeCollectorSpec{directory: parent, queueSize: 8, maxFileSize: 1 << 20, maxFileAge: time.Minute, flushInterval: 5 * time.Second}
-	old, err := acquireVaneNativeCollector(oldSpec)
-	require.NoError(t, err)
-	t.Cleanup(func() { releaseVaneNativeCollector(old) })
-	active := filepath.Join(old.spec.directory, "sentinel.txt")
-	require.NoError(t, os.WriteFile(active, []byte("active collector"), 0o600))
-
-	group, _ := newVaneGroupForTest(newVaneConnTestClock(), 16, time.Hour, newVaneTestProxy("alpha", true, true))
-	newSpec := *oldSpec
-	newSpec.queueSize++
-	group.collectorSpec = &newSpec
-	t.Cleanup(func() { _ = group.Close() })
-	batch := PrepareVaneLearningStates(map[string]C.Proxy{"vane": A.NewProxy(group)})
-	require.Len(t, batch.entries, 1)
-	require.NotNil(t, batch.entries[0].collector)
-	batch.Commit()
-	for _, path := range []string{foreign, active} {
-		_, err := os.Stat(path)
-		require.NoError(t, err, "prepare must preserve foreign data and the previous active collector")
-	}
-}
-
-func TestVaneNativeRotatedFilesAreBounded(t *testing.T) {
-	dir := t.TempDir()
-	base := time.Now().Add(-time.Hour)
-	for i := 0; i < vaneNativeRetainedFiles+4; i++ {
-		name := filepath.Join(dir, fmt.Sprintf("vane-native-v1.run.%d.%d.jsonl.ready", base.Add(time.Duration(i)*time.Second).Unix(), i))
-		require.NoError(t, os.WriteFile(name, []byte("{}\n"), 0o600))
-		stamp := base.Add(time.Duration(i) * time.Second)
-		require.NoError(t, os.Chtimes(name, stamp, stamp))
-	}
-	pruneVaneNativeFiles(dir)
-	entries, err := os.ReadDir(dir)
-	require.NoError(t, err)
-	require.Len(t, entries, vaneNativeRetainedFiles, "rotated files are capped")
-	_, err = os.Stat(filepath.Join(dir, "vane-native-v1.run.0.0.jsonl.ready"))
-	require.True(t, os.IsNotExist(err), "the oldest files go first")
-}
-
-func TestVaneNativeReleaseDeadlineContinuesReload(t *testing.T) {
-	previous := vaneNativeReleaseDeadline
-	vaneNativeReleaseDeadline = 30 * time.Millisecond
-	t.Cleanup(func() { vaneNativeReleaseDeadline = previous })
-	collector := &vaneNativeCollector{
-		registryKey: "deadline-test", references: 1,
-		stop: make(chan struct{}), done: make(chan struct{}), started: make(chan error, 1),
-	}
-	vaneNativeCollectorRegistry.Lock()
-	vaneNativeCollectorRegistry.entries["deadline-test"] = collector
-	vaneNativeCollectorRegistry.Unlock()
-	t.Cleanup(func() {
-		vaneNativeCollectorRegistry.Lock()
-		delete(vaneNativeCollectorRegistry.entries, "deadline-test")
-		vaneNativeCollectorRegistry.Unlock()
-	})
-
-	start := time.Now()
-	releaseVaneNativeCollector(collector)
-	require.Less(t, time.Since(start), time.Second, "the reload must not wait forever for a stuck collector")
-	require.True(t, collector.stopped, "the stop signal was still delivered")
 }
 
 // TEST-PICK-PROBE-EVIDENCE-01 (2026-11-28 production incident): a node that

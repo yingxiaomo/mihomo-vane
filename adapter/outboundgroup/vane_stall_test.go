@@ -17,13 +17,13 @@ func TestVaneStallSignature(t *testing.T) {
 		clock := newVaneConnTestClock()
 		var observation vaneConnectionCloseObservation
 		controlled := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock,
-			nil, nil, nil, nil,
+			nil, nil, nil,
 			func(closeObservation vaneConnectionCloseObservation) { observation = closeObservation },
-			nil, nil)
+			nil)
 		conn := controlled.(*vaneObservedConn)
 		steps(conn, clock)
 		require.NoError(t, conn.Close())
-		require.NotNil(t, observation.ResponseAt, "the native close must carry the response snapshot")
+		require.NotNil(t, observation.ResponseAt, "the close must carry the response snapshot")
 		return observation
 	}
 
