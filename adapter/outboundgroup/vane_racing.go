@@ -89,6 +89,27 @@ const (
 	// preflight pool (which must finish before the race can start) would
 	// stall for the better part of a minute.
 	vaneRacingPreflightTransferCap = 12 * time.Second
+	// vaneRacingRoundTimeout bounds one whole race round: the preflight pool,
+	// the bounded full probes, the peer compare wait and any 416 retry all
+	// share it. Without it a slow endpoint (or a 416 retry storm of up to four
+	// extra preflights) could hold a race slot for over a minute. Sized just
+	// above the worst normal round (~20s preflight + 8s probe + 2s compare) so
+	// a slow-but-valid node still finishes.
+	vaneRacingRoundTimeout = 32 * time.Second
+	// vaneRacingCapacityBudgetDivisor splits the hourly probe budget so the
+	// auxiliary capacity check can never starve the reconnect race: capacity
+	// may spend at most 1/divisor of the hour, the rest stays available to
+	// racing.
+	vaneRacingCapacityBudgetDivisor = 4
+	// vaneRacingProbeReadIdle bounds a single blocking body Read. A silently
+	// stalled peer (zero bytes after the header) used to hold the probe until
+	// the 8s connection deadline; with this a single stalled Read ends at one
+	// probe window, so the measured window stays close to the real 2s.
+	vaneRacingProbeReadIdle = vaneRacingProbeDuration
+	// vaneRacingMaxHeaderBytes caps how many bytes http.ReadResponse may pull
+	// while parsing response headers. Go's textproto has its own ~10MB cap,
+	// which is far more than a throughput probe needs from a hostile server.
+	vaneRacingMaxHeaderBytes = int64(256 * 1024)
 )
 
 type vaneSwitchMode uint8
@@ -207,6 +228,12 @@ type vaneRacingBudget struct {
 	startedAt time.Time
 	used      int64
 	reserved  int64
+	// capacityUsed / capacityReserved track the capacity-check sub-budget, a
+	// slice of the same hourly pool. Keeping them separate is what stops the
+	// auxiliary capacity probes from starving the reconnect race (Vane #255):
+	// capacity may only spend its slice, racing keeps the rest.
+	capacityUsed     int64
+	capacityReserved int64
 }
 
 type vaneRaceProbeCursor struct {
@@ -406,6 +433,12 @@ func (a *Vane) pruneRaceStateLocked(now time.Time) {
 }
 
 func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, taskID uint64, request vaneRaceRequest, callback func(vaneRaceResult), done func()) {
+	// ROUND-DEADLINE: bound the whole round so a slow endpoint or a 416 retry
+	// storm cannot hold a race slot for over a minute. Every phase (preflight
+	// pool, full probes, compare wait, retries) runs on this ctx.
+	roundCtx, roundCancel := context.WithTimeout(ctx, vaneRacingRoundTimeout)
+	defer roundCancel()
+	ctx = roundCtx
 	defer cancel()
 	noWinner := true
 	stale := false
@@ -1024,6 +1057,8 @@ func (a *Vane) rolloverRaceBudgetLocked(now time.Time) {
 	} else if vaneBudgetHourElapsed(budget.startedAt, now) {
 		budget.startedAt = now
 		budget.used = 0
+		budget.capacityUsed = 0
+		budget.capacityReserved = 0
 		a.racingRuntime.budgetResets++
 	}
 }
@@ -1137,6 +1172,74 @@ func (a *Vane) settleRaceBudget(reserved, actual int64) {
 		a.racingRuntime.budget.reserved = 0
 	}
 	a.racingRuntime.budget.used += actual
+	a.racingRuntime.mu.Unlock()
+}
+
+// reserveCapacityBudgetBytes is the capacity-check twin of
+// reserveRaceBudgetBytes: it draws from a bounded slice of the same hourly
+// pool (vaneRacingCapacityBudgetDivisor), so repeated low-throughput capacity
+// probes cannot exhaust the budget the reconnect race needs. Bytes it spends
+// still count against the shared used total; only the sub-quota is new.
+func (a *Vane) reserveCapacityBudgetBytes(count int, per int64, now time.Time) []int64 {
+	if count <= 0 || per <= 0 {
+		return nil
+	}
+	a.racingRuntime.mu.Lock()
+	defer a.racingRuntime.mu.Unlock()
+	a.rolloverRaceBudgetLocked(now)
+	budget := &a.racingRuntime.budget
+	available := a.racing.budgetBytesHour - budget.used - budget.reserved
+	capacityQuota := a.racing.budgetBytesHour / vaneRacingCapacityBudgetDivisor
+	if capacityQuota < per {
+		// A tiny configured pool must still allow at least one check.
+		capacityQuota = per
+	}
+	capacityAvailable := capacityQuota - budget.capacityUsed - budget.capacityReserved
+	if capacityAvailable < available {
+		available = capacityAvailable
+	}
+	minimum := vaneRacingMinimumReservation
+	if per < minimum {
+		minimum = per
+	}
+	limits := make([]int64, 0, count)
+	for len(limits) < count && available >= minimum {
+		limit := per
+		if available < limit {
+			limit = available
+		}
+		limits = append(limits, limit)
+		budget.reserved += limit
+		budget.capacityReserved += limit
+		available -= limit
+	}
+	return limits
+}
+
+func (a *Vane) settleCapacityBudget(reserved, actual int64) {
+	if reserved <= 0 {
+		return
+	}
+	if actual < 0 {
+		actual = 0
+	}
+	if actual > reserved {
+		actual = reserved
+	}
+	a.racingRuntime.mu.Lock()
+	a.rolloverRaceBudgetLocked(a.clock.Now())
+	if a.racingRuntime.budget.capacityReserved >= reserved {
+		a.racingRuntime.budget.capacityReserved -= reserved
+	} else {
+		a.racingRuntime.budget.capacityReserved = 0
+	}
+	if a.racingRuntime.budget.reserved >= reserved {
+		a.racingRuntime.budget.reserved -= reserved
+	} else {
+		a.racingRuntime.budget.reserved = 0
+	}
+	a.racingRuntime.budget.used += actual
+	a.racingRuntime.budget.capacityUsed += actual
 	a.racingRuntime.mu.Unlock()
 }
 
@@ -1361,7 +1464,9 @@ func preflightVaneRange(ctx context.Context, proxy C.Proxy, metadata C.Metadata,
 	if err := request.Write(tlsConn); err != nil {
 		return vanePreflightResult{reason: "write-error"}, 0
 	}
-	response, err := http.ReadResponse(bufio.NewReader(tlsConn), request)
+	headerReader := &vaneBoundedHeaderReader{r: tlsConn, n: vaneRacingMaxHeaderBytes}
+	response, err := http.ReadResponse(bufio.NewReader(headerReader), request)
+	headerReader.n = -1 // headers parsed: stream the body unthrottled
 	if err != nil {
 		return vanePreflightResult{reason: "response-error"}, 0
 	}
@@ -1440,6 +1545,35 @@ func vanePreflightRangeFor(endpoint *url.URL) int64 {
 		limit = vaneRacingPreflightRangeBytes
 	}
 	return limit
+}
+
+// errVaneHeaderTooLarge is returned by vaneBoundedHeaderReader once the header
+// budget is spent, so http.ReadResponse fails fast instead of buffering an
+// unbounded header.
+var errVaneHeaderTooLarge = errors.New("vane: probe response headers exceed limit")
+
+// vaneBoundedHeaderReader caps how many bytes http.ReadResponse may pull while
+// it parses response headers. Go's textproto caps headers at ~10MB, which is
+// far more than a throughput probe needs; this tightens it to
+// vaneRacingMaxHeaderBytes. Once the header phase is done the caller sets
+// n = -1 so the body streams without a limit.
+type vaneBoundedHeaderReader struct {
+	r io.Reader
+	n int64 // remaining header budget; < 0 means unbounded (body phase)
+}
+
+func (l *vaneBoundedHeaderReader) Read(p []byte) (int, error) {
+	if l.n == 0 {
+		return 0, errVaneHeaderTooLarge
+	}
+	if l.n > 0 && int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	n, err := l.r.Read(p)
+	if l.n > 0 {
+		l.n -= int64(n)
+	}
+	return n, err
 }
 
 func probeVaneCapability(ctx context.Context, proxy C.Proxy, endpoint *url.URL, byteLimit int64) vaneProbeResult {
@@ -1534,7 +1668,9 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 		}
 		return vaneProbeResult{reason: "write-error"}
 	}
-	response, err := http.ReadResponse(bufio.NewReader(tlsConn), request)
+	headerReader := &vaneBoundedHeaderReader{r: tlsConn, n: vaneRacingMaxHeaderBytes}
+	response, err := http.ReadResponse(bufio.NewReader(headerReader), request)
+	headerReader.n = -1 // headers parsed: stream the body unthrottled
 	if err != nil {
 		if errors.Is(probeCtx.Err(), context.Canceled) {
 			return vaneProbeResult{reason: "canceled"}
@@ -1565,6 +1701,12 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 	var warmupAt time.Time
 	var warmupTotal int64
 	for total < byteLimit {
+		// PROBE-READ-IDLE: cap each blocking body Read at one probe window so a
+		// silently stalled peer (zero bytes after the header) ends the window
+		// near 2s instead of holding until the 8s connection deadline. A peer
+		// that keeps trickling returns sooner and the window check below still
+		// ends the probe on time.
+		_ = conn.SetReadDeadline(time.Now().Add(vaneRacingProbeReadIdle))
 		if time.Since(started) >= vaneRacingProbeDuration {
 			if total == 0 {
 				return vaneProbeResult{reason: "zero-bytes", duration: time.Since(started)}
