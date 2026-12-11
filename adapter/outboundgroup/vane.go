@@ -1115,6 +1115,17 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	if len(throughputProfiles) > 0 {
 		snapshot.Runtime.ThroughputProfiles = throughputProfiles
 	}
+	// The node-pool distribution per scoring dimension. Values are gathered
+	// here, under the same locks as the throughput profiles; the sort and
+	// the percentile math run after the unlocks below, so the read never
+	// holds a.mu for the computation.
+	var distributionSnapshots []vaneMetricsSnapshot
+	for _, state := range a.nodes {
+		if state == nil {
+			continue
+		}
+		distributionSnapshots = append(distributionSnapshots, vaneMergedNodeSnapshot(state, now))
+	}
 	if a.exploration.enabled {
 		snapshot.Runtime.ExplorationSince = a.explorationSince
 		snapshot.Runtime.ExplorationScopes = make([]VaneDiagnosticExplorationScope, 0, vaneExplorationScopeCount)
@@ -1135,6 +1146,11 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	learningState := a.learning
 	a.learning.mu.Unlock()
 	a.mu.Unlock()
+	// Distributions are computed from the gathered snapshots only — no lock
+	// is held for the sort.
+	if len(distributionSnapshots) > 0 {
+		snapshot.Distributions = vaneDistributionsFromSnapshots(distributionSnapshots)
+	}
 	a.racingRuntime.mu.Lock()
 	for _, capability := range a.racingRuntime.capabilities {
 		if !capability.observedAt.IsZero() && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
