@@ -17,6 +17,7 @@ func TestVaneRestoreUnusableIsMarked(t *testing.T) {
 		err := s.restore([]byte(`{"schemaVersion":1}`))
 		require.ErrorIs(t, err, errVaneStateUnusable)
 		require.Contains(t, err.Error(), "unsupported node-state schema")
+		require.True(t, s.writeBlocked, "an old schema is read-only so its row is not clobbered (#257)")
 	})
 
 	t.Run("group mismatch", func(t *testing.T) {

@@ -509,9 +509,10 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 	}
 	if snapshot.SchemaVersion != VaneLearningSchemaVersion {
-		if snapshot.SchemaVersion > VaneLearningSchemaVersion {
-			s.writeBlocked = true
-		}
+		// Any non-current schema is read-only: writing it back through the old
+		// token would silently overwrite a row this build cannot interpret
+		// (#257). Wait for an explicit migration instead of an in-place clobber.
+		s.writeBlocked = true
 		return fmt.Errorf("%w: unsupported node-state schema %d", errVaneStateUnusable, snapshot.SchemaVersion)
 	}
 	if snapshot.Group != s.group {
