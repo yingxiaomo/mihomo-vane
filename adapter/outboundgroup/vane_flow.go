@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
 	"sort"
 	"strings"
@@ -1032,7 +1033,7 @@ func (f *vaneFlow) rttDegradedLocked(latency time.Duration) bool {
 // with no steady rate yet cannot be judged against itself, so its opening
 // windows are the only rate it has. The caller holds f.mu.
 func (f *vaneFlow) updateSteadyLocked(bps float64) {
-	if bps <= 0 {
+	if bps <= 0 || math.IsNaN(bps) || math.IsInf(bps, 0) {
 		return
 	}
 	if f.steadyWindows == 0 {
@@ -1044,7 +1045,7 @@ func (f *vaneFlow) updateSteadyLocked(bps float64) {
 }
 
 func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
-	if f == nil || sample.BitsPerSecond <= 0 {
+	if f == nil || sample.BitsPerSecond <= 0 || math.IsNaN(sample.BitsPerSecond) || math.IsInf(sample.BitsPerSecond, 0) {
 		return nil
 	}
 	if !f.group.vaneIdentityCurrent(f.candidate, f.identity, f.nodeEpoch) {
