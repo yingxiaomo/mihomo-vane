@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,8 +107,8 @@ func TestVaneRaceSlowProbeEndsWithinDeadline(t *testing.T) {
 	group.runReconnectRace(ctx, cancel, 2, request, func(r vaneRaceResult) { won <- r.winner.name }, nil)
 	elapsed := time.Since(started)
 
-	require.Less(t, elapsed, 8*time.Second,
-		"a silently stalled probe must end at the read-idle window, keeping the round well under the 32s bound")
+	require.Less(t, elapsed, 5*time.Second,
+		"a silently stalled probe must end at one ~2s read-idle window (tight bound, not the 8s connection deadline)")
 	require.Less(t, elapsed, vaneRacingRoundTimeout)
 	select {
 	case name := <-won:
@@ -161,9 +162,11 @@ func TestVaneRaceSurvivesCapacityBudgetExhaustion(t *testing.T) {
 // and each attempt dials a fresh connection, so the call returns a non-2xx well
 // under the round timeout rather than blowing the race round past its budget.
 func TestVanePreflight416StormBounded(t *testing.T) {
+	var requests atomic.Int32
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		// 416 with no Content-Range: the probe can only guess rangeBytes/4 and
 		// keeps shrinking, exercising the bounded retry loop.
+		requests.Add(1)
 		writer.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 	}))
 	server.EnableHTTP2 = false
@@ -181,6 +184,12 @@ func TestVanePreflight416StormBounded(t *testing.T) {
 	elapsed := time.Since(started)
 
 	require.Equal(t, "non-2xx", result.reason, "a 416 storm must end as a failed preflight, not a hang")
-	require.Less(t, elapsed, 10*time.Second, "bounded retries must finish far below the round timeout")
+	// The retry loop caps at 4 extra attempts (#255 review): one initial request
+	// plus at most four retries, so the server must see <=5 requests. Dropping
+	// the `attempts < 4` bound lets the shrinking loop run further and trips this
+	// assertion — which is exactly the case the nit asked us to pin.
+	require.LessOrEqual(t, int(requests.Load()), 5, "preflight 416 retries must stay bounded to at most 4")
+	require.Greater(t, int(requests.Load()), 1, "the 416 path must actually retry at least once")
+	require.Less(t, elapsed, 6*time.Second, "bounded retries must finish far below the round timeout")
 	require.Less(t, elapsed, vaneRacingRoundTimeout, "a 416 storm must not outlast one race round")
 }

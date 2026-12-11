@@ -275,6 +275,11 @@ func TestVaneProfileCostCurves(t *testing.T) {
 	require.InDelta(t, 0.5, vaneDurationCost(10, 10, 300), 1e-9)
 	require.Zero(t, vaneDurationCost(300, 10, 300))
 	require.Zero(t, vaneDurationCost(600, 10, 300))
+	// Guard branch (#275 review): a non-positive or ill-formed lifetime is
+	// neutral, not the worst — it must not trip the log at zero.
+	require.InDelta(t, 0.5, vaneDurationCost(0, 10, 300), 1e-9)
+	require.InDelta(t, 0.5, vaneDurationCost(-5, 10, 300), 1e-9)
+	require.InDelta(t, 0.5, vaneDurationCost(5, 10, 10), 1e-9) // bad <= good guard
 
 	// DownloadTotal: neutral at/below 1 MiB, best at/over 100 MiB, and smooth
 	// across the old 1 MiB cliff (log10(1 MiB) ≈ 6.02). Measuring a little
@@ -284,4 +289,28 @@ func TestVaneProfileCostCurves(t *testing.T) {
 	require.InDelta(t, 0.25, vaneDownloadTotalCost(7), 1e-9)
 	require.Zero(t, vaneDownloadTotalCost(9))
 	require.Less(t, math.Abs(vaneDownloadTotalCost(6.02)-vaneDownloadTotalCost(6.0)), 0.02, "no cliff across the old 1 MiB boundary")
+}
+
+// DOWNLOAD-TOTAL-ESTIMATE-SMOOTH (#275 review): the "no cliff" property must be
+// asserted on the estimate path, not just the bare cost function. A total just
+// under and just over the old 1 MiB gate must BOTH be measured (invalid only at
+// zero) and must score continuously; before #275 the estimator returned an
+// invalid estimate below 1 MiB, which fell back to the neutral missing cost and
+// then jumped to a worst-case cost the moment a node crossed 1 MiB.
+func TestVaneDownloadTotalEstimateSmoothAcrossMiB(t *testing.T) {
+	now := time.Now()
+	below := vaneNodeState{downloadTotal: (1 << 20) - 1, totalsAt: now}
+	above := vaneNodeState{downloadTotal: (1 << 20) + 1, totalsAt: now}
+
+	belowEstimate := below.downloadTotalEstimate(now)
+	aboveEstimate := above.downloadTotalEstimate(now)
+	require.True(t, belowEstimate.valid, "just under 1 MiB must be measured, not treated as missing")
+	require.True(t, aboveEstimate.valid, "just over 1 MiB must be measured")
+
+	belowCost := vaneMetricCost(belowEstimate, vaneMetricDownloadTotal, vaneDownloadTotalCost)
+	aboveCost := vaneMetricCost(aboveEstimate, vaneMetricDownloadTotal, vaneDownloadTotalCost)
+	require.InDelta(t, belowCost, aboveCost, 0.02,
+		"the score must not jump across the old 1 MiB gate")
+	require.InDelta(t, 0.5, belowCost, 0.02,
+		"a little traffic scores the neutral missing cost, never the worst")
 }
