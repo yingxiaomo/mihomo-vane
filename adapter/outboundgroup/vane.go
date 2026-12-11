@@ -666,7 +666,17 @@ func vaneDurationOption(name string, seconds *int, fallback time.Duration) (time
 	return time.Duration(*seconds) * time.Second, nil
 }
 
+// errVaneClosed is returned when a dial arrives after the group was closed, so
+// a stale reference cannot open a fresh connection through a dead group (#256).
+var errVaneClosed = errors.New("vane group is closed")
+
 func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	if closed {
+		return nil, errVaneClosed
+	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportTCP, true, true)
 	proxy, handoff, exploration := decision.proxy, decision.handoff, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch

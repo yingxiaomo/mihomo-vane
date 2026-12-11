@@ -572,10 +572,14 @@ func (a *Vane) flowWatchdogLoop() {
 const vaneWatchdogWorkers = 16
 
 func (a *Vane) runFlowWatchdogTick(now time.Time) {
+	// The tick watches the group's own racing context so a Close cancels it
+	// promptly: the worker pool and the job feed both stop on ctx.Done instead
+	// of running to completion after the group is gone (#256).
+	ctx := a.racingRuntime.ctx
 	a.expireHandoffs(now)
-	// The per-tick liveness allowance is now shared by the pool workers, so
-	// it is an atomic: two flows on different nodes must not both spend the
-	// last slot.
+	// The per-tick liveness allowance is shared by the pool workers, so the
+	// counter is atomic and a worker claims a slot with an add-then-check
+	// (claimLivenessSlot). The store resets the tick's tally.
 	a.livenessThisTick.Store(0)
 	a.flowsMu.Lock()
 	flows := make([]*vaneFlow, 0, len(a.flowSet))
@@ -596,15 +600,29 @@ func (a *Vane) runFlowWatchdogTick(now time.Time) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for flow := range jobs {
-				// Backlog first: the synthetic window below must already see it.
-				flow.noteBacklog(now)
-				flow.observeSyntheticStall(now)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case flow, ok := <-jobs:
+					if !ok {
+						return
+					}
+					// Backlog first: the synthetic window below must already see it.
+					flow.noteBacklog(now)
+					flow.observeSyntheticStall(now)
+				}
 			}
 		}()
 	}
 	for _, flow := range flows {
-		jobs <- flow
+		select {
+		case jobs <- flow:
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return
+		}
 	}
 	close(jobs)
 	wg.Wait()

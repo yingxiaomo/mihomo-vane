@@ -125,6 +125,17 @@ func (a *Vane) proxyForNode(name string) C.Proxy {
 // flows' checks, so one slow node no longer stalls the tick for everyone
 // else. That is bounded twice: a verdict is reused for its trust window, and
 // at most vaneLivenessPerTick checks run per tick.
+// claimLivenessSlot reserves one of the tick's vaneLivenessPerTick liveness
+// handshakes. The add-then-check is atomic, so concurrent pool workers can
+// never over-spend the cap the way a load-then-add would (#256).
+func (a *Vane) claimLivenessSlot() bool {
+	if a.livenessThisTick.Add(1) > vaneLivenessPerTick {
+		a.livenessThisTick.Add(-1)
+		return false
+	}
+	return true
+}
+
 func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if a.racing.liveness == nil || f.target == "" {
 		return true, false
@@ -139,10 +150,9 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if cached && !state.at.IsZero() && now.Sub(state.at) < state.trust {
 		return !state.ok, true
 	}
-	if a.livenessThisTick.Load() >= vaneLivenessPerTick {
+	if !a.claimLivenessSlot() {
 		return false, false
 	}
-	a.livenessThisTick.Add(1)
 	proxy := a.proxyForNode(f.candidate)
 	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 	defer cancel()
