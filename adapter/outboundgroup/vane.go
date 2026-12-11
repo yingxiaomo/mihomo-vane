@@ -426,6 +426,10 @@ type Vane struct {
 	// stops with racingRuntime.ctx on Close.
 	flowSet      map[*vaneFlow]struct{}
 	watchdogOnce sync.Once
+	// watchdogMu guards watchdogDone: the tick goroutine's exit signal that
+	// Close waits on (bounded) so a close leaves no residual tick (#268).
+	watchdogMu   sync.Mutex
+	watchdogDone chan struct{}
 	// livenessThisTick counts the VERIFY-STALL handshakes of the current
 	// watchdog tick. It is shared by the tick's worker pool, so it is an
 	// atomic instead of a plain counter.
@@ -1147,6 +1151,25 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 func (a *Vane) Providers() []P.ProxyProvider { return a.providers }
 func (a *Vane) Proxies() []C.Proxy           { return a.GetProxies(false) }
 
+// vaneWatchdogCloseWait bounds how long Close waits for the stall ticker to
+// exit after the racing context is canceled. The watchdog never takes a lock
+// Close still holds, so this is a wait-for-exit; the bound only guards a
+// pathological in-flight handshake (#268).
+const vaneWatchdogCloseWait = 2 * time.Second
+
+func (a *Vane) waitWatchdogQuiet(timeout time.Duration) {
+	a.watchdogMu.Lock()
+	done := a.watchdogDone
+	a.watchdogMu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
 func (a *Vane) Close() error {
 	// Learning generations share one canonical durable owner. The native
 	// collector has independent reference counting, so a changed collector
@@ -1163,6 +1186,10 @@ func (a *Vane) Close() error {
 	a.activationMu.Unlock()
 	a.cancelPendingHandoffs("group-closed")
 	a.stopRacing()
+	// The racing context is canceled above; wait (bounded) for the stall ticker
+	// to actually exit so Close leaves no residual goroutine (#268). The
+	// watchdog never takes a lock Close still holds, so this cannot deadlock.
+	a.waitWatchdogQuiet(vaneWatchdogCloseWait)
 	releaseVaneNativeCollector(collector)
 	return nil
 }

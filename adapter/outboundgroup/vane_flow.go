@@ -528,7 +528,14 @@ func (a *Vane) trackFlow(flow *vaneFlow) {
 	a.flowSet[flow] = struct{}{}
 	a.flowsMu.Unlock()
 	a.watchdogOnce.Do(func() {
-		go a.flowWatchdogLoop()
+		done := make(chan struct{})
+		a.watchdogMu.Lock()
+		a.watchdogDone = done
+		a.watchdogMu.Unlock()
+		go func() {
+			defer close(done)
+			a.flowWatchdogLoop()
+		}()
 	})
 }
 
