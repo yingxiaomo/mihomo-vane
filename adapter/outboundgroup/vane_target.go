@@ -507,7 +507,7 @@ func (a *Vane) seedStateFromLearning(flow *vaneFlow, state vaneTargetFailureStat
 }
 
 func (a *Vane) recordTargetEvidenceLocked(key vaneTargetKey, member vaneMemberLease, bitsPerSecond float64, degraded bool, now time.Time) {
-	if bitsPerSecond <= 0 || !a.memberLeaseCurrentLocked(member) {
+	if bitsPerSecond <= 0 || math.IsNaN(bitsPerSecond) || math.IsInf(bitsPerSecond, 0) || !a.memberLeaseCurrentLocked(member) {
 		return
 	}
 	a.targetEvidence[vaneTargetEvidenceKey{target: key, member: member}] = vaneTargetEvidence{
