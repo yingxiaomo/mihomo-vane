@@ -208,6 +208,11 @@ func TestVaneReopenMigratesLegacyRowOnOwner(t *testing.T) {
 	require.Nil(t, owner.store)
 	owner.reopenAfterLoadFailure(store)
 
+	// Give any (buggy) orphan persistLoop a chance to grab the lease first, so
+	// the token-fencing half of this test actually runs the conflict case when
+	// the fix is reverted (#273 review). On correct code there is no orphan.
+	time.Sleep(200 * time.Millisecond)
+
 	require.NotNil(t, owner.store)
 	require.False(t, owner.writeBlocked)
 	require.Equal(t, 2, owner.schemaMigratedFrom)
@@ -228,4 +233,63 @@ func TestVaneReopenMigratesLegacyRowOnOwner(t *testing.T) {
 	owner.schedulePersistLocked(now)
 	owner.mu.Unlock()
 	require.NoError(t, owner.flush())
+}
+
+// TestVaneAcquireSchedulesLegacyRewrite pins that the registry acquire path also
+// rewrites a legacy row: dropping that call left the whole suite green, so this
+// covers it directly (#273 review).
+func TestVaneAcquireSchedulesLegacyRewrite(t *testing.T) {
+	now := time.Now().UTC()
+	legacy := vaneLearningSnapshot{
+		SchemaVersion: 2,
+		Group:         "acquired",
+		UpdatedAt:     now,
+		Nodes: []vanePersistedNode{{
+			Name:     "delta",
+			Identity: "test:delta",
+			LastSeen: now,
+			TCP: vanePersistedMetrics{
+				Throughput: vanePersistedDualMetric{
+					Fast: vanePersistedDecayLayer{Weight: 3, Sum: 30, UpdatedAt: now, Valid: true},
+					Slow: vanePersistedDecayLayer{Weight: 1, Sum: 10, UpdatedAt: now, Valid: true},
+				},
+			},
+		}},
+	}
+	payload, err := json.Marshal(legacy)
+	require.NoError(t, err)
+
+	key := vaneLearningStorageKey("acquired")
+	store := newVaneLearningTestStore()
+	store.data[key] = payload
+
+	// Isolate the global registry: leftover entries from earlier tests could
+	// push it to capacity and degrade acquire into a no-store candidate, which
+	// would mask the rewrite this test pins (#273 review).
+	vaneLearningRegistry.Lock()
+	savedEntries := vaneLearningRegistry.entries
+	savedFactory := vaneLearningRegistry.storeFactory
+	vaneLearningRegistry.entries = make(map[string]*vaneLearningState)
+	vaneLearningRegistry.storeFactory = func() vaneLearningStore { return store }
+	vaneLearningRegistry.Unlock()
+	t.Cleanup(func() {
+		vaneLearningRegistry.Lock()
+		vaneLearningRegistry.entries = savedEntries
+		vaneLearningRegistry.storeFactory = savedFactory
+		vaneLearningRegistry.Unlock()
+	})
+
+	candidate := acquireVaneLearningState("acquired", vaneSystemClock{}, time.Hour, 16)
+	require.NotNil(t, candidate)
+	require.False(t, candidate.writeBlocked)
+	require.Equal(t, 2, candidate.schemaMigratedFrom)
+	require.Equal(t, 1, candidate.restoredNodes)
+	require.NoError(t, candidate.flush())
+
+	var migrated vaneLearningSnapshot
+	require.NoError(t, json.Unmarshal(store.payload(key), &migrated))
+	require.Equal(t, VaneLearningSchemaVersion, migrated.SchemaVersion,
+		"the acquire path must rewrite the legacy row at the current schema")
+	require.Len(t, migrated.Nodes, 1)
+	require.Equal(t, "delta", migrated.Nodes[0].Name)
 }

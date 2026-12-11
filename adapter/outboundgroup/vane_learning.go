@@ -426,7 +426,11 @@ func (s *vaneLearningState) reopenAfterLoadFailure(store vaneLearningStore) {
 		return
 	}
 	s.store = loaded.store
-	s.storeToken = loaded.storeToken
+	// Deep-copy the token: the loaded snapshot's array would otherwise be shared
+	// with the throwaway state, and a stale writer's append(s.storeToken[:0], ...)
+	// would rewrite the live owner's token in place, silently defeating the CAS
+	// fence (#273 review).
+	s.storeToken = append([]byte(nil), loaded.storeToken...)
 	s.available = loaded.available
 	s.writeBlocked = s.writeBlocked || loaded.writeBlocked
 	s.schemaMigratedFrom = loaded.schemaMigratedFrom
