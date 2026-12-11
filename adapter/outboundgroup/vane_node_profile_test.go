@@ -269,11 +269,19 @@ func TestVaneProfileCostCurves(t *testing.T) {
 	require.Equal(t, 1.0, vaneLossCost(0.5))
 	require.InDelta(t, 0.5, vaneLossCost(0.03), 1e-9)
 
-	require.Equal(t, 1.0, vaneDurationCost(1, 10, 300))
+	// Duration: neutral at/below the good anchor, best at/over the bad anchor,
+	// log-linear in between. No cliff: 1s and 10s sockets both sit at neutral.
+	require.InDelta(t, 0.5, vaneDurationCost(1, 10, 300), 1e-9)
+	require.InDelta(t, 0.5, vaneDurationCost(10, 10, 300), 1e-9)
+	require.Zero(t, vaneDurationCost(300, 10, 300))
 	require.Zero(t, vaneDurationCost(600, 10, 300))
-	require.InDelta(t, 0.5, vaneDurationCost(155, 10, 300), 1e-9)
 
-	require.Equal(t, 1.0, vaneDownloadTotalCost(5))
+	// DownloadTotal: neutral at/below 1 MiB, best at/over 100 MiB, and smooth
+	// across the old 1 MiB cliff (log10(1 MiB) ≈ 6.02). Measuring a little
+	// never ranks below the neutral missing cost.
+	require.InDelta(t, 0.5, vaneDownloadTotalCost(5), 1e-9)
+	require.InDelta(t, 0.5, vaneDownloadTotalCost(6), 1e-9)
+	require.InDelta(t, 0.25, vaneDownloadTotalCost(7), 1e-9)
 	require.Zero(t, vaneDownloadTotalCost(9))
-	require.InDelta(t, 0.5, vaneDownloadTotalCost(7), 1e-9)
+	require.Less(t, math.Abs(vaneDownloadTotalCost(6.02)-vaneDownloadTotalCost(6.0)), 0.02, "no cliff across the old 1 MiB boundary")
 }

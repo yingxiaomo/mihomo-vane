@@ -966,20 +966,31 @@ func vaneLossCost(rate float64) float64 {
 	return vaneClamp((rate-0.01)/0.04, 0, 1)
 }
 
-// vaneDurationCost maps the mean socket lifetime onto a cost: linear between
-// the good (10s) and bad (300s) anchors, where a socket at or under the good
-// anchor scores the worst (1.0) and one at or over the bad anchor the best (0).
-// Longer survival reads as stability; a short-lived socket is treated as
-// unproven rather than neutral.
+// vaneDurationCost maps the mean socket lifetime onto a cost on a log scale
+// between the good (10s) and bad (300s) anchors: a socket at or under the good
+// anchor scores the neutral missing cost (0.5) and one at or over the bad
+// anchor the best (0); longer survival reads as stability. DURATION-SMOOTH
+// (#253): the low end sits at neutral, not the worst. The old linear curve
+// scored every socket under 10s at 1.0 (0/10), punishing nodes for carrying
+// ordinary short connections; "unproven" must mean neutral, not worst. The log
+// scale also removes the steep linear cliff right above the 10s anchor.
 func vaneDurationCost(seconds, good, bad float64) float64 {
-	return 1 - vaneClamp((seconds-good)/(bad-good), 0, 1)
+	if seconds <= 0 || good <= 0 || bad <= good {
+		return 0.5
+	}
+	return 0.5 * (1 - vaneClamp((math.Log(seconds)-math.Log(good))/(math.Log(bad)-math.Log(good)), 0, 1))
 }
 
-// vaneDownloadTotalCost takes log10(bytes): at or under 1 MiB (10^6) a node
-// scores the worst (1.0), 10 MiB (10^7) is neutral (0.5), and 100 MiB (10^8) or
-// more is fully proven (0). Linear bytes would let the oldest node win forever.
+// vaneDownloadTotalCost takes log10(bytes) and is a smooth, monotone
+// "more proven = better" curve with no cliff: a node that has only pushed a
+// few bytes scores the neutral missing cost (0.5, the same as "never
+// measured"), 10 MiB (10^7) sits at 0.25, and 100 MiB (10^8) or more is fully
+// proven (0). DOWNLOAD-TOTAL-SMOOTH (#253): the old curve pinned everything
+// under 1 MiB at the worst (1.0) and dropped to ~0.1/10 the moment a node
+// crossed 1 MiB. Anchoring the low end at the neutral cost removes that cliff
+// and means measuring a little never ranks a node below leaving it unmeasured.
 func vaneDownloadTotalCost(logBytes float64) float64 {
-	return 1 - vaneClamp((logBytes-6)/2, 0, 1)
+	return 0.5 * (1 - vaneClamp((logBytes-6)/2, 0, 1))
 }
 
 // vaneLatencyHardCapMs is a hard pick-time filter: a node whose live-window

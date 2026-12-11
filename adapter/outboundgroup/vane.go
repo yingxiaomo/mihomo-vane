@@ -300,7 +300,13 @@ func (s vaneNodeState) durationEstimate(now time.Time) vaneMetricEstimate {
 }
 
 func (s vaneNodeState) downloadTotalEstimate(now time.Time) vaneMetricEstimate {
-	if !s.profileFresh(now, s.totalsAt) || s.downloadTotal < 1<<20 {
+	// DOWNLOAD-TOTAL-SMOOTH (#253): only zero bytes is "unmeasured". The old
+	// 1 MiB gate made everything under 1 MiB fall back to the neutral missing
+	// cost (5.0/10) and then jump to ~0.1/10 the instant a node crossed 1 MiB.
+	// Any positive total now feeds the smooth vaneDownloadTotalCost curve, whose
+	// low end equals the missing cost, so the transition across 1 MiB is
+	// continuous and measuring a little can never rank a node below unmeasured.
+	if !s.profileFresh(now, s.totalsAt) || s.downloadTotal == 0 {
 		return vaneMetricEstimate{}
 	}
 	return vaneMetricEstimate{value: math.Log10(float64(s.downloadTotal)), evidence: 1, confidence: 1, valid: true}
