@@ -780,6 +780,10 @@ func prepareVaneNativeFeatures(metadata *C.Metadata, proxy C.Proxy, group string
 	}
 }
 
+// vaneNativeFeatureHash maps a categorical feature (ASN, host, IP, group) into a
+// fixed bucket count for the model. FNV-1a without a key is deliberate: this is
+// the hashing trick for feature encoding, not a MAC -- determinism across
+// restarts matters and there is no secret to protect (#258).
 func vaneNativeFeatureHash(text string, buckets uint32) float64 {
 	if text == "" || buckets == 0 {
 		return 0
