@@ -106,6 +106,11 @@ const (
 	// the 8s connection deadline; with this a single stalled Read ends at one
 	// probe window, so the measured window stays close to the real 2s.
 	vaneRacingProbeReadIdle = vaneRacingProbeDuration
+	// vaneRacingPreflightReadIdle bounds a single blocking preflight body Read.
+	// A silently stalled body used to hold until the ≤12s transfer budget; with
+	// this it ends at one idle window, while a peer that keeps trickling returns
+	// sooner and the transfer budget still bounds the total (#255).
+	vaneRacingPreflightReadIdle = vaneRacingProbeReadIdle
 	// vaneRacingMaxHeaderBytes caps how many bytes http.ReadResponse may pull
 	// while parsing response headers. Go's textproto has its own ~10MB cap,
 	// which is far more than a throughput probe needs from a hostile server.
@@ -1486,8 +1491,27 @@ func preflightVaneRange(ctx context.Context, proxy C.Proxy, metadata C.Metadata,
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return vanePreflightResult{reason: "non-2xx"}, 0
 	}
-	read, err := io.CopyN(io.Discard, body, rangeBytes)
-	if err != nil && !errors.Is(err, io.EOF) {
+	// PREFLIGHT-READ-IDLE (#255): cap each blocking body Read at one idle
+	// window. A silently stalled body ends near 2s instead of holding until the
+	// ≤12s transfer budget; a peer that keeps trickling returns sooner, and the
+	// same transfer budget still bounds the total.
+	var read int64
+	var readErr error
+	buffer := make([]byte, 32*1024)
+	for read < rangeBytes {
+		_ = conn.SetReadDeadline(time.Now().Add(vaneRacingPreflightReadIdle))
+		want := int64(len(buffer))
+		if remaining := rangeBytes - read; remaining < want {
+			want = remaining
+		}
+		n, err := body.Read(buffer[:want])
+		read += int64(n)
+		if err != nil {
+			readErr = err
+			break
+		}
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return vanePreflightResult{reason: "read-error", bytes: read}, 0
 	}
 	if read == 0 {

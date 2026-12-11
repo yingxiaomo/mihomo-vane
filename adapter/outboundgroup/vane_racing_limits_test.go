@@ -193,3 +193,34 @@ func TestVanePreflight416StormBounded(t *testing.T) {
 	require.Less(t, elapsed, 6*time.Second, "bounded retries must finish far below the round timeout")
 	require.Less(t, elapsed, vaneRacingRoundTimeout, "a 416 storm must not outlast one race round")
 }
+
+// PREFLIGHT-READ-IDLE (Vane #255): a preflight body that sends its header then
+// goes silent must end at one read-idle window instead of holding until the
+// ≤12s transfer budget. Before the per-read deadline it blocked the full
+// budget.
+func TestVanePreflightStalledBodyEndsWithinReadIdle(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+		if flusher, ok := writer.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-request.Context().Done() // header only, then silence
+	}))
+	server.EnableHTTP2 = false
+	server.StartTLS()
+	defer server.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	tlsConfig := &tls.Config{RootCAs: pool, ServerName: "example.com"}
+	endpoint, err := url.Parse(server.URL + "/stalled")
+	require.NoError(t, err)
+
+	started := time.Now()
+	result := preflightVaneCandidateWithTLSConfig(t.Context(), newVaneNetworkTestProxy("pf-idle"), endpoint, 64*1024, tlsConfig)
+	elapsed := time.Since(started)
+
+	require.Equal(t, "read-error", result.reason, "a silently stalled preflight body must fail as a read error")
+	require.Less(t, elapsed, 4*time.Second,
+		"a stalled preflight body must end at one ~2s read-idle window, not the ≤12s transfer budget")
+}
