@@ -216,9 +216,11 @@ type vaneLearningState struct {
 	storeToken    []byte
 	writeBlocked  bool
 	// schemaMigratedFrom records the legacy schema a restored row was written
-	// with (0 = current). The constructor rewrites such a row at the current
-	// schema instead of leaving it permanently read-only (#273).
+	// with (0 = current or undecodable). schemaRewrite marks a row that must be
+	// rewritten at the current schema; only the state's owner may schedule that
+	// write, never a throwaway built for a reopen (#273).
 	schemaMigratedFrom int
+	schemaRewrite      bool
 }
 
 type vaneLearningRegistryState struct {
@@ -314,21 +316,6 @@ func newVaneLearningState(group string, clock vaneClock, store vaneLearningStore
 			log.Warnln("Vane: node state for group %s partially restored with %s", group, err.Error())
 		}
 	}
-	if state.schemaMigratedFrom != 0 {
-		// A legacy-schema row was read above: rewrite it at the current schema
-		// now. The lease token from Load still fences the row, so this cannot
-		// clobber a concurrent writer; bumping revision gives the scheduler
-		// something to flush even when the old row carried none (#273). If the
-		// payload was discarded, the rewrite still replaces the unreadable row
-		// with a clean current-schema snapshot rather than leaving it
-		// permanently read-only.
-		state.mu.Lock()
-		if state.revision == 0 {
-			state.revision = 1
-		}
-		state.schedulePersistLocked(state.clock.Now().UTC())
-		state.mu.Unlock()
-	}
 	return state
 }
 
@@ -415,6 +402,9 @@ func acquireVaneLearningState(group string, clock vaneClock, stateTTL time.Durat
 	// publication serialized so a losing first-registration candidate cannot
 	// fence the canonical owner that wins this key.
 	candidate := newVaneLearningState(group, clock, storeFactory(), stateTTL, maxStates)
+	candidate.mu.Lock()
+	candidate.scheduleLegacySchemaRewriteLocked(candidate.clock.Now().UTC())
+	candidate.mu.Unlock()
 	vaneLearningRegistry.access++
 	candidate.lastAccess = vaneLearningRegistry.access
 	vaneLearningRegistry.entries[key] = candidate
@@ -439,6 +429,8 @@ func (s *vaneLearningState) reopenAfterLoadFailure(store vaneLearningStore) {
 	s.storeToken = loaded.storeToken
 	s.available = loaded.available
 	s.writeBlocked = s.writeBlocked || loaded.writeBlocked
+	s.schemaMigratedFrom = loaded.schemaMigratedFrom
+	s.schemaRewrite = loaded.schemaRewrite
 	// Never replace live node pointers or resurrect a pruned incarnation.
 	for key, node := range loaded.nodes {
 		if s.nodes[key] == nil && s.nodeEpochs[key] == 0 {
@@ -452,9 +444,27 @@ func (s *vaneLearningState) reopenAfterLoadFailure(store vaneLearningStore) {
 			s.targets[key] = target
 		}
 	}
-	if s.revision > s.processedRevision && !s.writeBlocked {
+	if s.schemaRewrite {
+		s.scheduleLegacySchemaRewriteLocked(s.clock.Now().UTC())
+	} else if s.revision > s.processedRevision && !s.writeBlocked {
 		s.queuePersistenceLocked(s.clock.Now().UTC(), false)
 	}
+}
+
+// scheduleLegacySchemaRewriteLocked rewrites a legacy-schema row at the current
+// schema. Only the state's owning caller may invoke it: the lease token from
+// Load must stay with the live writer, never an orphan built for a reopen, or
+// the orphan's flush would steal the token and strand the live state on a stale
+// lease (#273).
+func (s *vaneLearningState) scheduleLegacySchemaRewriteLocked(now time.Time) {
+	if !s.schemaRewrite || s.store == nil || s.writeBlocked {
+		return
+	}
+	s.schemaRewrite = false
+	if s.revision == 0 {
+		s.revision = 1
+	}
+	s.schedulePersistLocked(now)
 }
 
 // vaneLearningEvictOldestLocked picks the least-recently-accessed entry.
@@ -525,6 +535,10 @@ func FlushVaneLearningStatesContext(ctx context.Context) error {
 func (s *vaneLearningState) restore(payload []byte) error {
 	var snapshot vaneLearningSnapshot
 	if err := json.Unmarshal(payload, &snapshot); err != nil {
+		// A row that cannot be decoded cannot be a newer schema either: a newer
+		// writer still emits valid JSON. Rewriting it at the current schema is
+		// safe and clears the stale row (#273).
+		s.schemaRewrite = true
 		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 	}
 	if snapshot.SchemaVersion > VaneLearningSchemaVersion {
@@ -537,9 +551,12 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		// Older schemas only ever added fields (v1 carried name/identity/
 		// lastSeen/tcp/udp; everything since is additive and omitempty), so the
 		// loose decode above already populated every field this build reads.
-		// Adopt the row and rewrite it at the current schema instead of
-		// freezing it read-only forever (#273).
+		// v2's p5 telemetry has no field here and is dropped (v3 renamed it to
+		// profile); the scored metrics still restore. Adopt the row and let the
+		// owner rewrite it at the current schema instead of freezing it
+		// read-only forever (#273).
 		s.schemaMigratedFrom = snapshot.SchemaVersion
+		s.schemaRewrite = true
 	}
 	if snapshot.Group != s.group {
 		return fmt.Errorf("%w: node-state group mismatch", errVaneStateUnusable)
