@@ -165,8 +165,12 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 
 // switchAwayOfLocked reports a node's switch-away debt (SWITCH-SCORE).
 // Callers hold a.mu, which is where every mutation of a.nodes happens.
-func (a *Vane) switchAwayOfLocked(name string) int {
-	if state := a.nodes[name]; state != nil {
+// The identity guard keeps the debt with the exact endpoint that earned it:
+// when a provider reload swaps in a new endpoint under the same name, a.nodes
+// may still hold the previous identity's state, and its debt must not count
+// against the new endpoint (#258).
+func (a *Vane) switchAwayOfLocked(name, identity string) int {
+	if state := a.nodes[name]; state != nil && state.identity == identity {
 		return state.switchAway
 	}
 	return 0
@@ -318,10 +322,6 @@ type vaneAnchorKey struct {
 
 type vaneAnchor struct {
 	name string
-	// scoreMicros is written when the anchor is set but read nowhere yet; it is
-	// kept only because vane_test pins it. Remove it together with that test
-	// when the anchor-score bookkeeping is either used or dropped (#258).
-	scoreMicros int64
 }
 
 // vaneStickyChoice is the single per-target state of the simplified kernel
@@ -1469,7 +1469,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			vaneCandidateScore: vaneCandidateScore{
 				name:        proxy.Name(),
 				scoreMicros: parts.total,
-				switchAway:  a.switchAwayOfLocked(proxy.Name()),
+				switchAway:  a.switchAwayOfLocked(proxy.Name(), identity),
 			},
 			identity:               identity,
 			parts:                  parts,
@@ -1700,7 +1700,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// transport's healthy global anchor should change for every target. An
 		// explicit exploration is an observation allocation, not an anchor vote.
 		if explorationSelection == nil && pinned == nil && (!anchorCoolingAnywhere || anchor.name == "" || chosen.name == anchor.name) {
-			a.anchors[anchorKey] = vaneAnchor{name: chosen.name, scoreMicros: chosen.scoreMicros}
+			a.anchors[anchorKey] = vaneAnchor{name: chosen.name}
 		}
 		// STICKY-ANCHOR: sticky is per-target state and must not share the
 		// global anchor's cooling guard. Every handoff cools the node it

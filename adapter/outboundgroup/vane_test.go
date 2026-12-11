@@ -830,7 +830,7 @@ func TestVaneReadOnlyViewsDoNotMutatePolicyState(t *testing.T) {
 	group, _ := newVaneGroupForTest(clock, 10, time.Hour, beta, alpha)
 	setVaneFailureForTest(group, "alpha", vaneTransportTCP, now, 0.25)
 	key := vaneAnchorKey{transport: vaneTransportTCP}
-	group.anchors[key] = vaneAnchor{name: "alpha", scoreMicros: 123}
+	group.anchors[key] = vaneAnchor{name: "alpha"}
 	cooldownKey := vaneCooldownKey{transport: vaneTransportTCP, target: "future.example", port: 443, candidate: "beta"}
 	group.cooldowns[cooldownKey] = now.Add(time.Hour)
 	beforeLastSeen := group.nodes["alpha"].lastObservedAt
@@ -850,7 +850,7 @@ func TestVaneReadOnlyViewsDoNotMutatePolicyState(t *testing.T) {
 	require.Len(t, group.nodes, 1)
 	require.Equal(t, beforeLastSeen, group.nodes["alpha"].lastObservedAt)
 	require.Equal(t, beforeMetrics, group.nodes["alpha"].snapshot(vaneTransportTCP, now))
-	require.Equal(t, vaneAnchor{name: "alpha", scoreMicros: 123}, group.anchors[key])
+	require.Equal(t, vaneAnchor{name: "alpha"}, group.anchors[key])
 	require.Equal(t, now.Add(time.Hour), group.cooldowns[cooldownKey])
 }
 
