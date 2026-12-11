@@ -20,6 +20,13 @@ func TestVaneRestoreUnusableIsMarked(t *testing.T) {
 		require.True(t, s.writeBlocked, "an old schema is read-only so its row is not clobbered (#257)")
 	})
 
+	t.Run("newer schema is also read-only", func(t *testing.T) {
+		s := &vaneLearningState{clock: vaneSystemClock{}, group: "g"}
+		err := s.restore([]byte(`{"schemaVersion":999}`))
+		require.ErrorIs(t, err, errVaneStateUnusable)
+		require.True(t, s.writeBlocked, "a newer schema is read-only too (#257)")
+	})
+
 	t.Run("group mismatch", func(t *testing.T) {
 		s := &vaneLearningState{clock: vaneSystemClock{}, group: "g"}
 		err := s.restore([]byte(`{"schemaVersion":3,"group":"other"}`))
