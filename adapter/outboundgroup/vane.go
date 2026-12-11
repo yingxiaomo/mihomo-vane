@@ -445,6 +445,12 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 	if err != nil {
 		return nil, err
 	}
+	// Resolve geodata matchers here, not on the selection path: the first
+	// GEOSITE/GEOIP match would otherwise parse the database while holding
+	// a.mu+learning.mu (and the same for hash rules). The loader caches the
+	// result, so this moves a one-off parse off the hot lock.
+	prewarmVaneGeoRules(rules)
+	prewarmVaneGeoRules(hashRules)
 
 	switchMargin := vaneDefaultSwitchMargin
 	if vaneOption.SwitchMargin != nil {
@@ -477,6 +483,9 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 	if err != nil {
 		return nil, err
 	}
+	// reconnect-domains GEOSITE categories are matched inside the pick lock by
+	// targetScopeKey; warm them here too, not only the family/hash rules (#254).
+	prewarmVaneGeoSites(flowCfg.geoSites)
 	racing, err := newVaneRacingConfig(vaneOption)
 	if err != nil {
 		return nil, err

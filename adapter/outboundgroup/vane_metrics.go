@@ -43,6 +43,40 @@ func warnVaneUnresolvableRuleOnce(kind vaneRuleKind, value, detail string) {
 	log.Warnln("Vane family rule %s %q did not resolve (%s); the rule never matches until it does — check the spelling if it never appears", name, value, detail)
 }
 
+// prewarmVaneGeoRules resolves every GEOSITE/GEOIP rule's geodata matcher once
+// at construction time, before any selection lock is taken. The geodata loader
+// caches its result (singleflight with StoreResult), so a rule's first match on
+// the selection path becomes a cache hit instead of a database parse under
+// a.mu/learning.mu. Failures are logged once and left to the per-match
+// fail-closed path: a missing database must never break group construction.
+func prewarmVaneGeoRules(rules []vaneFamilyRule) {
+	for _, rule := range rules {
+		switch rule.kind {
+		case vaneRuleGeoSite:
+			if _, err := geodata.LoadGeoSiteMatcher(rule.value); err != nil {
+				warnVaneUnresolvableRuleOnce(rule.kind, rule.value, err.Error())
+			}
+		case vaneRuleGeoIP:
+			if _, err := geodata.LoadGeoIPMatcher(rule.value); err != nil {
+				warnVaneUnresolvableRuleOnce(rule.kind, rule.value, err.Error())
+			}
+		}
+	}
+}
+
+// prewarmVaneGeoSites resolves the reconnect-domains GEOSITE categories once at
+// construction. targetScopeKey loads them lazily inside the pick lock, so an
+// un-warmed category would parse the database under a.mu+learning.mu on its
+// first hit; the loader caches a success, so prewarming turns that into a cache
+// hit. This is the reconnect-domains counterpart of prewarmVaneGeoRules (#254).
+func prewarmVaneGeoSites(categories []string) {
+	for _, category := range categories {
+		if _, err := geodata.LoadGeoSiteMatcher(category); err != nil {
+			warnVaneUnresolvableRuleOnce(vaneRuleGeoSite, category, err.Error())
+		}
+	}
+}
+
 // parseVaneTransport is the persistence-side counterpart of
 // vaneTransport.String (round6 item 3).
 func parseVaneTransport(value string) (vaneTransport, bool) {
