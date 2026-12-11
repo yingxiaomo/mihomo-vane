@@ -37,3 +37,16 @@ func TestVaneCloseWithoutFlowsDoesNotBlock(t *testing.T) {
 	require.NoError(t, group.Close())
 	require.Less(t, time.Since(start), time.Second, "Close with no flows must not wait for a watchdog")
 }
+
+// TestVaneWaitWatchdogQuietTimeout pins the bounded branch: when the watchdog
+// done channel never closes, waitWatchdogQuiet must still return after the
+// timeout, so Close can never hang on a pathological tick.
+func TestVaneWaitWatchdogQuietTimeout(t *testing.T) {
+	var a Vane
+	a.watchdogDone = make(chan struct{}) // never closed
+	start := time.Now()
+	a.waitWatchdogQuiet(50 * time.Millisecond)
+	elapsed := time.Since(start)
+	require.GreaterOrEqual(t, elapsed, 50*time.Millisecond, "the wait honours the bound")
+	require.Less(t, elapsed, time.Second, "the bounded wait returns after the timeout")
+}

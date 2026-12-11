@@ -1155,8 +1155,15 @@ func (a *Vane) Proxies() []C.Proxy           { return a.GetProxies(false) }
 // exit after the racing context is canceled. The watchdog never takes a lock
 // Close still holds, so this is a wait-for-exit; the bound only guards a
 // pathological in-flight handshake (#268).
+//
+// The bound is per group: a reload closes groups serially, so a pathological
+// reload of N groups could add up to N*2s. That is accepted -- once ctx is
+// canceled the tick exits in well under a millisecond in practice.
 const vaneWatchdogCloseWait = 2 * time.Second
 
+// waitWatchdogQuiet waits up to timeout for the watchdog goroutine to exit.
+// The timeout branch is covered by TestVaneWaitWatchdogQuietTimeout (no real
+// stuck tick needed); the normal exit path by TestVaneCloseWaitsForWatchdog.
 func (a *Vane) waitWatchdogQuiet(timeout time.Duration) {
 	a.watchdogMu.Lock()
 	done := a.watchdogDone
