@@ -1002,7 +1002,11 @@ func (a *Vane) invalidateTargetPreference(key vaneTargetKey, member vaneMemberLe
 }
 
 func (a *Vane) pruneTargetStateLocked(now time.Time) {
-	if now.Sub(a.targetPrunedAt) < vaneTargetPruneInterval {
+	// Time-gate the scan (#257), but treat a negative delta as "gate open":
+	// a backward wall-clock jump (NTP correction) makes now.Sub(targetPrunedAt)
+	// negative, which would otherwise starve the scan — and the trimTargetMap
+	// capacity trim inside it — until the clock catches up.
+	if d := now.Sub(a.targetPrunedAt); d >= 0 && d < vaneTargetPruneInterval {
 		return
 	}
 	a.targetPrunedAt = now
