@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -156,4 +157,81 @@ func TestVaneListenPacketRacingCloseDiscardsConn(t *testing.T) {
 		t.Fatal("ListenPacketContext did not return after the proxy listen finished")
 	}
 	require.Equal(t, 1, packetConn.closeCalls, "the discarded packet conn must be closed")
+}
+
+// TestVaneDialFailureRacingCloseBooksNothing pins the #256 adjacent gap: a
+// dial that FAILS while the group closes mid-dial must return the dial error
+// but book no shared state — no failure sample, no cooldown — from the
+// retired group. Same deterministic blocking-hook shape as the TOCTOU tests.
+// The positive control proves the same failure is booked when the group is
+// alive, so the assertions cannot pass vacuously.
+func TestVaneDialFailureRacingCloseBooksNothing(t *testing.T) {
+	dialErr := errors.New("dial refused")
+
+	t.Run("close mid-dial failure books nothing", func(t *testing.T) {
+		clock := newVaneConnTestClock()
+		a := newVaneTestProxy("alpha", true, true)
+		a.dialErr = dialErr
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		a.dialHook = func() {
+			close(entered)
+			<-release
+		}
+		group, _ := newVaneGroupForTest(clock, 100, time.Hour, a)
+
+		result := make(chan error, 1)
+		go func() {
+			_, err := group.DialContext(context.Background(),
+				&C.Metadata{NetWork: C.TCP, Host: "race.example", DstPort: 443})
+			result <- err
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dial did not reach the proxy")
+		}
+		require.NoError(t, group.Close())
+		close(release)
+
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, dialErr, "the caller still gets the dial error")
+		case <-time.After(5 * time.Second):
+			t.Fatal("DialContext did not return after the proxy dial failed")
+		}
+
+		group.mu.Lock()
+		cooldowns := len(group.cooldowns)
+		var failures uint64
+		if state := group.nodes["alpha"]; state != nil {
+			failures = state.failureCount
+		}
+		group.mu.Unlock()
+		require.Zero(t, cooldowns, "a retired group must not write a cooldown")
+		require.Zero(t, failures, "a retired group must not book a failure sample")
+	})
+
+	t.Run("live group failure is booked", func(t *testing.T) {
+		clock := newVaneConnTestClock()
+		a := newVaneTestProxy("alpha", true, true)
+		a.dialErr = dialErr
+		group, _ := newVaneGroupForTest(clock, 100, time.Hour, a)
+		defer func() { _ = group.Close() }()
+
+		_, err := group.DialContext(context.Background(),
+			&C.Metadata{NetWork: C.TCP, Host: "race.example", DstPort: 443})
+		require.ErrorIs(t, err, dialErr)
+
+		group.mu.Lock()
+		cooldowns := len(group.cooldowns)
+		var failures uint64
+		if state := group.nodes["alpha"]; state != nil {
+			failures = state.failureCount
+		}
+		group.mu.Unlock()
+		require.Equal(t, 1, cooldowns, "a live group cools the failed target")
+		require.Equal(t, uint64(1), failures, "a live group books the failure sample")
+	})
 }
