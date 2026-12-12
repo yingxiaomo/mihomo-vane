@@ -58,8 +58,9 @@ func TestVaneRestoreUnusableIsMarked(t *testing.T) {
 }
 
 // TestVaneRestoreRejectsAbsurdScalars pins #257: a corrupted state file must
-// not slip an absurd finite peak rate or cumulative byte count past the
-// domain checks and pin the node as "best".
+// not slip an absurd finite peak rate, cumulative byte count, or latency past
+// the domain checks and pin the node as "best" (or, for latency, bury it as
+// worst on the strength of a hand-edited number).
 func TestVaneRestoreRejectsAbsurdScalars(t *testing.T) {
 	now := time.Now()
 
@@ -78,6 +79,24 @@ func TestVaneRestoreRejectsAbsurdScalars(t *testing.T) {
 	}, now)
 	require.True(t, invalidTotal, "a byte total above the sanity ceiling is invalid")
 	require.Zero(t, total.downloadTotal, "an absurd byte total is not adopted")
+
+	var latency vaneNodeState
+	_, invalidLatency := restoreVaneProfile(&latency, vanePersistedNode{
+		LatencyMs:      1e300,
+		LatencySamples: 20,
+		LatencyAt:      now,
+	}, now)
+	require.True(t, invalidLatency, "a latency above the sanity ceiling is invalid")
+	require.Zero(t, latency.latencyMs, "an absurd latency is not adopted")
+
+	var sane vaneNodeState
+	_, invalidSane := restoreVaneProfile(&sane, vanePersistedNode{
+		LatencyMs:      120,
+		LatencySamples: 20,
+		LatencyAt:      now,
+	}, now)
+	require.False(t, invalidSane, "an ordinary latency is accepted")
+	require.Equal(t, 120.0, sane.latencyMs, "an ordinary latency is adopted")
 }
 
 // TestVaneLegacySchemaMigratesInPlace pins #273: a row written by an older

@@ -17,6 +17,13 @@ const (
 	vaneMinVerdictWindow  = 3 * time.Second
 	vaneTargetEvidenceTTL = 10 * time.Minute
 	vaneTargetStateLimit  = 1024
+	// vaneTargetPruneInterval bounds how often pruneTargetStateLocked scans
+	// the four target tables (#257). The scan measured ~29µs at 64
+	// entries/table and ~419µs at the 1024 cap (BenchmarkVanePruneTargetState,
+	// sandbox CPU), several times the whole close settlement it rides on.
+	// Read paths check expiry and lease currency themselves, so delaying
+	// reclamation by up to this interval changes no verdict.
+	vaneTargetPruneInterval = time.Second
 )
 
 var vaneTargetFailureBackoff = [...]time.Duration{
@@ -995,6 +1002,10 @@ func (a *Vane) invalidateTargetPreference(key vaneTargetKey, member vaneMemberLe
 }
 
 func (a *Vane) pruneTargetStateLocked(now time.Time) {
+	if now.Sub(a.targetPrunedAt) < vaneTargetPruneInterval {
+		return
+	}
+	a.targetPrunedAt = now
 	a.pruneHandoffsLocked(now)
 	for key, lease := range a.targetHandoffs {
 		if !lease.expiresAt.After(now) || !a.memberLeaseCurrentLocked(lease.to) || !a.memberLeaseCurrentLocked(lease.from) {

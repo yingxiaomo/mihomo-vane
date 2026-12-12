@@ -134,7 +134,7 @@ func TestVaneLossTelemetry(t *testing.T) {
 			key := vaneTargetKey{transport: base.transport, targetScope: fmt.Sprintf("rr%04d.example.com", index), port: 443}
 			group.targetFailures[vaneTargetFailureKey{target: key, member: member}] = vaneTargetFailureState{streak: 1, lastFailureAt: old, blockUntil: old}
 		}
-		group.pruneTargetStateLocked(now)
+		forcePruneTargetState(group, now)
 		_, observationKept := group.targetFailures[vaneTargetFailureKey{target: base, member: member}]
 		group.mu.Unlock()
 		require.True(t, observationKept, "observation-fresh record survives the cap trim")

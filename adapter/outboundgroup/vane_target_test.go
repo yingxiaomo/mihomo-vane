@@ -12,6 +12,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// forcePruneTargetState runs the prune bypassing its time gate (#257), for
+// tests that pin prune semantics directly rather than the amortization.
+// Caller holds group.mu, as for pruneTargetStateLocked itself.
+func forcePruneTargetState(group *Vane, now time.Time) {
+	group.targetPrunedAt = time.Time{}
+	group.pruneTargetStateLocked(now)
+}
+
 func prepareTargetHandoffForTest(t *testing.T, group *Vane, metadata *C.Metadata, challenger C.Proxy) vaneReconnectPlan {
 	t.Helper()
 	// SWITCH-AWAY-COOLDOWN: an earlier commit in the same test cooled alpha.
@@ -347,7 +355,7 @@ func TestVaneTargetFailureRejectsReplacementAndBoundsState(t *testing.T) {
 	newBeta.identity = "beta-new"
 	group.refreshNodeIdentities([]C.Proxy{alpha, newBeta})
 	group.mu.Lock()
-	group.pruneTargetStateLocked(clock.Now())
+	forcePruneTargetState(group, clock.Now())
 	_, preferred := group.targetPreferences[key]
 	group.mu.Unlock()
 	require.False(t, preferred)
@@ -358,7 +366,7 @@ func TestVaneTargetFailureRejectsReplacementAndBoundsState(t *testing.T) {
 		target := vaneTargetKey{transport: vaneTransportTCP, targetScope: fmt.Sprintf("bucket-%04d", index), port: 443}
 		group.targetPreferences[target] = vaneTargetPreference{to: newLease, expiresAt: clock.Now().Add(time.Hour), updatedAt: clock.Now().Add(time.Duration(index) * time.Millisecond)}
 	}
-	group.pruneTargetStateLocked(clock.Now())
+	forcePruneTargetState(group, clock.Now())
 	count := len(group.targetPreferences)
 	group.mu.Unlock()
 	require.LessOrEqual(t, count, vaneTargetStateLimit)
@@ -480,7 +488,7 @@ func TestVaneTargetStatePruneAndCapabilityWrapper(t *testing.T) {
 	group.mu.Unlock()
 
 	t.Run("prune keeps fresh and valid state", func(t *testing.T) {
-		group.pruneTargetStateLocked(now)
+		forcePruneTargetState(group, now)
 		group.mu.Lock()
 		_, handoffKept := group.targetHandoffs[key]
 		_, preferenceKept := group.targetPreferences[key]
@@ -493,7 +501,7 @@ func TestVaneTargetStatePruneAndCapabilityWrapper(t *testing.T) {
 		group.mu.Lock()
 		group.targetHandoffs[key] = vaneHandoffLease{id: 999, key: key, from: lease, to: lease, expiresAt: now.Add(-time.Minute), updatedAt: now}
 		group.targetPreferences[key] = vaneTargetPreference{to: lease, expiresAt: now.Add(-time.Minute), updatedAt: now}
-		group.pruneTargetStateLocked(now)
+		forcePruneTargetState(group, now)
 		_, handoffKept := group.targetHandoffs[key]
 		_, preferenceKept := group.targetPreferences[key]
 		group.mu.Unlock()
@@ -505,7 +513,7 @@ func TestVaneTargetStatePruneAndCapabilityWrapper(t *testing.T) {
 		group.mu.Lock()
 		group.targetHandoffs[key] = vaneHandoffLease{id: 998, key: key, from: lease, to: staleLease, expiresAt: now.Add(time.Minute), updatedAt: now}
 		group.targetPreferences[key] = vaneTargetPreference{to: staleLease, expiresAt: now.Add(time.Minute), updatedAt: now}
-		group.pruneTargetStateLocked(now)
+		forcePruneTargetState(group, now)
 		_, handoffKept := group.targetHandoffs[key]
 		_, preferenceKept := group.targetPreferences[key]
 		group.mu.Unlock()
@@ -539,7 +547,7 @@ func TestVaneTargetPruneLRUAndEvidenceBranches(t *testing.T) {
 		fKey := vaneTargetFailureKey{target: vaneTargetKey{transport: vaneTransportTCP, targetScope: fmt.Sprintf("f%d.example", i), port: 443}, member: member}
 		group.targetFailures[fKey] = vaneTargetFailureState{lastFailureAt: now.Add(-time.Duration(i) * time.Millisecond), streak: 1}
 	}
-	group.pruneTargetStateLocked(now)
+	forcePruneTargetState(group, now)
 	evidenceOver := len(group.targetEvidence) > vaneTargetStateLimit
 	failuresOver := len(group.targetFailures) > vaneTargetStateLimit
 	_, handoffKept := group.targetHandoffs[decision.handoff.targetKey]
@@ -555,7 +563,7 @@ func TestVaneTargetPruneLRUAndEvidenceBranches(t *testing.T) {
 	group.targetEvidence[oldEKey] = vaneTargetEvidence{observedAt: now}
 	oldFKey := vaneTargetFailureKey{target: vaneTargetKey{transport: vaneTransportTCP, targetScope: "oldf.example", port: 443}, member: oldMember}
 	group.targetFailures[oldFKey] = vaneTargetFailureState{lastFailureAt: now, streak: 2}
-	group.pruneTargetStateLocked(now)
+	forcePruneTargetState(group, now)
 	_, oldEvidence := group.targetEvidence[oldEKey]
 	_, oldFailure := group.targetFailures[oldFKey]
 	group.mu.Unlock()
@@ -592,7 +600,7 @@ func TestVaneTargetPruneEqualTimestampsIsDeterministic(t *testing.T) {
 		var referenceEvidence, referenceFailures []string
 		for run := 0; run < 20; run++ {
 			seed()
-			group.pruneTargetStateLocked(now)
+			forcePruneTargetState(group, now)
 			evidence := make([]string, 0, vaneTargetStateLimit)
 			for key := range group.targetEvidence {
 				evidence = append(evidence, key.target.targetScope)
@@ -698,4 +706,36 @@ func TestVaneHandoffVerdictNeedsAStableWindow(t *testing.T) {
 	// direction — it must not count as no-gain and must not cool the node.
 	require.Equal(t, uint64(0), group.VaneDiagnostics().Counters.HandoffNoGain)
 	require.False(t, cooled, "a short window must not cool the node")
+}
+
+// TestVanePruneTargetStateTimeGated pins #257: the settlement-path prune over
+// the four target tables is time-gated, so back-to-back settlements do not
+// rescan O(table size) under a.mu; reclamation still happens once the gate
+// interval passes.
+func TestVanePruneTargetStateTimeGated(t *testing.T) {
+	clock := newVaneConnTestClock()
+	a := newVaneTestProxy("alpha", true, true)
+	group, _ := newVaneGroupForTest(clock, 100, time.Hour, a)
+	// Base an hour out so the gate is open regardless of any prune the
+	// constructor ran on the real clock.
+	now := time.Now().Add(time.Hour)
+	key := vaneTargetKey{transport: vaneTransportTCP, targetScope: "scope", port: 443}
+	lease := vaneMemberLease{name: "alpha", identity: "test:alpha"}
+	expired := vaneTargetPreference{to: lease, expiresAt: now.Add(-time.Minute), updatedAt: now}
+
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	group.targetPreferences[key] = expired
+	group.pruneTargetStateLocked(now)
+	_, ok := group.targetPreferences[key]
+	require.False(t, ok, "first prune reclaims the expired preference")
+
+	group.targetPreferences[key] = expired
+	group.pruneTargetStateLocked(now.Add(100 * time.Millisecond))
+	_, ok = group.targetPreferences[key]
+	require.True(t, ok, "prune inside the gate interval is skipped")
+
+	group.pruneTargetStateLocked(now.Add(vaneTargetPruneInterval))
+	_, ok = group.targetPreferences[key]
+	require.False(t, ok, "prune runs again once the gate interval passes")
 }
