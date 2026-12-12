@@ -2067,8 +2067,9 @@ func (a *Vane) recordDialSuccessEpoch(metadata *C.Metadata, transport vaneTransp
 	a.learning.mu.Lock()
 	if !a.sharedStateWritableLocked() {
 		// Symmetric to recordDialFailureEpoch: a first-write success that
-		// lands after Close/reload must not book shared state or delete a
-		// cooldown the successor may have set (#256).
+		// lands after Close/reload must not book the shared node-profile
+		// sample; the cooldown map is this group's own, so the delete below
+		// cannot reach a successor — the shared state is the node archive.
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
 		return
