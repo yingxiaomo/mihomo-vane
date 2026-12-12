@@ -273,7 +273,7 @@ func TestVaneHandoffStateEvictionSettlesOnce(t *testing.T) {
 				}
 				group.targetHandoffs[key] = lease
 			}
-			group.pruneTargetStateLocked(clock.Now())
+			forcePruneTargetState(group, clock.Now())
 			_, retained := group.pendingHandoffs[original.token.id]
 			pendingCount, leaseCount := len(group.pendingHandoffs), len(group.targetHandoffs)
 			group.mu.Unlock()

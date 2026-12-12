@@ -33,6 +33,7 @@ const (
 const (
 	vaneLearningMaximumRateBPS    = 1e12    // 1 Tbps
 	vaneLearningMaximumTotalBytes = 1 << 50 // 1 PiB
+	vaneLearningMaximumLatencyMs  = 1e12    // milliseconds; ~31 years
 )
 
 // errVaneStateUnusable marks a payload that failed a whole-snapshot check
@@ -711,9 +712,11 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 		}
 	}
 	if fresh(node.LatencyAt) && node.LatencySamples > 0 && node.LatencyMs > 0 &&
+		node.LatencyMs <= vaneLearningMaximumLatencyMs &&
 		!math.IsNaN(node.LatencyMs) && !math.IsInf(node.LatencyMs, 0) {
 		state.latencyMs, state.latencySamples, state.latencyAt = node.LatencyMs, node.LatencySamples, node.LatencyAt
-	} else if node.LatencyMs < 0 || math.IsNaN(node.LatencyMs) || math.IsInf(node.LatencyMs, 0) ||
+	} else if node.LatencyMs < 0 || node.LatencyMs > vaneLearningMaximumLatencyMs ||
+		math.IsNaN(node.LatencyMs) || math.IsInf(node.LatencyMs, 0) ||
 		(node.LatencyMs == 0 && node.LatencySamples > 0) {
 		invalid = true
 	}

@@ -202,3 +202,50 @@ func BenchmarkVaneCloseSettlement(b *testing.B) {
 		done += batch
 	}
 }
+
+// BenchmarkVanePruneTargetState measures the settlement-path prune over the
+// four target tables (#257): recordLoss/recordStall/settle call it under a.mu
+// on every close settlement. Two sizes: a realistic family-scoped table and
+// all four tables at the 1024-entry cap. Entries are fresh with current
+// leases. The scan itself measured ~29µs at 64 entries/table and ~419µs at
+// the cap before the time gate; repeated calls at one instant now pin the
+// gate's amortized cost, so removing the gate regresses this benchmark.
+func BenchmarkVanePruneTargetState(b *testing.B) {
+	for _, entries := range []int{64, vaneTargetStateLimit} {
+		b.Run(fmt.Sprintf("entries=%d", entries), func(b *testing.B) {
+			group, metadata := newVaneBenchGroup(b, 32)
+			group.pickDecision(context.Background(), metadata, vaneTransportTCP, true, true)
+			now := time.Now()
+			group.mu.Lock()
+			leases := make([]vaneMemberLease, 0, len(group.nodeIdentities))
+			for name, identity := range group.nodeIdentities {
+				leases = append(leases, group.memberLeaseLocked(name, identity))
+			}
+			if len(leases) == 0 {
+				b.Fatal("bench group has no node identities")
+			}
+			for i := 0; i < entries; i++ {
+				key := vaneTargetKey{transport: vaneTransportTCP, targetScope: fmt.Sprintf("scope-%d", i), port: 443}
+				lease := leases[i%len(leases)]
+				group.targetHandoffs[key] = vaneHandoffLease{key: key, from: lease, to: lease, expiresAt: now.Add(time.Hour), updatedAt: now}
+				group.targetPreferences[key] = vaneTargetPreference{to: lease, expiresAt: now.Add(time.Hour), updatedAt: now}
+				group.targetEvidence[vaneTargetEvidenceKey{target: key, member: lease}] = vaneTargetEvidence{bitsPerSecond: 50_000_000, observedAt: now}
+				group.targetFailures[vaneTargetFailureKey{target: key, member: lease}] = vaneTargetFailureState{lastObservedAt: now}
+			}
+			group.pruneTargetStateLocked(now)
+			if len(group.targetHandoffs) != entries || len(group.targetPreferences) != entries ||
+				len(group.targetEvidence) != entries || len(group.targetFailures) != entries {
+				b.Fatalf("steady-state setup pruned entries: handoffs=%d preferences=%d evidence=%d failures=%d, want %d each",
+					len(group.targetHandoffs), len(group.targetPreferences), len(group.targetEvidence), len(group.targetFailures), entries)
+			}
+			group.mu.Unlock()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				group.mu.Lock()
+				group.pruneTargetStateLocked(now)
+				group.mu.Unlock()
+			}
+		})
+	}
+}

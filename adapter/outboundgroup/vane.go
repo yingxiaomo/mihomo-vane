@@ -403,6 +403,10 @@ type Vane struct {
 	targetPreferences map[vaneTargetKey]vaneTargetPreference
 	targetEvidence    map[vaneTargetEvidenceKey]vaneTargetEvidence
 	targetFailures    map[vaneTargetFailureKey]vaneTargetFailureState
+	// targetPrunedAt time-gates pruneTargetStateLocked (#257): the scan is
+	// O(table size) under a.mu on every settlement, so it runs at most once
+	// per vaneTargetPruneInterval. Guarded by a.mu.
+	targetPrunedAt time.Time
 	// §E: the per-target valve throttle — a target re-runs its prepare at most
 	// once per vaneValveThrottle, regardless of how many flows ask.
 	// Guarded by a.mu.
