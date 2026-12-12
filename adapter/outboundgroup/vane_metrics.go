@@ -593,7 +593,7 @@ func (t *vaneJitterTracker) observeLatency(now time.Time, elapsedMillis float64)
 	t.samples++
 }
 
-func (t vaneJitterTracker) estimate(now time.Time) vaneMetricEstimate {
+func (t *vaneJitterTracker) estimate(now time.Time) vaneMetricEstimate {
 	if t.samples < 2 {
 		return vaneMetricEstimate{}
 	}
@@ -623,19 +623,29 @@ type vaneMetricEstimate struct {
 	valid      bool
 }
 
-func (m vaneDualMetric) estimate(kind vaneMetricKind, now time.Time) vaneMetricEstimate {
+func (m *vaneDualMetric) estimate(kind vaneMetricKind, now time.Time) vaneMetricEstimate {
 	spec := vaneSpec(kind)
-	fast := m.fast.decayed(now, spec.fastHalfLife)
-	slow := m.slow.decayed(now, spec.slowHalfLife)
+	fastWeight, fastSum := m.fast.weight, m.fast.sum
+	if m.fast.valid {
+		decay := vaneDecay(now, m.fast.updatedAt, spec.fastHalfLife)
+		fastWeight *= decay
+		fastSum *= decay
+	}
+	slowWeight, slowSum := m.slow.weight, m.slow.sum
+	if m.slow.valid {
+		decay := vaneDecay(now, m.slow.updatedAt, spec.slowHalfLife)
+		slowWeight *= decay
+		slowSum *= decay
+	}
 
 	var weightedSum, evidence float64
-	if fast.valid && fast.weight >= vaneMinimumEvidence {
-		weightedSum += 0.7 * fast.sum
-		evidence += 0.7 * fast.weight
+	if m.fast.valid && fastWeight >= vaneMinimumEvidence {
+		weightedSum += 0.7 * fastSum
+		evidence += 0.7 * fastWeight
 	}
-	if slow.valid && slow.weight >= vaneMinimumEvidence {
-		weightedSum += 0.3 * slow.sum
-		evidence += 0.3 * slow.weight
+	if m.slow.valid && slowWeight >= vaneMinimumEvidence {
+		weightedSum += 0.3 * slowSum
+		evidence += 0.3 * slowWeight
 	}
 	if evidence <= 0 {
 		return vaneMetricEstimate{}
@@ -732,7 +742,7 @@ type vaneMetricsSnapshot struct {
 	probeHint vaneMetricEstimate
 }
 
-func (m vaneMetrics) snapshot(now time.Time) vaneMetricsSnapshot {
+func (m *vaneMetrics) snapshot(now time.Time) vaneMetricsSnapshot {
 	return vaneMetricsSnapshot{
 		failure:    m.failure.estimate(vaneMetricFailure, now),
 		connect:    m.connect.estimate(vaneMetricConnect, now),
@@ -810,7 +820,14 @@ type vaneWeightSet struct {
 // fast burst cannot outrank a healthy node forever.
 var vaneWeights = vaneWeightSet{0.30, 0.17, 0.12, 0.08, 0.06, 0.05, 0.05, 0.03, 0.10, 0.02, 0.02}
 
-func vaneScoringFlat() vaneScoringConfig {
+// vaneFlatScoring is built once: vaneWeights is never mutated, and the
+// normalized config is a pure function of it. Rebuilding (and renormalizing)
+// it per candidate was pure waste on the pick path.
+var vaneFlatScoring = buildVaneScoringFlat()
+
+func vaneScoringFlat() vaneScoringConfig { return vaneFlatScoring }
+
+func buildVaneScoringFlat() vaneScoringConfig {
 	const mbps = 1_000_000
 	weights := vaneWeights
 	scoring := vaneScoringConfig{}

@@ -2399,6 +2399,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	// CHAIN-01: capability evidence is read before a.mu; no path may hold
 	// racingRuntime.mu together with a.mu (see snapshotFreshCapabilities).
 	capSnapshot := a.snapshotFreshCapabilities(now)
+	defer releaseVaneFreshCapabilities(capSnapshot)
 	// RESCUE: demand is the bar the *current* flow has to clear, never the bar
 	// a rescue challenger has to clear. A 1 bps flow must be allowed to move to
 	// any node that beats the slow line by the challenger ratio.
@@ -2655,6 +2656,7 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	// CHAIN-01: capability evidence is read before a.mu; no path may hold
 	// racingRuntime.mu together with a.mu (see snapshotFreshCapabilities).
 	capSnapshot := a.snapshotFreshCapabilities(now)
+	defer releaseVaneFreshCapabilities(capSnapshot)
 	a.mu.Lock()
 	a.learning.mu.Lock()
 	defer func() {
@@ -2867,21 +2869,14 @@ func (a *Vane) checkChallengerEvidenceLocked(plan vaneReconnectPlan, caps map[va
 
 func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 	host := normalizeVaneTarget(target)
-	// IP targets carry no domain, so every family match below would run on an
-	// empty host and yield an empty scope. Fill DstIP when the target parses
-	// as one: GEOIP family rules (and IP-CIDR rules inside providers) then
-	// see the address, giving IP-only services like Telegram MTProto the same
-	// family memory domain flows get.
-	var ip C.Metadata
-	if addr, err := netip.ParseAddr(target); err == nil {
-		ip.DstIP = addr
-	}
-	metadata := &C.Metadata{Host: host, DstIP: ip.DstIP}
 	for _, domain := range a.flow.domains {
 		if host == domain || strings.HasSuffix(host, "."+domain) {
 			return vaneFlowKey{target: domain, port: port}
 		}
 	}
+	// Match metadata is built lazily: plain-domain and GEOSITE scopes never
+	// need it, and most picks resolve before the family-rule fallback.
+	var metadata *C.Metadata
 	// Round8 item 3: RULE-SET entries are checked after plain domains, and a
 	// hit scopes by the provider name — "scope is what the config names", so
 	// one provider per service or one provider for all streaming is the
@@ -2890,6 +2885,9 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 		provider, ok := tunnel.RuleProviderByName(name)
 		if !ok {
 			continue
+		}
+		if metadata == nil {
+			metadata = vaneScopeMetadata(host, target)
 		}
 		if provider.Match(metadata, C.RuleMatchHelper{}) {
 			return vaneFlowKey{target: name, port: port}
@@ -2916,12 +2914,53 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 	// precedence, so existing configs behave exactly as before. Rules without
 	// a target identity (NETWORK, DST-PORT, ...) yield no scope and fall
 	// through to the empty key below.
-	if rule, ok := matchVaneFamilyRule(metadata, a.rules); ok && rule.scope() != "" {
-		if scope := rule.scope(); scope != "" {
-			return vaneFlowKey{target: scope, port: port}
+	if len(a.rules) > 0 {
+		if metadata == nil {
+			metadata = vaneScopeMetadata(host, target)
+		}
+		if rule, ok := matchVaneFamilyRule(metadata, a.rules); ok && rule.scope() != "" {
+			if scope := rule.scope(); scope != "" {
+				return vaneFlowKey{target: scope, port: port}
+			}
 		}
 	}
 	return vaneFlowKey{port: port}
+}
+
+// vaneScopeMetadata builds the synthetic metadata family matching runs on.
+// IP targets carry no domain, so every family match would run on an empty
+// host and yield an empty scope. Fill DstIP when the target parses as one:
+// GEOIP family rules (and IP-CIDR rules inside providers) then see the
+// address, giving IP-only services like Telegram MTProto the same family
+// memory domain flows get. Only IP-shaped targets reach ParseAddr — a
+// hostname containing letters or hyphens can never parse, and paying the
+// parse (plus its error allocation) per scope resolution was pure waste.
+func vaneScopeMetadata(host, target string) *C.Metadata {
+	metadata := &C.Metadata{Host: host}
+	if vaneTargetMayBeIP(target) {
+		if addr, err := netip.ParseAddr(target); err == nil {
+			metadata.DstIP = addr
+		}
+	}
+	return metadata
+}
+
+func vaneTargetMayBeIP(target string) bool {
+	if strings.Contains(target, ":") {
+		return true // IPv6 (possibly zoned); hostnames never contain a colon
+	}
+	hasDigit := false
+	for i := 0; i < len(target); i++ {
+		c := target[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+			continue
+		}
+		if c != '.' {
+			return false
+		}
+	}
+	return hasDigit
 }
 
 func normalizeVaneTarget(target string) string {

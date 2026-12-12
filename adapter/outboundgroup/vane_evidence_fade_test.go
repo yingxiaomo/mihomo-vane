@@ -60,7 +60,7 @@ func TestVaneCapabilitySnapshotsWindowSplit(t *testing.T) {
 	fade := now.Add(-vaneRacingCapabilityTTL - time.Minute)
 	_, admitted := group.snapshotFreshCapabilities(now)[lease]
 	require.False(t, admitted, "an 11-minute-old record must not admit a challenger")
-	_, scored := group.snapshotCapabilitiesForScoring(now)[lease]
+	_, scored := group.snapshotCapabilitiesForScoring(now)[vaneCapNameIdentity{name: lease.name, identity: lease.identity}]
 	require.True(t, scored, "an 11-minute-old record must still fade the score")
 
 	past := now.Add(-2*vaneRacingCapabilityTTL - time.Minute)
@@ -69,7 +69,7 @@ func TestVaneCapabilitySnapshotsWindowSplit(t *testing.T) {
 		lowerBoundBPS: 1_000_000, bytes: 1000, observedAt: past,
 	}
 	group.racingRuntime.mu.Unlock()
-	_, scored = group.snapshotCapabilitiesForScoring(now)[lease]
+	_, scored = group.snapshotCapabilitiesForScoring(now)[vaneCapNameIdentity{name: lease.name, identity: lease.identity}]
 	require.False(t, scored, "a record past the fade window must leave the scoring snapshot too")
 	require.True(t, fade.Before(now))
 }

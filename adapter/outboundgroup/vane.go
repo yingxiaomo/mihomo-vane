@@ -217,7 +217,7 @@ func (s *vaneNodeState) metrics(transport vaneTransport) *vaneMetrics {
 	return &s.tcp
 }
 
-func (s vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMetricsSnapshot {
+func (s *vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMetricsSnapshot {
 	snapshot := s.tcp.snapshot(now)
 	if transport == vaneTransportUDP {
 		snapshot = s.udp.snapshot(now)
@@ -231,7 +231,7 @@ func (s vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMetr
 	return snapshot
 }
 
-func (s vaneNodeState) lossEstimate(now time.Time) vaneMetricEstimate {
+func (s *vaneNodeState) lossEstimate(now time.Time) vaneMetricEstimate {
 	rate, ok := s.cumulLossRate(now)
 	if !ok {
 		return vaneMetricEstimate{}
@@ -247,7 +247,7 @@ func (s vaneNodeState) lossEstimate(now time.Time) vaneMetricEstimate {
 // latencyEstimate is the node's throughput-window RTT (log milliseconds). Only
 // flows feed it, so a node that was never a target scope stays invalid
 // and scores the neutral missing cost instead of "zero latency".
-func (s vaneNodeState) latencyEstimate(now time.Time) vaneMetricEstimate {
+func (s *vaneNodeState) latencyEstimate(now time.Time) vaneMetricEstimate {
 	if !s.profileFresh(now, s.latencyAt) || s.latencySamples == 0 || s.latencyMs <= 0 {
 		return vaneMetricEstimate{}
 	}
@@ -259,7 +259,7 @@ func (s vaneNodeState) latencyEstimate(now time.Time) vaneMetricEstimate {
 	}
 }
 
-func (s vaneNodeState) successEstimate(now time.Time) vaneMetricEstimate {
+func (s *vaneNodeState) successEstimate(now time.Time) vaneMetricEstimate {
 	if !s.profileFresh(now, s.countersAt) {
 		return vaneMetricEstimate{}
 	}
@@ -275,7 +275,7 @@ func (s vaneNodeState) successEstimate(now time.Time) vaneMetricEstimate {
 	}
 }
 
-func (s vaneNodeState) maxRateEstimate(now time.Time) vaneMetricEstimate {
+func (s *vaneNodeState) maxRateEstimate(now time.Time) vaneMetricEstimate {
 	if !s.profileFresh(now, s.maxRateAt) || s.maxDownloadRate <= 0 {
 		return vaneMetricEstimate{}
 	}
@@ -283,7 +283,7 @@ func (s vaneNodeState) maxRateEstimate(now time.Time) vaneMetricEstimate {
 	return vaneMetricEstimate{value: math.Log(s.maxDownloadRate), evidence: 1, confidence: 1, valid: true}
 }
 
-func (s vaneNodeState) durationEstimate(now time.Time) vaneMetricEstimate {
+func (s *vaneNodeState) durationEstimate(now time.Time) vaneMetricEstimate {
 	if !s.profileFresh(now, s.totalsAt) || s.durationCount == 0 {
 		return vaneMetricEstimate{}
 	}
@@ -296,7 +296,7 @@ func (s vaneNodeState) durationEstimate(now time.Time) vaneMetricEstimate {
 	}
 }
 
-func (s vaneNodeState) downloadTotalEstimate(now time.Time) vaneMetricEstimate {
+func (s *vaneNodeState) downloadTotalEstimate(now time.Time) vaneMetricEstimate {
 	// DOWNLOAD-TOTAL-SMOOTH (#253): only zero bytes is "unmeasured". The old
 	// 1 MiB gate made everything under 1 MiB fall back to the neutral missing
 	// cost (5.0/10) and then jump to ~0.1/10 the instant a node crossed 1 MiB.
@@ -1202,11 +1202,13 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	if transport == vaneTransportUDP && a.disableUDP {
 		return vanePickDecision{proxy: a.EmptyFallback()}
 	}
-	compatible := append([]C.Proxy(nil), proxies...)
-	if len(compatible) == 0 {
+	if len(proxies) == 0 {
 		return vanePickDecision{proxy: a.EmptyFallback()}
 	}
-	allProxies := compatible
+	// GetProxies returns the shared cached slice; pick only reads it. The
+	// alive filter lives in the alive[] side table, not a filtered copy:
+	// the candidate loop below walks every proxy and skips per-candidate.
+	allProxies := proxies
 
 	alive := make([]bool, len(allProxies))
 	hasAlive := false
@@ -1214,14 +1216,6 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		alive[i] = proxy.AliveForTestUrl(a.testURL)
 		if transport != vaneTransportUDP || proxy.SupportUDP() {
 			hasAlive = hasAlive || alive[i]
-		}
-	}
-	if hasAlive {
-		compatible = make([]C.Proxy, 0, len(allProxies))
-		for i, proxy := range allProxies {
-			if alive[i] {
-				compatible = append(compatible, proxy)
-			}
 		}
 	}
 
@@ -1242,6 +1236,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// PROBE-EVIDENCE-PICK: snapshot before a.mu — racingRuntime.mu must never
 	// be nested inside it (see snapshotFreshCapabilities).
 	capSnapshot := a.snapshotCapabilitiesForScoring(now)
+	defer releaseVaneScoringCapabilities(capSnapshot)
 	a.mu.Lock()
 	a.learning.mu.Lock()
 	// RELOAD-FENCE: refuse to write shared node state once the group is closed
@@ -1264,7 +1259,8 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	if commit && a.switchMode == vaneSwitchLive {
 		a.applyWeakHandoffDebtsLocked()
 	}
-	ranked := make([]vaneRankedProxy, 0, len(compatible))
+	scoring := vaneScoringFlat()
+	ranked := make([]vaneRankedProxy, 0, len(allProxies))
 	allCandidates := make([]vaneRankedProxy, 0, len(allProxies))
 	var capped []vaneRankedProxy
 	capFallback := false
@@ -1309,18 +1305,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// evidence only — the app-limited window that lowered it is not a
 		// steady-rate measurement — so it never sets the pick; the learned
 		// estimate stands as if no fresh probe existed.
-		var latestCap vaneFreshCapability
-		var latestEpoch uint64
-		capFound := false
-		for capLease, capRec := range capSnapshot {
-			if capLease.name != proxy.Name() || capLease.identity != identity {
-				continue
-			}
-			if !capFound || capRec.observedAt.After(latestCap.observedAt) ||
-				(capRec.observedAt.Equal(latestCap.observedAt) && capLease.epoch > latestEpoch) {
-				latestCap, latestEpoch, capFound = capRec, capLease.epoch, true
-			}
-		}
+		latestCap, capFound := capSnapshot[vaneCapNameIdentity{name: proxy.Name(), identity: identity}]
 		if capFound && !latestCap.demoted {
 			// Throughput estimates use the same log(bit/s) scale as learned metrics.
 			logBPS := vaneLogClamp(latestCap.bps, 8_192, 1_000_000_000)
@@ -1431,7 +1416,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		if flowUntil := a.cooldownUntilLockedWithCleanup(target, port, proxy.Name(), vaneProxyPersistentIdentity(proxy), now, commit); flowUntil.After(until) {
 			until = flowUntil
 		}
-		parts := scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot)
+		parts := scoreVaneMetricsPartsWith(scoring, snapshot)
 		// Computed before the literal: a candidate that goes to `capped` must
 		// carry hardCapped into the pool too, otherwise the pin would happily
 		// select a node the latency cap just excluded.
@@ -1489,9 +1474,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		})
 	}
 
-	sort.Slice(ranked, func(i, j int) bool {
-		return compareVaneCandidateScores(ranked[i].vaneCandidateScore, ranked[j].vaneCandidateScore) < 0
-	})
+	sort.Sort(vaneRankedByScore(ranked))
 
 	anchorKey := vaneAnchorKey{transport: transport}
 	anchor := a.anchors[anchorKey]
@@ -1737,20 +1720,23 @@ func (a *Vane) recordPickScored(transport vaneTransport, target string, port uin
 
 func (a *Vane) cooldownUntilLocked(key vaneCooldownKey, now time.Time, cleanup bool) time.Time {
 	until := a.cooldowns[key]
-	keys := []vaneCooldownKey{key}
-	if key.identity != "" {
-		legacy := key
+	var legacy vaneCooldownKey
+	hasLegacy := key.identity != ""
+	if hasLegacy {
+		legacy = key
 		legacy.identity = ""
-		keys = append(keys, legacy)
 		if legacyUntil := a.cooldowns[legacy]; legacyUntil.After(until) {
 			until = legacyUntil
 		}
 	}
 	if !until.After(now) {
 		if cleanup {
-			for _, candidateKey := range keys {
-				if candidateUntil := a.cooldowns[candidateKey]; !candidateUntil.After(now) {
-					delete(a.cooldowns, candidateKey)
+			if candidateUntil := a.cooldowns[key]; !candidateUntil.After(now) {
+				delete(a.cooldowns, key)
+			}
+			if hasLegacy {
+				if candidateUntil := a.cooldowns[legacy]; !candidateUntil.After(now) {
+					delete(a.cooldowns, legacy)
 				}
 			}
 		}
@@ -1970,25 +1956,41 @@ func (a *Vane) candidateCoolingLocked(transport vaneTransport, candidate, identi
 // cooling down. If all candidates are cooling down, the earliest expiry wins;
 // score and name remain deterministic tie breakers.
 func vanePreferAvailable(ranked []vaneRankedProxy) []vaneRankedProxy {
-	available := make([]vaneRankedProxy, 0, len(ranked))
-	cooling := make([]vaneRankedProxy, 0, len(ranked))
+	// Compact available candidates to the front in place, preserving score
+	// order; the caller owns ranked and only reads the returned prefix.
+	available := 0
 	for _, candidate := range ranked {
 		if candidate.cooldownUntil.IsZero() {
-			available = append(available, candidate)
-		} else {
-			cooling = append(cooling, candidate)
+			ranked[available] = candidate
+			available++
 		}
 	}
-	if len(available) > 0 {
-		return available
+	if available > 0 {
+		return ranked[:available]
 	}
-	sort.Slice(cooling, func(i, j int) bool {
-		if !cooling[i].cooldownUntil.Equal(cooling[j].cooldownUntil) {
-			return cooling[i].cooldownUntil.Before(cooling[j].cooldownUntil)
-		}
-		return compareVaneCandidateScores(cooling[i].vaneCandidateScore, cooling[j].vaneCandidateScore) < 0
-	})
-	return cooling
+	sort.Sort(vaneRankedByCooldown(ranked))
+	return ranked
+}
+
+// Typed sort interfaces instead of sort.Slice: no reflect swapper on the
+// pick path, and no slices package (go.mod still targets go1.20).
+type vaneRankedByScore []vaneRankedProxy
+
+func (r vaneRankedByScore) Len() int      { return len(r) }
+func (r vaneRankedByScore) Swap(i, j int) { r[i], r[j] = r[j], r[i] }
+func (r vaneRankedByScore) Less(i, j int) bool {
+	return compareVaneCandidateScores(r[i].vaneCandidateScore, r[j].vaneCandidateScore) < 0
+}
+
+type vaneRankedByCooldown []vaneRankedProxy
+
+func (r vaneRankedByCooldown) Len() int      { return len(r) }
+func (r vaneRankedByCooldown) Swap(i, j int) { r[i], r[j] = r[j], r[i] }
+func (r vaneRankedByCooldown) Less(i, j int) bool {
+	if !r[i].cooldownUntil.Equal(r[j].cooldownUntil) {
+		return r[i].cooldownUntil.Before(r[j].cooldownUntil)
+	}
+	return compareVaneCandidateScores(r[i].vaneCandidateScore, r[j].vaneCandidateScore) < 0
 }
 
 func vaneTarget(metadata *C.Metadata) (string, uint16) {
@@ -2299,6 +2301,40 @@ func vaneProxyPersistentIdentity(proxy C.Proxy) string {
 }
 
 func (a *Vane) refreshNodeIdentities(proxies []C.Proxy) {
+	// Fast path: same pool, same identities (the steady state on every
+	// dial). The rebuild below allocates a map per pick to discover that
+	// nothing changed.
+	a.mu.Lock()
+	unchanged := len(a.nodeIdentities) == len(proxies)
+	if unchanged {
+		for _, proxy := range proxies {
+			if a.nodeIdentities[proxy.Name()] != vaneProxyPersistentIdentity(proxy) {
+				unchanged = false
+				break
+			}
+		}
+	}
+	if unchanged {
+		// Duplicate names in proxies could mask a stale entry: equal
+		// lengths plus per-proxy matches do not prove the sets are equal.
+		for name := range a.nodeIdentities {
+			found := false
+			for _, proxy := range proxies {
+				if proxy.Name() == name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				unchanged = false
+				break
+			}
+		}
+	}
+	a.mu.Unlock()
+	if unchanged {
+		return
+	}
 	identities := make(map[string]string, len(proxies))
 	for _, proxy := range proxies {
 		identities[proxy.Name()] = vaneProxyPersistentIdentity(proxy)
@@ -2410,17 +2446,33 @@ func (a *Vane) pruneLocked(now time.Time, active []C.Proxy) {
 	if a.learningGeneration != a.learning.generation {
 		return
 	}
+	// Fast path: nothing expired and under the cap (the steady state on
+	// every dial) needs no active set at all. Building it costs a map plus
+	// one string-concat key per active node on every pick.
+	expired := false
+	for _, state := range a.learning.nodes {
+		if state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) ||
+			now.Sub(state.lastObservedAt) >= a.stateTTL {
+			expired = true
+			break
+		}
+	}
+	if !expired && len(a.learning.nodes) <= a.maxStates {
+		return
+	}
 	activeKeys := make(map[string]struct{}, len(active))
 	for _, proxy := range active {
 		activeKeys[vaneLearningNodeKey(proxy.Name(), vaneProxyPersistentIdentity(proxy))] = struct{}{}
 	}
-	for key, state := range a.learning.nodes {
-		if _, ok := activeKeys[key]; ok {
-			continue
-		}
-		if state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) ||
-			now.Sub(state.lastObservedAt) >= a.stateTTL {
-			a.deleteLearningNodeLocked(key, state)
+	if expired {
+		for key, state := range a.learning.nodes {
+			if _, ok := activeKeys[key]; ok {
+				continue
+			}
+			if state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) ||
+				now.Sub(state.lastObservedAt) >= a.stateTTL {
+				a.deleteLearningNodeLocked(key, state)
+			}
 		}
 	}
 	if len(a.learning.nodes) <= a.maxStates {

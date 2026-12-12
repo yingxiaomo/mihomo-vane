@@ -958,10 +958,25 @@ type vaneFreshCapability struct {
 // a.mu or learning.mu: no caller of prepare/commit may hold racingRuntime.mu
 // when calling in, and no path may ever take racingRuntime.mu before a.mu.
 // The order is racingRuntime.mu first (snapshot, released), then a.mu.
+var vaneFreshCapabilityPool = sync.Pool{
+	New: func() any {
+		return make(map[vaneMemberLease]vaneFreshCapability, 32)
+	},
+}
+
+// releaseVaneFreshCapabilities returns a fresh-capability snapshot map to
+// the pool. The caller must not retain or read the map afterwards.
+func releaseVaneFreshCapabilities(snapshot map[vaneMemberLease]vaneFreshCapability) {
+	for key := range snapshot {
+		delete(snapshot, key)
+	}
+	vaneFreshCapabilityPool.Put(snapshot)
+}
+
 func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vaneFreshCapability {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
-	fresh := make(map[vaneMemberLease]vaneFreshCapability, len(a.racingRuntime.capabilities))
+	fresh := vaneFreshCapabilityPool.Get().(map[vaneMemberLease]vaneFreshCapability)
 	for member, record := range a.racingRuntime.capabilities {
 		if record.observedAt.IsZero() || now.Sub(record.observedAt) > vaneRacingCapabilityTTL {
 			continue
@@ -978,15 +993,54 @@ func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vane
 // at the TTL edge. Evidence admission (prepare/commit) must keep using
 // snapshotFreshCapabilities — an aged record may soften a score, never skip
 // a probe. Lock contract mirrors snapshotFreshCapabilities.
-func (a *Vane) snapshotCapabilitiesForScoring(now time.Time) map[vaneMemberLease]vaneFreshCapability {
+// vaneCapNameIdentity keys the scoring capability index. Pick matches probe
+// evidence by name+identity (the probed epoch goes stale after an innocent
+// promotion), so the snapshot pre-selects the winning record per pair —
+// newest observedAt, epoch breaks ties — instead of making every candidate
+// scan the whole table.
+type vaneCapNameIdentity struct {
+	name     string
+	identity string
+}
+
+type vaneScoringCapability struct {
+	vaneFreshCapability
+	epoch uint64
+}
+
+var vaneScoringCapabilityPool = sync.Pool{
+	New: func() any {
+		return make(map[vaneCapNameIdentity]vaneScoringCapability, 32)
+	},
+}
+
+// releaseVaneScoringCapabilities returns a scoring snapshot map to the pool.
+// The caller must not retain or read the map afterwards.
+func releaseVaneScoringCapabilities(snapshot map[vaneCapNameIdentity]vaneScoringCapability) {
+	for key := range snapshot {
+		delete(snapshot, key)
+	}
+	vaneScoringCapabilityPool.Put(snapshot)
+}
+
+func (a *Vane) snapshotCapabilitiesForScoring(now time.Time) map[vaneCapNameIdentity]vaneScoringCapability {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
-	fresh := make(map[vaneMemberLease]vaneFreshCapability, len(a.racingRuntime.capabilities))
+	fresh := vaneScoringCapabilityPool.Get().(map[vaneCapNameIdentity]vaneScoringCapability)
 	for member, record := range a.racingRuntime.capabilities {
 		if record.observedAt.IsZero() || now.Sub(record.observedAt) > 2*vaneRacingCapabilityTTL {
 			continue
 		}
-		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt, demoted: record.demoted}
+		key := vaneCapNameIdentity{name: member.name, identity: member.identity}
+		if current, ok := fresh[key]; ok &&
+			(record.observedAt.Before(current.observedAt) ||
+				(record.observedAt.Equal(current.observedAt) && member.epoch <= current.epoch)) {
+			continue
+		}
+		fresh[key] = vaneScoringCapability{
+			vaneFreshCapability: vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt, demoted: record.demoted},
+			epoch:               member.epoch,
+		}
 	}
 	return fresh
 }
