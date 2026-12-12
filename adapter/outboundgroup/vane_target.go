@@ -654,6 +654,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	// CHAIN-01: capability evidence is read before a.mu; no path may hold
 	// racingRuntime.mu together with a.mu (see snapshotFreshCapabilities).
 	capSnapshot := a.snapshotFreshCapabilities(now)
+	defer releaseVaneFreshCapabilities(capSnapshot)
 	a.mu.Lock()
 	a.learning.mu.Lock()
 	defer func() {
