@@ -2028,6 +2028,16 @@ func (a *Vane) recordDialFailureEpoch(ctx context.Context, metadata *C.Metadata,
 	}
 	a.mu.Lock()
 	a.learning.mu.Lock()
+	if !a.sharedStateWritableLocked() {
+		// The group closed (or a reload superseded it) while this dial was
+		// in flight. The caller still gets the dial error, but the failure
+		// must not book shared node state or a cooldown from a retired
+		// group — the same fence the success path's isClosed re-check and
+		// the other settlement writers apply (#256).
+		a.learning.mu.Unlock()
+		a.mu.Unlock()
+		return
+	}
 	state := a.ensureNodeIdentityEpochLocked(proxy.Name(), identity, nodeEpoch, now)
 	if state == nil {
 		a.learning.mu.Unlock()
@@ -2051,6 +2061,14 @@ func (a *Vane) recordDialFailureEpoch(ctx context.Context, metadata *C.Metadata,
 func (a *Vane) recordDialSuccessEpoch(metadata *C.Metadata, transport vaneTransport, candidate, identity string, nodeEpoch uint64, now time.Time) {
 	a.mu.Lock()
 	a.learning.mu.Lock()
+	if !a.sharedStateWritableLocked() {
+		// Symmetric to recordDialFailureEpoch: a first-write success that
+		// lands after Close/reload must not book shared state or delete a
+		// cooldown the successor may have set (#256).
+		a.learning.mu.Unlock()
+		a.mu.Unlock()
+		return
+	}
 	state := a.ensureNodeIdentityEpochLocked(candidate, identity, nodeEpoch, now)
 	if state == nil {
 		a.learning.mu.Unlock()
