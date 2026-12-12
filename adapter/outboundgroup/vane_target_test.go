@@ -738,4 +738,12 @@ func TestVanePruneTargetStateTimeGated(t *testing.T) {
 	group.pruneTargetStateLocked(now.Add(vaneTargetPruneInterval))
 	_, ok = group.targetPreferences[key]
 	require.False(t, ok, "prune runs again once the gate interval passes")
+
+	// A backward wall-clock jump must not starve the gate. targetPrunedAt now
+	// sits at now+interval; feeding an earlier now is the rollback case. The
+	// scan must still run (and reclaim), not treat the negative delta as closed.
+	group.targetPreferences[key] = expired
+	group.pruneTargetStateLocked(now.Add(vaneTargetPruneInterval - 30*time.Second))
+	_, ok = group.targetPreferences[key]
+	require.False(t, ok, "prune still reclaims after a backward clock jump")
 }
