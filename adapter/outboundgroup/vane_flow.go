@@ -2897,8 +2897,12 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 	// no extra download — and scope by the category name. Fail-closed like
 	// every geodata path: a missing database is "no match", never an error.
 	for _, category := range a.flow.geoSites {
+		if vaneGeoRuleLoadSuppressed(vaneRuleGeoSite, category) {
+			continue
+		}
 		matcher, err := geodata.LoadGeoSiteMatcher(category)
 		if err != nil {
+			noteVaneGeoRuleLoadFailure(vaneRuleGeoSite, category)
 			continue
 		}
 		if matcher.ApplyDomain(host) {

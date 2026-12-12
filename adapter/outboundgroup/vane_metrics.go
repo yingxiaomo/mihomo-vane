@@ -16,11 +16,46 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
+// vaneRuleNameKey identifies a configured rule name for the warn-once and
+// negative-cache maps below.
+type vaneRuleNameKey struct {
+	kind  vaneRuleKind
+	value string
+}
+
 // vaneUnresolvableRuleWarned records the (kind, value) pairs already warned
 // about, so a permanently unresolvable RULE-SET/GEOSITE/GEOIP name logs once
 // per process instead of once per flow (#246). The keys come from the user's
 // own config, not from traffic, so the map stays config-sized.
 var vaneUnresolvableRuleWarned sync.Map
+
+// vaneGeoRuleRetryInterval bounds how long a failed GEOSITE/GEOIP load is
+// negatively cached (#265). The geodata loader forgets load errors, so a
+// misspelled category retried the database load on every match; the negative
+// cache turns that into one attempt per interval. The TTL also bounds the
+// damage if the database is fixed or arrives late: the rule recovers within
+// a minute without a restart.
+const vaneGeoRuleRetryInterval = time.Minute
+
+// vaneGeoRuleLoadFailedUntil maps a rule name to the time its next geodata
+// load attempt is allowed. Config-sized, like the warned map.
+var vaneGeoRuleLoadFailedUntil sync.Map
+
+func vaneGeoRuleLoadSuppressed(kind vaneRuleKind, value string) bool {
+	until, ok := vaneGeoRuleLoadFailedUntil.Load(vaneRuleNameKey{kind, value})
+	return ok && time.Now().Before(until.(time.Time))
+}
+
+func noteVaneGeoRuleLoadFailure(kind vaneRuleKind, value string) {
+	vaneGeoRuleLoadFailedUntil.Store(vaneRuleNameKey{kind, value}, time.Now().Add(vaneGeoRuleRetryInterval))
+}
+
+// clearVaneGeoRuleLoadFailure drops the negative entry after a successful
+// load, so a config reload that fixes the database revives the rule at once
+// instead of waiting out the retry interval.
+func clearVaneGeoRuleLoadFailure(kind vaneRuleKind, value string) {
+	vaneGeoRuleLoadFailedUntil.Delete(vaneRuleNameKey{kind, value})
+}
 
 // warnVaneUnresolvableRuleOnce logs the first time a configured name cannot
 // be resolved. The match itself stays fail-open (false, never an error) —
@@ -28,10 +63,7 @@ var vaneUnresolvableRuleWarned sync.Map
 // registered yet" — but a name that never resolves is otherwise
 // indistinguishable from a typo, and the rule would silently never match.
 func warnVaneUnresolvableRuleOnce(kind vaneRuleKind, value, detail string) {
-	key := struct {
-		kind  vaneRuleKind
-		value string
-	}{kind, value}
+	key := vaneRuleNameKey{kind, value}
 	if _, loaded := vaneUnresolvableRuleWarned.LoadOrStore(key, struct{}{}); loaded {
 		return
 	}
@@ -54,11 +86,17 @@ func prewarmVaneGeoRules(rules []vaneFamilyRule) {
 		switch rule.kind {
 		case vaneRuleGeoSite:
 			if _, err := geodata.LoadGeoSiteMatcher(rule.value); err != nil {
+				noteVaneGeoRuleLoadFailure(rule.kind, rule.value)
 				warnVaneUnresolvableRuleOnce(rule.kind, rule.value, err.Error())
+			} else {
+				clearVaneGeoRuleLoadFailure(rule.kind, rule.value)
 			}
 		case vaneRuleGeoIP:
 			if _, err := geodata.LoadGeoIPMatcher(rule.value); err != nil {
+				noteVaneGeoRuleLoadFailure(rule.kind, rule.value)
 				warnVaneUnresolvableRuleOnce(rule.kind, rule.value, err.Error())
+			} else {
+				clearVaneGeoRuleLoadFailure(rule.kind, rule.value)
 			}
 		}
 	}
@@ -72,7 +110,10 @@ func prewarmVaneGeoRules(rules []vaneFamilyRule) {
 func prewarmVaneGeoSites(categories []string) {
 	for _, category := range categories {
 		if _, err := geodata.LoadGeoSiteMatcher(category); err != nil {
+			noteVaneGeoRuleLoadFailure(vaneRuleGeoSite, category)
 			warnVaneUnresolvableRuleOnce(vaneRuleGeoSite, category, err.Error())
+		} else {
+			clearVaneGeoRuleLoadFailure(vaneRuleGeoSite, category)
 		}
 	}
 }
@@ -364,8 +405,12 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 		if !metadata.DstIP.IsValid() {
 			return false
 		}
+		if vaneGeoRuleLoadSuppressed(r.kind, r.value) {
+			return false
+		}
 		matcher, err := geodata.LoadGeoIPMatcher(r.value)
 		if err != nil {
+			noteVaneGeoRuleLoadFailure(r.kind, r.value)
 			warnVaneUnresolvableRuleOnce(r.kind, r.value, err.Error())
 			return false
 		}
@@ -410,8 +455,12 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 		if !valid {
 			return false
 		}
+		if vaneGeoRuleLoadSuppressed(r.kind, r.value) {
+			return false
+		}
 		matcher, err := geodata.LoadGeoSiteMatcher(r.value)
 		if err != nil {
+			noteVaneGeoRuleLoadFailure(r.kind, r.value)
 			warnVaneUnresolvableRuleOnce(r.kind, r.value, err.Error())
 			return false
 		}
