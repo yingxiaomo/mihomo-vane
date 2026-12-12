@@ -146,7 +146,7 @@ func TestVaneProbeCapabilityDemotedByRealTraffic(t *testing.T) {
 func TestVaneRequestAbortCrossFanoutCompletes(t *testing.T) {
 	clock := newVaneConnTestClock()
 	mkConn := func() *vaneObservedConn {
-		return newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, nil, nil, nil, nil, nil).(*vaneObservedConn)
+		return newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, nil, nil, nil).(*vaneObservedConn)
 	}
 	ca := mkConn()
 	cb := mkConn()

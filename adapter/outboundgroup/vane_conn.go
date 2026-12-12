@@ -147,8 +147,6 @@ type vaneObservedConn struct {
 	onThroughput            func(float64)
 	onWindow                func(vaneThroughputObservation) vanePolicyAction
 	onClose                 func(vaneConnectionCloseObservation)
-	onNativeClose           func(vaneConnectionCloseObservation)
-	onNativeWindow          func(vaneThroughputObservation, string)
 	onNaturalCloseOwnership func()
 	// §E: fired when a settled 5-second window produced no qualified sample;
 	// wired to the flow's valve counter. Registered post-construction.
@@ -204,7 +202,6 @@ type vaneObservedConn struct {
 	lifecycle        vaneConnectionLifecycle
 	closeOnce        sync.Once
 	closeObserveOnce sync.Once
-	nativeCloseOnce  sync.Once
 	closeErr         error
 	directPolicy     bool
 	// shadowObserve lets the window policy run on undelivered windows
@@ -287,10 +284,10 @@ func newVaneControlledConn(conn C.Conn, clock vaneClock, onResponse func(time.Du
 }
 
 func newVaneControlledConnWithClose(conn C.Conn, clock vaneClock, onResponse func(time.Duration), onThroughput func(float64), onWindow func(vaneThroughputObservation) vanePolicyAction, onClose func(vaneConnectionCloseObservation)) C.Conn {
-	return newVaneControlledConnWithNative(conn, clock, onResponse, onThroughput, onWindow, onClose, nil, nil, nil)
+	return newVaneControlledConnWithNative(conn, clock, onResponse, onThroughput, onWindow, onClose, nil)
 }
 
-func newVaneControlledConnWithNative(conn C.Conn, clock vaneClock, onResponse func(time.Duration), onThroughput func(float64), onWindow func(vaneThroughputObservation) vanePolicyAction, onClose func(vaneConnectionCloseObservation), onNativeClose func(vaneConnectionCloseObservation), onNativeWindow func(vaneThroughputObservation, string), onNaturalCloseOwnership func()) C.Conn {
+func newVaneControlledConnWithNative(conn C.Conn, clock vaneClock, onResponse func(time.Duration), onThroughput func(float64), onWindow func(vaneThroughputObservation) vanePolicyAction, onClose func(vaneConnectionCloseObservation), onNaturalCloseOwnership func()) C.Conn {
 	if clock == nil {
 		clock = vaneSystemClock{}
 	}
@@ -302,8 +299,6 @@ func newVaneControlledConnWithNative(conn C.Conn, clock vaneClock, onResponse fu
 		onThroughput:            onThroughput,
 		onWindow:                onWindow,
 		onClose:                 onClose,
-		onNativeClose:           onNativeClose,
-		onNativeWindow:          onNativeWindow,
 		onNaturalCloseOwnership: onNaturalCloseOwnership,
 		createdAt:               now,
 	}
@@ -481,29 +476,10 @@ func (c *vaneObservedConn) finishClose(closedAt time.Time, policyClosed bool) er
 	c.mu.Lock()
 	c.closing = true
 	c.policyClosed = policyClosed
-	segmentStart, segmentEnd, segmentBytes := c.segmentStart, c.segmentLastRead, c.segmentBytes
 	sample, ok := c.finishSegmentLocked()
-	var nativeObservation vaneThroughputObservation
-	// Resolve the raw socket once under mu; the pointer is immutable after
-	// that, so the fresh TCP_INFO read below runs after mu is released.
-	tcpConn := c.resolveTCPInfoLocked()
-	if ok {
-		nativeObservation = c.throughputObservationLocked(sample, segmentStart, segmentEnd, segmentBytes, closedAt)
-	}
 	c.mu.Unlock()
-	// The fresh TCP_INFO read runs with no lock held (see fillTCPStats).
-	if ok {
-		c.fillTCPStats(&nativeObservation, tcpConn)
-	}
 	if ok && c.onThroughput != nil {
 		c.onThroughput(sample)
-	}
-	if ok && c.onNativeWindow != nil {
-		reason := "close"
-		if policyClosed {
-			reason = "policy_close"
-		}
-		c.onNativeWindow(nativeObservation, reason)
 	}
 	err := c.closeUnderlying()
 	c.lifecycleMu.Lock()
@@ -548,7 +524,7 @@ func (c *vaneObservedConn) RelayFinished() {
 func (c *vaneObservedConn) closeObservation(closedAt time.Time) (vaneConnectionCloseObservation, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.onClose == nil && c.onNativeClose == nil {
+	if c.onClose == nil {
 		return vaneConnectionCloseObservation{}, false
 	}
 	if c.relayDepth > 0 {
@@ -580,15 +556,6 @@ func (c *vaneObservedConn) emitCloseObservation(observation vaneConnectionCloseO
 	c.closeObserveOnce.Do(func() {
 		if c.onClose != nil {
 			c.onClose(observation)
-		}
-	})
-	c.emitNativeCloseObservation(observation)
-}
-
-func (c *vaneObservedConn) emitNativeCloseObservation(observation vaneConnectionCloseObservation) {
-	c.nativeCloseOnce.Do(func() {
-		if c.onNativeClose != nil {
-			c.onNativeClose(observation)
 		}
 	})
 }
@@ -652,7 +619,6 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 	var throughput float64
 	var recordThroughput bool
 	var observation vaneThroughputObservation
-	var throughputReason string
 	var emptyWindow bool
 	var emptyWindowBytes int64
 
@@ -683,7 +649,6 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		throughput, recordThroughput = vaneThroughputSample(c.segmentStart, c.segmentLastRead, c.segmentBytes)
 		if recordThroughput {
 			observation = c.throughputObservationLocked(throughput, c.segmentStart, c.segmentLastRead, c.segmentBytes, now)
-			throughputReason = "gap"
 			c.segmentStart = now
 			c.segmentLastRead = now
 			c.segmentBytes = count
@@ -715,7 +680,6 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		throughput, recordThroughput = vaneThroughputSample(c.segmentStart, now, c.segmentBytes)
 		if recordThroughput {
 			observation = c.throughputObservationLocked(throughput, c.segmentStart, now, c.segmentBytes, now)
-			throughputReason = "window"
 		} else {
 			// §E: a full window with no qualified sample arms the valve.
 			// The window's byte count rides along: a sub-gate trickle is
@@ -729,7 +693,6 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		if closingSample, ok := c.finishSegmentLocked(); ok {
 			throughput, recordThroughput = closingSample, true
 			observation = c.throughputObservationLocked(throughput, segmentStart, segmentEnd, segmentBytes, now)
-			throughputReason = "close"
 		}
 	}
 	c.mu.Unlock()
@@ -747,9 +710,6 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 	}
 	if emptyWindow && c.onEmptyWindow != nil {
 		c.onEmptyWindow(emptyWindowBytes)
-	}
-	if recordThroughput && c.onNativeWindow != nil {
-		c.onNativeWindow(observation, throughputReason)
 	}
 	if recordThroughput && c.onWindow != nil {
 		c.mu.Lock()

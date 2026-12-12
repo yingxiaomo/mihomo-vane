@@ -224,8 +224,8 @@ func TestVaneFlowLandingRetainsTokenUntilTrustedVerdict(t *testing.T) {
 			require.NotNil(t, decision.handoff)
 			flow := newVaneFlow(group, decision.proxy.Name(), metadata, decision.handoff)
 			flow.identity, flow.nodeEpoch = decision.identity, decision.nodeEpoch
-			observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe, nil,
-				func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, nil, flow.markClosed).(*vaneObservedConn)
+			observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe,
+				func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, flow.markClosed).(*vaneObservedConn)
 			observed.enableDirectPolicy()
 			t.Cleanup(func() { require.NoError(t, observed.Close()) })
 			started := clock.Now()
@@ -296,8 +296,8 @@ func TestVaneFlowGapBurstDoesNotConsumeLanding(t *testing.T) {
 	require.NotNil(t, decision.handoff)
 	flow := newVaneFlow(group, decision.proxy.Name(), metadata, decision.handoff)
 	flow.identity, flow.nodeEpoch = decision.identity, decision.nodeEpoch
-	observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe, nil,
-		func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, nil, flow.markClosed).(*vaneObservedConn)
+	observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe,
+		func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, flow.markClosed).(*vaneObservedConn)
 	observed.enableDirectPolicy()
 	t.Cleanup(func() { require.NoError(t, observed.Close()) })
 	observed.observeRead(clock.Now(), 2<<20, true)
@@ -334,8 +334,8 @@ func TestVaneFlowShortLowWindowsDoNotPenalizeLanding(t *testing.T) {
 			require.NotNil(t, decision.handoff)
 			flow := newVaneFlow(group, decision.proxy.Name(), metadata, decision.handoff)
 			flow.identity, flow.nodeEpoch = decision.identity, decision.nodeEpoch
-			observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe, nil,
-				func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, nil, flow.markClosed).(*vaneObservedConn)
+			observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe,
+				func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, flow.markClosed).(*vaneObservedConn)
 			observed.enableDirectPolicy()
 			t.Cleanup(func() { require.NoError(t, observed.Close()) })
 			for _, elapsed := range []time.Duration{0, 1900 * time.Millisecond, 3 * time.Second, 1900 * time.Millisecond, 3 * time.Second} {
@@ -376,8 +376,8 @@ func TestVaneFlowLandingSmallSilenceDoesNotPenalizeEarly(t *testing.T) {
 	require.NotNil(t, decision.handoff)
 	flow := newVaneFlow(group, decision.proxy.Name(), metadata, decision.handoff)
 	flow.identity, flow.nodeEpoch = decision.identity, decision.nodeEpoch
-	observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe, nil,
-		func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, nil, flow.markClosed).(*vaneObservedConn)
+	observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe,
+		func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, flow.markClosed).(*vaneObservedConn)
 	observed.enableDirectPolicy()
 	flow.setLastReadFunc(observed.lastReadTime)
 	t.Cleanup(func() { require.NoError(t, observed.Close()) })

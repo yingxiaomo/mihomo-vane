@@ -122,7 +122,11 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	loadProvider(cfg.RuleProviders)
 	runtime.GC()
 	tunnel.OnRunning()
-	outboundgroup.ReleaseVaneNativeCollectors(oldProxies)
+	for _, proxy := range oldProxies {
+		if vane, ok := proxy.Adapter().(*outboundgroup.Vane); ok {
+			_ = vane.Close()
+		}
+	}
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
@@ -542,20 +546,12 @@ func Shutdown() {
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
-	// FLUSH-BUDGET: each flush gets its own deadline. They used to share one
-	// five-second context, so a slow node-state flush left the native flush
-	// with zero budget; FlushVaneNativeCollectorsContext returns on a cancelled
-	// context before the collectors drain and write their file footer, and the
-	// process exits right after this function.
+	// The node-state flush gets its own deadline so a slow flush cannot
+	// hold up shutdown; the process exits right after this function.
 	learningCtx, learningCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer learningCancel()
 	if err := outboundgroup.FlushVaneLearningStatesContext(learningCtx); err != nil {
 		log.Warnln("flush Vane node state on shutdown failed: %s", err.Error())
-	}
-	nativeCtx, nativeCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer nativeCancel()
-	if err := outboundgroup.FlushVaneNativeCollectorsContext(nativeCtx); err != nil {
-		log.Warnln("flush Vane native collector on shutdown failed: %s", err.Error())
 	}
 
 	log.Warnln("Mihomo shutting down")

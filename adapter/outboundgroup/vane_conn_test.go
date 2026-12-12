@@ -969,17 +969,15 @@ func TestVaneNaturalCloseDuringPolicyAction(t *testing.T) {
 				t.Run(relay.name, func(t *testing.T) {
 					clock := newVaneConnTestClock()
 					closeErr := errors.New("natural close during policy action")
-					var ownership, closes, nativeCloses, samples, nativeWindows atomic.Int32
+					var ownership, closes, samples atomic.Int32
 					observations := make(chan vaneConnectionCloseObservation, 2)
 					underlying := &vaneConnTestConn{closeFunc: func() error { return closeErr }}
 					conn := newVaneControlledConnWithNative(underlying, clock, nil,
 						func(float64) { samples.Add(1) }, nil,
-						func(vaneConnectionCloseObservation) { closes.Add(1) },
 						func(observation vaneConnectionCloseObservation) {
-							nativeCloses.Add(1)
+							closes.Add(1)
 							observations <- observation
 						},
-						func(vaneThroughputObservation, string) { nativeWindows.Add(1) },
 						func() { ownership.Add(1) }).(*vaneObservedConn)
 					conn.observeWrite(clock.Now())
 					conn.observeRead(clock.Now(), 16*1024, true)
@@ -1030,7 +1028,6 @@ func TestVaneNaturalCloseDuringPolicyAction(t *testing.T) {
 					conn.mu.Unlock()
 					require.True(t, closing, "late relay reads must see closing before underlying Close")
 					require.Zero(t, closes.Load(), "close attribution must wait for the action result")
-					require.Zero(t, nativeCloses.Load())
 					superseded := false
 					conn.requestAbort(func() bool { superseded = true; return true })
 					require.False(t, superseded, "natural close must retain the single policy slot")
@@ -1048,13 +1045,11 @@ func TestVaneNaturalCloseDuringPolicyAction(t *testing.T) {
 					if relay.finishBeforeAction {
 						finishRelay()
 						require.Zero(t, closes.Load(), "relay completion must wait for the action result")
-						require.Zero(t, nativeCloses.Load())
 					}
 					release()
 					wait(actionDone)
 					if relay.depth > 0 && !relay.finishBeforeAction {
 						require.Zero(t, closes.Load(), "relay accounting must still fence settlement")
-						require.Zero(t, nativeCloses.Load())
 						finishRelay()
 					}
 					require.ErrorIs(t, conn.Close(), closeErr)
@@ -1069,9 +1064,7 @@ func TestVaneNaturalCloseDuringPolicyAction(t *testing.T) {
 					require.Equal(t, 1, closeCalls)
 					require.Equal(t, int32(1), ownership.Load())
 					require.Equal(t, int32(1), closes.Load())
-					require.Equal(t, int32(1), nativeCloses.Load())
 					require.Equal(t, int32(1), samples.Load())
-					require.Equal(t, int32(1), nativeWindows.Load())
 					observation := <-observations
 					require.True(t, observation.WrotePayload)
 					require.Equal(t, wantBytes, observation.TotalReadBytes)

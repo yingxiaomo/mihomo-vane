@@ -169,6 +169,8 @@ func TestVaneDiagnosticsDistributionsEndToEnd(t *testing.T) {
 
 	// No measurements yet: no distributions, and the field stays absent.
 	require.Empty(t, group.VaneDiagnostics().Distributions)
+	// The published snapshot schema stays at version 3 (additive fields only).
+	require.Equal(t, 3, group.VaneDiagnostics().SchemaVersion)
 
 	group.mu.Lock()
 	alphaState := group.ensureProxyNodeLocked(alpha, now)

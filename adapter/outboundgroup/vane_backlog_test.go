@@ -100,7 +100,7 @@ func TestVaneBacklogCountReader(t *testing.T) {
 	clock := newVaneConnTestClock()
 	controlled := newVaneControlledConnWithNative(&vaneConnTestConn{
 		readFunc: func(payload []byte) (int, error) { return copy(payload, make([]byte, 100)), nil },
-	}, clock, nil, nil, nil, nil, nil, nil, nil)
+	}, clock, nil, nil, nil, nil, nil)
 	conn := controlled.(*vaneObservedConn)
 	reader, counters := conn.UnwrapReader()
 	require.Len(t, counters, 1)
