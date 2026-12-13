@@ -21,8 +21,10 @@ const (
 	// the four target tables (#257). The scan measured ~29µs at 64
 	// entries/table and ~419µs at the 1024 cap (BenchmarkVanePruneTargetState,
 	// sandbox CPU), several times the whole close settlement it rides on.
-	// Read paths check expiry and lease currency themselves, so delaying
-	// reclamation by up to this interval changes no verdict.
+	// Read paths check expiry and lease currency themselves, so gated
+	// reclamation changes no verdict. A table over vaneTargetStateLimit
+	// bypasses the gate: the cap is a hard bound, not 1024 plus a second of
+	// inserts.
 	vaneTargetPruneInterval = time.Second
 )
 
@@ -1005,8 +1007,14 @@ func (a *Vane) pruneTargetStateLocked(now time.Time) {
 	// Time-gate the scan (#257), but treat a negative delta as "gate open":
 	// a backward wall-clock jump (NTP correction) makes now.Sub(targetPrunedAt)
 	// negative, which would otherwise starve the scan — and the trimTargetMap
-	// capacity trim inside it — until the clock catches up.
-	if d := now.Sub(a.targetPrunedAt); d >= 0 && d < vaneTargetPruneInterval {
+	// capacity trim inside it — until the clock catches up. A table over the
+	// cap also opens the gate, so the bound holds under insert bursts; the
+	// length checks are O(1) and the scan itself re-trims to the cap.
+	if d := now.Sub(a.targetPrunedAt); d >= 0 && d < vaneTargetPruneInterval &&
+		len(a.targetHandoffs) <= vaneTargetStateLimit &&
+		len(a.targetPreferences) <= vaneTargetStateLimit &&
+		len(a.targetEvidence) <= vaneTargetStateLimit &&
+		len(a.targetFailures) <= vaneTargetStateLimit {
 		return
 	}
 	a.targetPrunedAt = now

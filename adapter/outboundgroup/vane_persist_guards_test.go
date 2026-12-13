@@ -97,6 +97,27 @@ func TestVaneRestoreRejectsAbsurdScalars(t *testing.T) {
 	}, now)
 	require.False(t, invalidSane, "an ordinary latency is accepted")
 	require.Equal(t, 120.0, sane.latencyMs, "an ordinary latency is adopted")
+
+	// Stale entries are expired evidence, not corruption: an absurd value
+	// stamped outside the profile window is dropped silently for latency
+	// exactly as for the peak rate, instead of flagging a partial restore.
+	stale := now.Add(-2 * vaneProfileAgeReset)
+	var staleLatency vaneNodeState
+	_, invalidStaleLatency := restoreVaneProfile(&staleLatency, vanePersistedNode{
+		LatencyMs:      1e300,
+		LatencySamples: 20,
+		LatencyAt:      stale,
+	}, now)
+	require.False(t, invalidStaleLatency, "a stale absurd latency is expired, not invalid")
+	require.Zero(t, staleLatency.latencyMs, "a stale latency is not adopted")
+
+	var stalePeak vaneNodeState
+	_, invalidStalePeak := restoreVaneProfile(&stalePeak, vanePersistedNode{
+		MaxDownloadRate: vaneLearningMaximumRateBPS + 1,
+		MaxRateAt:       stale,
+	}, now)
+	require.False(t, invalidStalePeak, "a stale absurd peak is expired, not invalid")
+	require.Zero(t, stalePeak.maxDownloadRate, "a stale peak is not adopted")
 }
 
 // TestVaneLegacySchemaMigratesInPlace pins #273: a row written by an older

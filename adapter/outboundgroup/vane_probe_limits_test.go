@@ -108,15 +108,22 @@ func TestVaneCapacityBudgetCannotStarveRacing(t *testing.T) {
 
 // CAPACITY-ROLLOVER (Vane #255): the capacity slice resets with the hour, like
 // the racing budget, so a quiet hour does not permanently disable checks.
+// Reservations settle before the advance, as production always settles in
+// the probe goroutine; an unsettled reservation carries over instead
+// (TestVaneCapacityBudgetCarriesReservationAcrossHour, #270 item 9).
 func TestVaneCapacityBudgetResetsWithHour(t *testing.T) {
 	group, clock, _ := newVaneObservationRig(t, vaneSwitchLive)
 	per := int64(vaneVerifyProbeBytes)
 	group.racing.budgetBytesHour = 8 * per
 	group.racingRuntime.budget = vaneRacingBudget{startedAt: clock.Now()}
 
-	require.Len(t, group.reserveCapacityBudgetBytes(1, per, clock.Now()), 1)
-	require.Len(t, group.reserveCapacityBudgetBytes(1, per, clock.Now()), 1)
+	first := group.reserveCapacityBudgetBytes(1, per, clock.Now())
+	require.Len(t, first, 1)
+	second := group.reserveCapacityBudgetBytes(1, per, clock.Now())
+	require.Len(t, second, 1)
 	require.Empty(t, group.reserveCapacityBudgetBytes(1, per, clock.Now()))
+	group.settleCapacityBudget(first[0], per)
+	group.settleCapacityBudget(second[0], per)
 
 	clock.Advance(2 * time.Hour)
 	require.Len(t, group.reserveCapacityBudgetBytes(1, per, clock.Now()), 1,

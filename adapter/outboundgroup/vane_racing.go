@@ -117,6 +117,10 @@ const (
 	// while parsing response headers. Go's textproto has its own ~10MB cap,
 	// which is far more than a throughput probe needs from a hostile server.
 	vaneRacingMaxHeaderBytes = int64(256 * 1024)
+	// vaneRacingPreflight416MaxRetries bounds the shrinking-Range retries
+	// after a 416: one initial request plus at most this many retries, so a
+	// hostile endpoint cannot spin the preflight.
+	vaneRacingPreflight416MaxRetries = 4
 )
 
 type vaneSwitchMode uint8
@@ -651,7 +655,18 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		a.recordRaceQualified(request, taskID, best.candidate.member, best.result.lowerBoundBPS, "probe")
 		callback(vaneRaceResult{request: request, taskID: taskID, winner: best.candidate.member, lowerBoundBPS: best.result.lowerBoundBPS, source: "probe"})
 		for remaining > 0 {
-			drained := <-outcomes
+			// The winner is already committed and probeCancel has fired;
+			// draining only banks surplus measurements. A probe that
+			// ignores cancellation must not hold the race slot past the
+			// round deadline or group close — budget settlement happens
+			// in the probe goroutine and the channel is buffered, so
+			// abandoning the drain leaks neither.
+			var drained outcome
+			select {
+			case <-ctx.Done():
+				return
+			case drained = <-outcomes:
+			}
 			remaining--
 			drainedKind := "race-probe-invalid"
 			if drained.result.valid {
@@ -1111,6 +1126,9 @@ func vaneBudgetHourElapsed(startedAt, now time.Time) bool {
 
 // Preserve outstanding reservations across rollover and conservatively charge
 // a probe's entire result to its settlement hour, including any carry-in bytes.
+// capacityReserved is an outstanding reservation like reserved, so it carries
+// over too: zeroing it let a cross-hour capacity settlement subtract from the
+// new hour's reservations and over-allocate the sub-quota.
 func (a *Vane) rolloverRaceBudgetLocked(now time.Time) {
 	budget := &a.racingRuntime.budget
 	if budget.startedAt.IsZero() {
@@ -1119,7 +1137,6 @@ func (a *Vane) rolloverRaceBudgetLocked(now time.Time) {
 		budget.startedAt = now
 		budget.used = 0
 		budget.capacityUsed = 0
-		budget.capacityReserved = 0
 		a.racingRuntime.budgetResets++
 	}
 }
@@ -1458,7 +1475,7 @@ func preflightVaneCandidateWithTLSConfig(ctx context.Context, proxy C.Proxy, end
 	// header (where we can only guess rangeBytes/4) kept exceeding a tiny object
 	// and a good small endpoint was failed. Loop a few shrinking steps instead.
 	// Each phase has its own budget, so the retries run on the parent ctx.
-	for attempts := 0; attempts < 4 && retryBytes > 0 && ctx.Err() == nil; attempts++ {
+	for attempts := 0; attempts < vaneRacingPreflight416MaxRetries && retryBytes > 0 && ctx.Err() == nil; attempts++ {
 		rangeBytes = retryBytes
 		result, retryBytes = preflightVaneRange(ctx, proxy, metadata, endpoint, rangeBytes, tlsConfig)
 	}
