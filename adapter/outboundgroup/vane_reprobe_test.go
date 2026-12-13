@@ -61,13 +61,24 @@ func TestVaneReprobeMissingAndStaleNodes(t *testing.T) {
 	beta := newVaneTestProxy("beta", true, true)
 	gamma := newVaneTestProxy("gamma", true, true)
 	delta := newVaneTestProxy("delta", true, true)
-	group, clock := newVaneReprobeGroup(t, alpha, beta, gamma, delta)
+	epsilon := newVaneTestProxy("epsilon", true, true)
+	zeta := newVaneTestProxy("zeta", true, true)
+	group, clock := newVaneReprobeGroup(t, alpha, beta, gamma, delta, epsilon, zeta)
 	now := clock.Now()
 	group.racingRuntime.capabilities[vaneMemberLease{name: "beta", identity: "test:beta"}] = vaneCapabilityRecord{
 		lowerBoundBPS: 5_000_000, bytes: 1024, observedAt: now.Add(-31 * time.Minute),
 	}
 	group.racingRuntime.capabilities[vaneMemberLease{name: "gamma", identity: "test:gamma"}] = vaneCapabilityRecord{
 		lowerBoundBPS: 40_000_000, bytes: 1024, observedAt: now.Add(-time.Minute),
+	}
+	// Past the race-admission TTL but inside the pick fade window: race
+	// admission already ignores this record, so re-probe refreshes it.
+	group.racingRuntime.capabilities[vaneMemberLease{name: "epsilon", identity: "test:epsilon"}] = vaneCapabilityRecord{
+		lowerBoundBPS: 6_000_000, bytes: 1024, observedAt: now.Add(-vaneRacingCapabilityTTL - time.Minute),
+	}
+	// Still inside the TTL: fresh evidence, left alone.
+	group.racingRuntime.capabilities[vaneMemberLease{name: "zeta", identity: "test:zeta"}] = vaneCapabilityRecord{
+		lowerBoundBPS: 40_000_000, bytes: 1024, observedAt: now.Add(-vaneRacingCapabilityTTL + time.Minute),
 	}
 	for i := 0; i < 10; i++ {
 		group.observeThroughput("delta", vaneTransportTCP, now, 30_000_000)
@@ -84,7 +95,7 @@ func TestVaneReprobeMissingAndStaleNodes(t *testing.T) {
 	missingScore := scoreVaneMetricsFlat(vaneMetricsSnapshot{})
 	runVaneReprobeBatch(group)
 
-	require.ElementsMatch(t, []string{"alpha", "beta"}, probed,
+	require.ElementsMatch(t, []string{"alpha", "beta", "epsilon"}, probed,
 		"only missing and stale-capability nodes are re-probed; fresh capability and confident throughput are left alone")
 	alphaRecord, ok := vaneReprobeCapability(group, "alpha")
 	require.True(t, ok, "a missing node gains a real capability sample")
@@ -97,8 +108,26 @@ func TestVaneReprobeMissingAndStaleNodes(t *testing.T) {
 	gammaRecord, ok := vaneReprobeCapability(group, "gamma")
 	require.True(t, ok)
 	require.Equal(t, 40_000_000.0, gammaRecord.lowerBoundBPS, "a fresh capability is not rewritten")
+	epsilonRecord, ok := vaneReprobeCapability(group, "epsilon")
+	require.True(t, ok)
+	require.Equal(t, 50_000_000.0, epsilonRecord.lowerBoundBPS,
+		"capability past the race-admission TTL is refreshed even inside the pick fade window")
+	require.True(t, epsilonRecord.observedAt.Equal(now))
+	zetaRecord, ok := vaneReprobeCapability(group, "zeta")
+	require.True(t, ok)
+	require.Equal(t, 40_000_000.0, zetaRecord.lowerBoundBPS, "capability inside the TTL is not rewritten")
 	_, ok = vaneReprobeCapability(group, "delta")
 	require.False(t, ok, "confident real throughput needs no probe evidence")
+
+	// No double counting: the controlled probe must not write passive
+	// throughput into the learned profile.
+	group.mu.Lock()
+	alphaState := group.nodes["alpha"]
+	group.mu.Unlock()
+	if alphaState != nil {
+		require.False(t, alphaState.snapshot(vaneTransportTCP, now).throughput.valid,
+			"re-probe records capability evidence only, never passive throughput")
+	}
 
 	// The recorded capability replaces the missing prior in pick scoring via
 	// the existing probeHint path.
@@ -112,9 +141,9 @@ func TestVaneReprobeMissingAndStaleNodes(t *testing.T) {
 	require.Greater(t, scoreVaneMetricsFlat(measured), missingScore)
 
 	counters := group.VaneDiagnostics().Counters
-	require.Equal(t, uint64(2), counters.ReprobeCount)
-	require.Equal(t, uint64(2), counters.ReprobeSuccess)
-	require.Equal(t, uint64(2*vaneVerifyProbeBytes), counters.ReprobeBytes)
+	require.Equal(t, uint64(3), counters.ReprobeCount)
+	require.Equal(t, uint64(3), counters.ReprobeSuccess)
+	require.Equal(t, uint64(3*vaneVerifyProbeBytes), counters.ReprobeBytes)
 	require.Zero(t, counters.ProbeCount, "re-probe must not inflate race probe counters")
 }
 
@@ -242,6 +271,11 @@ func TestVaneReprobeBudgetYieldsToRace(t *testing.T) {
 
 	require.Zero(t, probes.Load(), "an exhausted re-probe slice stops background probing")
 	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.ReprobeBudgetDenied)
+	group.racingRuntime.mu.Lock()
+	_, stamped := group.racingRuntime.reprobeLastAttempt[vaneMemberLease{name: "alpha", identity: "test:alpha"}]
+	group.racingRuntime.mu.Unlock()
+	require.False(t, stamped,
+		"a budget-denied candidate keeps its old attempt stamp and stays at the front of the rotation")
 	limits := group.reserveRaceBudget(1, now)
 	require.Len(t, limits, 1, "a real reconnect race is still funded after re-probe exhausts its slice")
 	require.Equal(t, vaneRacingProbeByteCap, limits[0])
@@ -348,4 +382,77 @@ func TestVaneReprobeStaleGenerationDoesNotRecord(t *testing.T) {
 	_, ok := vaneReprobeCapability(group, "alpha")
 	require.False(t, ok, "a superseded generation must not record probe evidence")
 	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.ReprobeCanceled)
+}
+
+func TestVaneReprobeStaleThresholdWithinCapabilityTTL(t *testing.T) {
+	require.LessOrEqual(t, vaneReprobeStaleAfter, vaneRacingCapabilityTTL,
+		"the re-probe stale line must not outlive race-admission freshness")
+}
+
+func TestVaneReprobeDelayZeroNodeSkipped(t *testing.T) {
+	alpha := newVaneTestProxy("alpha", true, true)
+	alpha.delay = 0 // alive but no successful health check: reachability unknown
+	beta := newVaneTestProxy("beta", true, true)
+	group, _ := newVaneReprobeGroup(t, alpha, beta)
+	var mu sync.Mutex
+	var probed []string
+	group.racing.probe = func(_ context.Context, proxy C.Proxy, _ *url.URL, _ int64) vaneProbeResult {
+		mu.Lock()
+		probed = append(probed, proxy.Name())
+		mu.Unlock()
+		return vaneProbeResult{valid: true, lowerBoundBPS: 50_000_000}
+	}
+
+	runVaneReprobeBatch(group)
+
+	require.Equal(t, []string{"beta"}, probed, "delay=0 nodes are skipped like in the race pool")
+}
+
+func TestVaneReprobeDiagnosticsBytesClampedAndReasonsIsolated(t *testing.T) {
+	alpha := newVaneTestProxy("alpha", true, true)
+	beta := newVaneTestProxy("beta", true, true)
+	group, _ := newVaneReprobeGroup(t, alpha, beta)
+	group.racing.probe = func(_ context.Context, proxy C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
+		if proxy.Name() == "alpha" {
+			// Raw reads past the reservation: settlement clamps, and the
+			// diagnostic byte count must match the ledger, not the raw read.
+			return vaneProbeResult{valid: true, reason: "cap-hit", bytes: 3 * limit, duration: time.Second, lowerBoundBPS: 50_000_000, capHit: true}
+		}
+		return vaneProbeResult{reason: "dial-error", bytes: 3 * limit, duration: time.Second}
+	}
+
+	runVaneReprobeBatch(group)
+
+	counters := group.VaneDiagnostics().Counters
+	require.Equal(t, uint64(1), counters.ReprobeSuccess)
+	require.Equal(t, uint64(1), counters.ReprobeInvalid)
+	require.Equal(t, uint64(2*vaneVerifyProbeBytes), counters.ReprobeBytes,
+		"success and invalid bytes are both the settled clamp, never the raw read")
+	require.Equal(t, 2*vaneVerifyProbeBytes, group.racingRuntime.budget.used,
+		"diagnostic bytes match what the budget ledger charged")
+	require.Zero(t, counters.ProbeInvalid)
+	require.Empty(t, counters.ProbeInvalidReasons,
+		"re-probe invalid reasons must not pollute the race probe reason split")
+}
+
+func TestVaneReprobeClockRollbackCountsAsDue(t *testing.T) {
+	alpha := newVaneTestProxy("alpha", true, true)
+	group, clock := newVaneReprobeGroup(t, alpha)
+	now := clock.Now()
+	// Stamps an hour in the future: the wall clock stepped backward after
+	// they were written. Neither the attempt cooldown nor the capability
+	// stale line may stall the node for the size of the jump.
+	group.racingRuntime.reprobeLastAttempt[vaneMemberLease{name: "alpha", identity: "test:alpha"}] = now.Add(time.Hour)
+	group.racingRuntime.capabilities[vaneMemberLease{name: "alpha", identity: "test:alpha"}] = vaneCapabilityRecord{
+		lowerBoundBPS: 5_000_000, bytes: 1024, observedAt: now.Add(time.Hour),
+	}
+	group.racingRuntime.reprobeNextAt = now.Add(time.Hour)
+
+	require.True(t, group.maybeScheduleReprobe(now),
+		"a due time far in the future is a rollback, not a wait")
+	waitVaneReprobeDone(t, group)
+	record, ok := vaneReprobeCapability(group, "alpha")
+	require.True(t, ok)
+	require.Equal(t, 50_000_000.0, record.lowerBoundBPS,
+		"future attempt/capability stamps do not block re-probe after rollback")
 }

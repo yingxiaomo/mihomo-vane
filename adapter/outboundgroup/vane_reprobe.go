@@ -11,21 +11,36 @@ import (
 )
 
 const (
-	// Background re-probe is deliberately slow and small: it fills missing
-	// throughput evidence, it does not chase every capability-cache expiry.
-	// The first batch waits five minutes after group construction so startup
-	// and reload bursts settle before any probe budget is spent; after that
-	// the watchdog
-	// tick offers one batch every interval. A batch probes at most four
-	// nodes, two at a time, and a funded attempt cools that node down for
-	// half an hour whether it succeeds or fails.
-	vaneReprobeInitialDelay     = 5 * time.Minute
-	vaneReprobeInterval         = 15 * time.Minute
-	vaneReprobeBatchSize        = 4
-	vaneReprobeMaxConcurrent    = 2
-	vaneReprobeAttemptCooldown  = 30 * time.Minute
-	vaneReprobeStaleAfter       = 30 * time.Minute
-	vaneReprobeConfidenceBelow  = 0.5
+	// Background re-probe is deliberately slow and small: it best-effort
+	// fills missing throughput evidence, it does not keep every node's
+	// evidence fresh. The sub-quota funds roughly eight probes an hour,
+	// which cannot hold more than a node or two inside the capability TTL,
+	// so a refreshed record still fades and expires before its next turn;
+	// that duty cycle is accepted, not a freshness promise. The first batch
+	// waits five minutes after group construction so startup and reload
+	// bursts settle before any probe budget is spent; after that the
+	// watchdog tick offers one batch every interval. A batch probes at most
+	// four nodes, two at a time.
+	vaneReprobeInitialDelay  = 5 * time.Minute
+	vaneReprobeInterval      = 15 * time.Minute
+	vaneReprobeBatchSize     = 4
+	vaneReprobeMaxConcurrent = 2
+	// A funded attempt cools that node down for half an hour whether it
+	// succeeds or fails. The cooldown is rotation and budget pacing, not
+	// freshness: batches offer up to sixteen attempts an hour against
+	// roughly eight funded, so a shorter cooldown would let the head of
+	// the pool re-burn the slice and starve the tail.
+	vaneReprobeAttemptCooldown = 30 * time.Minute
+	// Capability evidence older than the race-admission TTL is stale for
+	// re-probe purposes: race admission already ignores it and pick only
+	// fades it, so refreshing it buys real evidence. Anchored to the TTL
+	// constant so the two lines can never drift apart again.
+	vaneReprobeStaleAfter      = vaneRacingCapabilityTTL
+	vaneReprobeConfidenceBelow = 0.5
+	// The re-probe slice is its own policy knob, independent of the
+	// capacity check's divisor: both happen to be 4 today, but sizing
+	// background sampling and sizing switch arbitration are separate
+	// decisions and must be tunable separately.
 	vaneReprobeBudgetDivisor    = int64(4)
 	vaneReprobeAttemptRetention = 24 * time.Hour
 	vaneReprobeCloseWait        = 2 * time.Second
@@ -45,15 +60,22 @@ type vaneReprobeCandidate struct {
 // lifecycle: no flow ever tracked means no watchdog and no re-probe, and
 // Close cancels the racing context the batch runs on. Observe mode
 // (vane:false) still re-probes, exactly as reconnect race probes still run
-// there: this is measurement that only records capability evidence, never a
-// switch decision. The capacity check is live-only because it arbitrates a
-// pending switch; re-probe arbitrates nothing.
+// there: this is measurement that records capability evidence and never
+// initiates a switch itself, though the evidence it banks feeds pick's
+// probeHint and the race capability fast path like any other probe record.
+// The capacity check is live-only because it arbitrates a pending switch;
+// re-probe arbitrates nothing.
 func (a *Vane) maybeScheduleReprobe(now time.Time) bool {
 	if a == nil || a.racing.probe == nil || a.racing.url == nil || a.racing.budgetBytesHour <= 0 {
 		return false
 	}
 	a.racingRuntime.mu.Lock()
-	if a.racingRuntime.closed || a.racingRuntime.reprobeRunning || now.Before(a.racingRuntime.reprobeNextAt) {
+	// A due time more than one interval in the future means the wall clock
+	// stepped backward after it was stamped; treat rollback as due instead
+	// of stalling re-probe for the size of the jump (same convention as
+	// the target-state prune gate).
+	wait := a.racingRuntime.reprobeNextAt.Sub(now)
+	if a.racingRuntime.closed || a.racingRuntime.reprobeRunning || (wait > 0 && wait <= vaneReprobeInterval) {
 		a.racingRuntime.mu.Unlock()
 		return false
 	}
@@ -197,23 +219,40 @@ func (a *Vane) markReprobeAttempt(member vaneMemberLease, now time.Time) bool {
 }
 
 func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, candidate vaneReprobeCandidate, limit int64) {
-	probeCtx, cancel := context.WithTimeout(ctx, vaneRacingProbeTimeout)
-	result := a.racing.probe(probeCtx, candidate.proxy, a.racing.url, limit)
-	cancel()
+	// No extra timeout wrapper: probeVaneCapability already bounds itself
+	// with vaneRacingProbeTimeout, and ctx carries group Close.
+	result := a.racing.probe(ctx, candidate.proxy, a.racing.url, limit)
 	a.settleReprobeBudget(limit, result.bytes)
 
 	a.racingRuntime.mu.Lock()
 	delete(a.racingRuntime.reprobeInFlight, candidate.member)
 	a.racingRuntime.mu.Unlock()
 
+	// Diagnostics count the settled (clamped) bytes, the same number the
+	// budget ledger charges, for success, invalid and canceled alike; the
+	// raw read count can exceed the reservation and would overstate spend.
+	settledBytes := result.bytes
+	if settledBytes < 0 {
+		settledBytes = 0
+	}
+	if settledBytes > limit {
+		settledBytes = limit
+	}
 	record := vaneDiagnosticRecord{
 		reason:     result.reason,
 		to:         candidate.member.name,
 		bps:        result.lowerBoundBPS,
-		totalBytes: result.bytes,
+		totalBytes: settledBytes,
 		age:        result.duration,
 	}
 	valid := result.valid && result.lowerBoundBPS > 0 && !math.IsNaN(result.lowerBoundBPS) && !math.IsInf(result.lowerBoundBPS, 0)
+	// Validation (a.mu + learning.mu) and the write (racingRuntime.mu) are
+	// deliberately two critical sections: the lock contract forbids nesting
+	// racingRuntime.mu inside a.mu in either direction (see
+	// snapshotFreshCapabilities). The seam is harmless — if a reload
+	// supersedes this group between the two, the record lands in this
+	// group's own capability table, which the successor group never reads;
+	// the closed recheck under racingRuntime.mu covers Close exactly.
 	if valid && a.validateReprobeCandidate(generation, candidate.member) {
 		now := a.clock.Now()
 		recorded := false
@@ -337,11 +376,19 @@ func (a *Vane) snapshotReprobeCandidates(now time.Time) ([]vaneReprobeCandidate,
 			continue
 		}
 		seen[key] = true
-		if attemptedAt := lastAttempt[key]; attemptedAt.After(now) || (!attemptedAt.IsZero() && now.Sub(attemptedAt) < vaneReprobeAttemptCooldown) {
-			continue
+		// Stamps slightly in the future are fresh evidence / a just-funded
+		// attempt (clock skew within tolerance); stamps far in the future
+		// mean the wall clock stepped backward, and rollback counts as due
+		// rather than stalling the node for the size of the jump.
+		if attemptedAt := lastAttempt[key]; !attemptedAt.IsZero() {
+			if d := now.Sub(attemptedAt); d > -vaneFutureStampTolerance && d < vaneReprobeAttemptCooldown {
+				continue
+			}
 		}
-		if capAt := capabilityAt[key]; capAt.After(now) || (!capAt.IsZero() && now.Sub(capAt) < vaneReprobeStaleAfter) {
-			continue
+		if capAt := capabilityAt[key]; !capAt.IsZero() {
+			if d := now.Sub(capAt); d > -vaneFutureStampTolerance && d < vaneReprobeStaleAfter {
+				continue
+			}
 		}
 		state := a.nodes[proxy.Name()]
 		if state != nil && state.identity != identity {

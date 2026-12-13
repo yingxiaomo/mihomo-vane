@@ -700,10 +700,12 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		next.Counters.ReprobeSuccess++
 		next.Counters.ReprobeBytes += vaneDiagnosticBytes(record.totalBytes)
 	case "reprobe-probe-invalid":
+		// Re-probe has its own counters; it must not write ProbeInvalidReasons,
+		// which splits the race probe's ProbeInvalid only (sum of reasons ==
+		// ProbeInvalid is the invariant readers rely on).
 		next.Counters.ReprobeCount++
 		next.Counters.ReprobeInvalid++
 		next.Counters.ReprobeBytes += vaneDiagnosticBytes(record.totalBytes)
-		d.countProbeInvalidReasonLocked(next, record.reason)
 	case "reprobe-probe-canceled":
 		next.Counters.ReprobeCount++
 		next.Counters.ReprobeCanceled++
