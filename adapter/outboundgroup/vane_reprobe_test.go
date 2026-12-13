@@ -435,6 +435,21 @@ func TestVaneReprobeDiagnosticsBytesClampedAndReasonsIsolated(t *testing.T) {
 		"re-probe invalid reasons must not pollute the race probe reason split")
 }
 
+func TestVaneReprobeSmallClockRollbackDoesNotFireEarly(t *testing.T) {
+	alpha := newVaneTestProxy("alpha", true, true)
+	group, clock := newVaneReprobeGroup(t, alpha)
+	now := clock.Now()
+	// Due one interval out, then the wall clock steps a minute backward:
+	// the wait now exceeds the interval by less than the future-stamp
+	// tolerance, so no extra batch fires on the jitter.
+	group.racingRuntime.reprobeNextAt = now.Add(vaneReprobeInterval + time.Minute)
+	require.False(t, group.maybeScheduleReprobe(now),
+		"a small backward step must not fire a batch early")
+	group.racingRuntime.reprobeNextAt = now.Add(vaneReprobeInterval + vaneFutureStampTolerance)
+	require.False(t, group.maybeScheduleReprobe(now),
+		"a wait at the tolerance boundary is still a wait, not a rollback")
+}
+
 func TestVaneReprobeClockRollbackCountsAsDue(t *testing.T) {
 	alpha := newVaneTestProxy("alpha", true, true)
 	group, clock := newVaneReprobeGroup(t, alpha)

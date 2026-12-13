@@ -70,12 +70,13 @@ func (a *Vane) maybeScheduleReprobe(now time.Time) bool {
 		return false
 	}
 	a.racingRuntime.mu.Lock()
-	// A due time more than one interval in the future means the wall clock
-	// stepped backward after it was stamped; treat rollback as due instead
-	// of stalling re-probe for the size of the jump (same convention as
-	// the target-state prune gate).
+	// A due time more than one interval (plus the future-stamp tolerance,
+	// so a small NTP step backward does not fire an extra batch) in the
+	// future means the wall clock stepped backward after it was stamped;
+	// treat rollback as due instead of stalling re-probe for the size of
+	// the jump (same convention as the target-state prune gate).
 	wait := a.racingRuntime.reprobeNextAt.Sub(now)
-	if a.racingRuntime.closed || a.racingRuntime.reprobeRunning || (wait > 0 && wait <= vaneReprobeInterval) {
+	if a.racingRuntime.closed || a.racingRuntime.reprobeRunning || (wait > 0 && wait <= vaneReprobeInterval+vaneFutureStampTolerance) {
 		a.racingRuntime.mu.Unlock()
 		return false
 	}
@@ -247,9 +248,9 @@ func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, can
 	}
 	valid := result.valid && result.lowerBoundBPS > 0 && !math.IsNaN(result.lowerBoundBPS) && !math.IsInf(result.lowerBoundBPS, 0)
 	// Validation (a.mu + learning.mu) and the write (racingRuntime.mu) are
-	// deliberately two critical sections: the lock contract forbids nesting
-	// racingRuntime.mu inside a.mu in either direction (see
-	// snapshotFreshCapabilities). The seam is harmless — if a reload
+	// deliberately two critical sections: the lock contract forbids taking
+	// racingRuntime.mu while holding a.mu (see snapshotFreshCapabilities).
+	// The seam is harmless — if a reload
 	// supersedes this group between the two, the record lands in this
 	// group's own capability table, which the successor group never reads;
 	// the closed recheck under racingRuntime.mu covers Close exactly.
