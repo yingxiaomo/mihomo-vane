@@ -714,7 +714,9 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 	// Validate only while fresh, exactly like the peak rate above: a stale
 	// entry is expired evidence dropped silently, not corruption. Flagging
 	// it invalid would report a partial restore for a row that was simply
-	// old (the targets loop in restore applies the same rule).
+	// old. (The targets loop in restore differs: it validates fields
+	// first, so a stale entry with out-of-domain fields still counts
+	// invalid there; only an otherwise-valid expired entry drops silently.)
 	if fresh(node.LatencyAt) {
 		switch {
 		case node.LatencyMs < 0 || node.LatencyMs > vaneLearningMaximumLatencyMs ||
