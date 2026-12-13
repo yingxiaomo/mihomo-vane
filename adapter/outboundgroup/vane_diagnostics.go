@@ -95,6 +95,14 @@ type VaneDiagnosticCounters struct {
 	// belong in neither Paced nor Limited. Paced + Limited + Unmeasured ==
 	// Checks, always.
 	CapacityUnmeasured uint64 `json:"capacityUnmeasured"`
+	// Background re-probe counters are separate from race ProbeCount: filling
+	// missing evidence must not inflate the reconnect race's success rate.
+	ReprobeCount        uint64 `json:"reprobeCount"`
+	ReprobeSuccess      uint64 `json:"reprobeSuccess"`
+	ReprobeInvalid      uint64 `json:"reprobeInvalid"`
+	ReprobeCanceled     uint64 `json:"reprobeCanceled"`
+	ReprobeBytes        uint64 `json:"reprobeBytes"`
+	ReprobeBudgetDenied uint64 `json:"reprobeBudgetDenied"`
 	// ProbeInvalidReasons splits ProbeInvalid by probe failure reason, so a
 	// rotated event ring can no longer erase why probes failed.
 	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons,omitempty"`
@@ -687,6 +695,21 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		next.Counters.ProbeCount++
 		next.Counters.ProbeCanceled++
 		next.Counters.ProbeBytes += vaneDiagnosticBytes(record.totalBytes)
+	case "reprobe-probe-success":
+		next.Counters.ReprobeCount++
+		next.Counters.ReprobeSuccess++
+		next.Counters.ReprobeBytes += vaneDiagnosticBytes(record.totalBytes)
+	case "reprobe-probe-invalid":
+		next.Counters.ReprobeCount++
+		next.Counters.ReprobeInvalid++
+		next.Counters.ReprobeBytes += vaneDiagnosticBytes(record.totalBytes)
+		d.countProbeInvalidReasonLocked(next, record.reason)
+	case "reprobe-probe-canceled":
+		next.Counters.ReprobeCount++
+		next.Counters.ReprobeCanceled++
+		next.Counters.ReprobeBytes += vaneDiagnosticBytes(record.totalBytes)
+	case "reprobe-budget-denied":
+		next.Counters.ReprobeBudgetDenied++
 	case "handoff-would-commit":
 		next.Counters.WouldHandoff++
 	case "handoff-committed":
