@@ -752,6 +752,7 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		healthy = append(healthy, healthyProxy{proxy: proxy, alive: proxy.AliveForTestUrl(a.testURL), delay: proxy.LastDelayForTestUrl(a.testURL)})
 	}
 	now := a.clock.Now()
+	scoring := vaneScoringForLow(a.flow.lowThroughputBPS)
 	candidates := make([]vaneRaceCandidate, 0, len(proxies))
 	a.mu.Lock()
 	a.learning.mu.Lock()
@@ -822,7 +823,7 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		}
 		candidates = append(candidates, vaneRaceCandidate{
 			proxy: proxy, member: member, targetBPS: targetBPS, targetFresh: targetFresh,
-			scoreMicros: scoreVaneMetricsFlat(snapshot), blockUntil: blockUntil, commitBlocked: commitBlocked,
+			scoreMicros: scoreVaneMetricsPartsWith(scoring, snapshot).total, blockUntil: blockUntil, commitBlocked: commitBlocked,
 			delayZero: item.delay == 0, hardCapped: vaneLatencyHardCapped(snapshot),
 		})
 	}

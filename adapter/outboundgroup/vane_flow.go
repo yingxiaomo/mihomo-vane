@@ -2446,6 +2446,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	}
 
 	candidates := make([]vaneChallenger, 0, len(health))
+	scoring := vaneScoringForLow(a.flow.lowThroughputBPS)
 	sawEvidenceFiltered := false
 	for _, item := range health {
 		proxy := item.proxy
@@ -2558,7 +2559,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 			proxy:         proxy,
 			knownGood:     knownGood,
 			throughputBPS: throughputBPS,
-			scoreMicros:   scoreVaneMetricsFlat(snapshot),
+			scoreMicros:   scoreVaneMetricsPartsWith(scoring, snapshot).total,
 			delay:         item.delay,
 			evidenceBPS:   bestEvidence,
 		})

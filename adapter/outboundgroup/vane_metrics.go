@@ -876,6 +876,37 @@ var vaneFlatScoring = buildVaneScoringFlat()
 
 func vaneScoringFlat() vaneScoringConfig { return vaneFlatScoring }
 
+// vaneScoringForLow returns the flat scoring config with the throughput
+// curve's low anchor moved to the configured slow line (low-throughput-bps),
+// so ranking and the low-window trigger judge the same rate the same way: a
+// node at the slow line scores 0 on throughput instead of the majority of
+// the dimension the fixed 5M anchor granted under a 10M/20M line. The high
+// anchor stays at 100M — a fast line in absolute terms — so only the slope
+// between the anchors steepens. The maxRate dimension shares these anchors
+// and moves with them: a peak rate below the slow line is the same
+// inconsistency. The default config returns the cached flat config
+// unchanged, bit for bit.
+func vaneScoringForLow(lowBPS float64) vaneScoringConfig {
+	anchor := lowBPS
+	if !(anchor > 0) {
+		// Explicit low-throughput-bps: 0 turns the trigger off; scoring
+		// keeps the default scale rather than flattening the curve.
+		anchor = float64(vaneDefaultLowThroughputBPS)
+	}
+	if max := vaneFlatScoring.throughputHighBPS / 2; anchor > max {
+		// Keep at least a ln2 slope: an anchor at or above the high anchor
+		// divides by zero or inverts the curve, and one just below it
+		// turns ranking into a step function.
+		anchor = max
+	}
+	if anchor == vaneFlatScoring.throughputLowBPS {
+		return vaneFlatScoring
+	}
+	scoring := vaneFlatScoring
+	scoring.throughputLowBPS = anchor
+	return scoring
+}
+
 func buildVaneScoringFlat() vaneScoringConfig {
 	const mbps = 1_000_000
 	weights := vaneWeights
