@@ -291,7 +291,7 @@ func TestVaneTargetEvidenceAndFailureGuards(t *testing.T) {
 	group.targetPreferences[key] = vaneTargetPreference{to: lease, expiresAt: clock.Now(), updatedAt: clock.Now()}
 	group.targetHandoffs[key] = vaneHandoffLease{id: 1, to: lease, from: lease, expiresAt: clock.Now(), updatedAt: clock.Now()}
 	group.targetFailures[vaneTargetFailureKey{target: key, member: vaneMemberLease{name: "beta", identity: "test:beta-old"}}] = vaneTargetFailureState{streak: 1, lastFailureAt: clock.Now()}
-	group.pruneTargetStateLocked(clock.Now())
+	forcePruneTargetState(group, clock.Now())
 	require.False(t, fresh)
 	require.Empty(t, group.targetEvidence)
 	require.Empty(t, group.targetPreferences)
@@ -323,7 +323,7 @@ func TestVaneTargetStateLimitsTrimOldestEntries(t *testing.T) {
 			to: lease, expiresAt: clock.Now().Add(time.Hour), updatedAt: clock.Now().Add(-time.Duration(index) * time.Second),
 		}
 	}
-	group.pruneTargetStateLocked(clock.Now())
+	forcePruneTargetState(group, clock.Now())
 	require.LessOrEqual(t, len(group.targetEvidence), vaneTargetStateLimit)
 	require.LessOrEqual(t, len(group.targetFailures), vaneTargetStateLimit)
 	require.LessOrEqual(t, len(group.targetHandoffs), vaneTargetStateLimit)

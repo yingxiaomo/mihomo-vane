@@ -243,6 +243,9 @@ func BenchmarkVanePruneTargetState(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				group.mu.Lock()
+				// Re-arm the time gate so each iteration measures the scan,
+				// not the gate check.
+				group.targetPrunedAt = time.Time{}
 				group.pruneTargetStateLocked(now)
 				group.mu.Unlock()
 			}

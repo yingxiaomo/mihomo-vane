@@ -735,15 +735,31 @@ func TestVanePruneTargetStateTimeGated(t *testing.T) {
 	_, ok = group.targetPreferences[key]
 	require.True(t, ok, "prune inside the gate interval is skipped")
 
-	group.pruneTargetStateLocked(now.Add(vaneTargetPruneInterval))
+	// Concrete durations, not the constant: the gate magnitude itself is
+	// pinned (skipped at 100ms, open at 1s), so retuning the interval to
+	// something absurd fails here instead of passing by construction.
+	group.pruneTargetStateLocked(now.Add(time.Second))
 	_, ok = group.targetPreferences[key]
 	require.False(t, ok, "prune runs again once the gate interval passes")
 
 	// A backward wall-clock jump must not starve the gate. targetPrunedAt now
-	// sits at now+interval; feeding an earlier now is the rollback case. The
+	// sits at now+1s; feeding an earlier now is the rollback case. The
 	// scan must still run (and reclaim), not treat the negative delta as closed.
 	group.targetPreferences[key] = expired
-	group.pruneTargetStateLocked(now.Add(vaneTargetPruneInterval - 30*time.Second))
+	group.pruneTargetStateLocked(now.Add(time.Second - 30*time.Second))
 	_, ok = group.targetPreferences[key]
 	require.False(t, ok, "prune still reclaims after a backward clock jump")
+
+	// A table over the cap bypasses the gate: the bound is hard, not 1024
+	// plus a second of inserts. Re-arm the gate, overfill preferences with
+	// live entries, and prune inside the interval — the trim must still run.
+	gateBase := now.Add(2 * time.Hour)
+	group.pruneTargetStateLocked(gateBase)
+	for i := 0; i < vaneTargetStateLimit+10; i++ {
+		overKey := vaneTargetKey{transport: vaneTransportTCP, targetScope: fmt.Sprintf("over-%04d", i), port: 443}
+		group.targetPreferences[overKey] = vaneTargetPreference{to: lease, expiresAt: gateBase.Add(time.Hour), updatedAt: gateBase}
+	}
+	group.pruneTargetStateLocked(gateBase.Add(100 * time.Millisecond))
+	require.LessOrEqual(t, len(group.targetPreferences), vaneTargetStateLimit,
+		"an over-cap table prunes inside the gate interval")
 }

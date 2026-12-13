@@ -262,7 +262,7 @@ func TestVaneP2PruneDropsStaleTargetEvidence(t *testing.T) {
 	group.mu.Lock()
 	group.targetFailures[staleKey] = vaneTargetFailureState{lossEMA: 0.5, lossSamples: 20, attemptCount: 20, lastObservedAt: clock.Now().Add(-8 * 24 * time.Hour)}
 	group.targetFailures[freshKey] = vaneTargetFailureState{lossEMA: 0.1, lossSamples: 2, attemptCount: 2, lastObservedAt: clock.Now()}
-	group.pruneTargetStateLocked(clock.Now())
+	forcePruneTargetState(group, clock.Now())
 	_, staleGone := group.targetFailures[staleKey]
 	_, freshKept := group.targetFailures[freshKey]
 	group.mu.Unlock()

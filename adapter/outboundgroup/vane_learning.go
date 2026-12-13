@@ -711,14 +711,21 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 			state.maxDownloadRate, state.maxRateAt = node.MaxDownloadRate, node.MaxRateAt
 		}
 	}
-	if fresh(node.LatencyAt) && node.LatencySamples > 0 && node.LatencyMs > 0 &&
-		node.LatencyMs <= vaneLearningMaximumLatencyMs &&
-		!math.IsNaN(node.LatencyMs) && !math.IsInf(node.LatencyMs, 0) {
-		state.latencyMs, state.latencySamples, state.latencyAt = node.LatencyMs, node.LatencySamples, node.LatencyAt
-	} else if node.LatencyMs < 0 || node.LatencyMs > vaneLearningMaximumLatencyMs ||
-		math.IsNaN(node.LatencyMs) || math.IsInf(node.LatencyMs, 0) ||
-		(node.LatencyMs == 0 && node.LatencySamples > 0) {
-		invalid = true
+	// Validate only while fresh, exactly like the peak rate above: a stale
+	// entry is expired evidence dropped silently, not corruption. Flagging
+	// it invalid would report a partial restore for a row that was simply
+	// old. (The targets loop in restore differs: it validates fields
+	// first, so a stale entry with out-of-domain fields still counts
+	// invalid there; only an otherwise-valid expired entry drops silently.)
+	if fresh(node.LatencyAt) {
+		switch {
+		case node.LatencyMs < 0 || node.LatencyMs > vaneLearningMaximumLatencyMs ||
+			math.IsNaN(node.LatencyMs) || math.IsInf(node.LatencyMs, 0) ||
+			(node.LatencyMs == 0 && node.LatencySamples > 0):
+			invalid = true
+		case node.LatencySamples > 0 && node.LatencyMs > 0:
+			state.latencyMs, state.latencySamples, state.latencyAt = node.LatencyMs, node.LatencySamples, node.LatencyAt
+		}
 	}
 	if fresh(node.TotalsAt) {
 		switch {

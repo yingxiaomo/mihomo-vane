@@ -107,8 +107,11 @@ func TestVaneRaceSlowProbeEndsWithinDeadline(t *testing.T) {
 	group.runReconnectRace(ctx, cancel, 2, request, func(r vaneRaceResult) { won <- r.winner.name }, nil)
 	elapsed := time.Since(started)
 
-	require.Less(t, elapsed, 5*time.Second,
-		"a silently stalled probe must end at one ~2s read-idle window (tight bound, not the 8s connection deadline)")
+	// Bound relative to the idle window, not a bare literal: one window is
+	// the mechanism, three windows is -race headroom, and either way it
+	// stays far under the 8s connection deadline this replaced.
+	require.Less(t, elapsed, 3*vaneRacingProbeReadIdle,
+		"a silently stalled probe must end at one read-idle window, not the 8s connection deadline")
 	require.Less(t, elapsed, vaneRacingRoundTimeout)
 	select {
 	case name := <-won:
@@ -184,11 +187,11 @@ func TestVanePreflight416StormBounded(t *testing.T) {
 	elapsed := time.Since(started)
 
 	require.Equal(t, "non-2xx", result.reason, "a 416 storm must end as a failed preflight, not a hang")
-	// The retry loop caps at 4 extra attempts (#255 review): one initial request
-	// plus at most four retries, so the server must see <=5 requests. Dropping
-	// the `attempts < 4` bound lets the shrinking loop run further and trips this
-	// assertion — which is exactly the case the nit asked us to pin.
-	require.LessOrEqual(t, int(requests.Load()), 5, "preflight 416 retries must stay bounded to at most 4")
+	// One initial request plus at most vaneRacingPreflight416MaxRetries
+	// retries, whatever the starting window: dropping the retry bound lets
+	// the shrinking loop run further and trips this assertion.
+	require.LessOrEqual(t, int(requests.Load()), 1+vaneRacingPreflight416MaxRetries,
+		"preflight 416 retries must stay bounded")
 	require.Greater(t, int(requests.Load()), 1, "the 416 path must actually retry at least once")
 	require.Less(t, elapsed, 6*time.Second, "bounded retries must finish far below the round timeout")
 	require.Less(t, elapsed, vaneRacingRoundTimeout, "a 416 storm must not outlast one race round")
