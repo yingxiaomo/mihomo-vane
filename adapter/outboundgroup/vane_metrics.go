@@ -878,13 +878,14 @@ func vaneScoringFlat() vaneScoringConfig { return vaneFlatScoring }
 
 // vaneScoringForLow returns the flat scoring config with the throughput
 // curve's low anchor moved to the configured slow line (low-throughput-bps),
-// so ranking and the low-window trigger judge the same rate the same way: a
-// node at the slow line scores 0 on throughput instead of the majority of
-// the dimension the fixed 5M anchor granted under a 10M/20M line. The high
-// anchor stays at 100M — a fast line in absolute terms — so only the slope
-// between the anchors steepens. The maxRate dimension shares these anchors
-// and moves with them: a peak rate below the slow line is the same
-// inconsistency. The default config returns the cached flat config
+// so ranking and the low-window trigger judge the same rate the same way.
+// For a positive slow line no higher than 50M, a full-confidence throughput
+// estimate at that line with no probe hint scores 0; a zero or invalid line
+// keeps the default 5M scale, and a line above 50M clamps the scoring anchor
+// to 50M. The high anchor stays at 100M — a fast line in absolute terms — so
+// only the slope between the anchors steepens. The maxRate dimension shares
+// these anchors and moves with them: a peak rate below the slow line is the
+// same inconsistency. The default config returns the cached flat config
 // unchanged, bit for bit.
 func vaneScoringForLow(lowBPS float64) vaneScoringConfig {
 	anchor := lowBPS
