@@ -245,6 +245,11 @@ type vaneRacingBudget struct {
 	// capacity may only spend its slice, racing keeps the rest.
 	capacityUsed     int64
 	capacityReserved int64
+	// reprobeUsed / reprobeReserved are the background re-probe slice of the
+	// same pool, bounded for the same reason as capacity: filling in missing
+	// node evidence must never starve a real reconnect race.
+	reprobeUsed     int64
+	reprobeReserved int64
 }
 
 type vaneRaceProbeCursor struct {
@@ -275,6 +280,13 @@ type vaneRacingRuntime struct {
 	budget          vaneRacingBudget
 	budgetResets    int64
 	closed          bool
+	// Background re-probe scheduler state. Guarded by mu; the batch itself
+	// runs outside the lock and reports completion through reprobeDone.
+	reprobeNextAt      time.Time
+	reprobeRunning     bool
+	reprobeDone        chan struct{}
+	reprobeLastAttempt map[vaneMemberLease]time.Time
+	reprobeInFlight    map[vaneMemberLease]struct{}
 }
 
 func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
@@ -306,14 +318,16 @@ func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 func newVaneRacingRuntime() vaneRacingRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	return vaneRacingRuntime{
-		ctx:             ctx,
-		cancel:          cancel,
-		inFlightTargets: make(map[vaneTargetKey]uint64),
-		activeTasks:     make(map[uint64]context.CancelFunc),
-		capabilities:    make(map[vaneMemberLease]vaneCapabilityRecord),
-		noWinnerUntil:   make(map[vaneTargetKey]time.Time),
-		probeCursors:    make(map[vaneTargetKey]vaneRaceProbeCursor),
-		liveness:        make(map[vaneLivenessKey]vaneLivenessState),
+		ctx:                ctx,
+		cancel:             cancel,
+		inFlightTargets:    make(map[vaneTargetKey]uint64),
+		activeTasks:        make(map[uint64]context.CancelFunc),
+		capabilities:       make(map[vaneMemberLease]vaneCapabilityRecord),
+		noWinnerUntil:      make(map[vaneTargetKey]time.Time),
+		probeCursors:       make(map[vaneTargetKey]vaneRaceProbeCursor),
+		liveness:           make(map[vaneLivenessKey]vaneLivenessState),
+		reprobeLastAttempt: make(map[vaneMemberLease]time.Time),
+		reprobeInFlight:    make(map[vaneMemberLease]struct{}),
 	}
 }
 
@@ -1127,9 +1141,10 @@ func vaneBudgetHourElapsed(startedAt, now time.Time) bool {
 
 // Preserve outstanding reservations across rollover and conservatively charge
 // a probe's entire result to its settlement hour, including any carry-in bytes.
-// capacityReserved is an outstanding reservation like reserved, so it carries
-// over too: zeroing it let a cross-hour capacity settlement subtract from the
-// new hour's reservations and over-allocate the sub-quota.
+// capacityReserved and reprobeReserved are outstanding reservations like
+// reserved, so they carry over too: zeroing either let a cross-hour auxiliary
+// settlement subtract from the new hour's reservations and over-allocate its
+// sub-quota.
 func (a *Vane) rolloverRaceBudgetLocked(now time.Time) {
 	budget := &a.racingRuntime.budget
 	if budget.startedAt.IsZero() {
@@ -1138,6 +1153,7 @@ func (a *Vane) rolloverRaceBudgetLocked(now time.Time) {
 		budget.startedAt = now
 		budget.used = 0
 		budget.capacityUsed = 0
+		budget.reprobeUsed = 0
 		a.racingRuntime.budgetResets++
 	}
 }
@@ -1254,28 +1270,42 @@ func (a *Vane) settleRaceBudget(reserved, actual int64) {
 	a.racingRuntime.mu.Unlock()
 }
 
-// reserveCapacityBudgetBytes is the capacity-check twin of
-// reserveRaceBudgetBytes: it draws from a bounded slice of the same hourly
+// reserveCapacityBudgetBytes draws from a bounded slice of the same hourly
 // pool (vaneRacingCapacityBudgetDivisor), so repeated low-throughput capacity
 // probes cannot exhaust the budget the reconnect race needs. Bytes it spends
 // still count against the shared used total; only the sub-quota is new.
 func (a *Vane) reserveCapacityBudgetBytes(count int, per int64, now time.Time) []int64 {
-	if count <= 0 || per <= 0 {
-		return nil
-	}
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
+	budget := &a.racingRuntime.budget
+	return a.reserveAuxiliaryBudgetBytesLocked(count, per, now, vaneRacingCapacityBudgetDivisor, &budget.capacityUsed, &budget.capacityReserved)
+}
+
+// reserveReprobeBudgetBytes is the background re-probe twin of the capacity
+// reservation: missing-node evidence is useful, but it is auxiliary work and
+// gets the same bounded slice so a real reconnect race keeps the rest of the
+// hourly pool.
+func (a *Vane) reserveReprobeBudgetBytes(count int, per int64, now time.Time) []int64 {
+	a.racingRuntime.mu.Lock()
+	defer a.racingRuntime.mu.Unlock()
+	budget := &a.racingRuntime.budget
+	return a.reserveAuxiliaryBudgetBytesLocked(count, per, now, vaneReprobeBudgetDivisor, &budget.reprobeUsed, &budget.reprobeReserved)
+}
+
+func (a *Vane) reserveAuxiliaryBudgetBytesLocked(count int, per int64, now time.Time, divisor int64, used, reserved *int64) []int64 {
+	if count <= 0 || per <= 0 || divisor <= 0 {
+		return nil
+	}
 	a.rolloverRaceBudgetLocked(now)
 	budget := &a.racingRuntime.budget
 	available := a.racing.budgetBytesHour - budget.used - budget.reserved
-	capacityQuota := a.racing.budgetBytesHour / vaneRacingCapacityBudgetDivisor
-	if capacityQuota < per {
+	quota := a.racing.budgetBytesHour / divisor
+	if quota < per {
 		// A tiny configured pool must still allow at least one check.
-		capacityQuota = per
+		quota = per
 	}
-	capacityAvailable := capacityQuota - budget.capacityUsed - budget.capacityReserved
-	if capacityAvailable < available {
-		available = capacityAvailable
+	if auxiliaryAvailable := quota - *used - *reserved; auxiliaryAvailable < available {
+		available = auxiliaryAvailable
 	}
 	minimum := vaneRacingMinimumReservation
 	if per < minimum {
@@ -1289,13 +1319,27 @@ func (a *Vane) reserveCapacityBudgetBytes(count int, per int64, now time.Time) [
 		}
 		limits = append(limits, limit)
 		budget.reserved += limit
-		budget.capacityReserved += limit
+		*reserved += limit
 		available -= limit
 	}
 	return limits
 }
 
 func (a *Vane) settleCapacityBudget(reserved, actual int64) {
+	a.racingRuntime.mu.Lock()
+	defer a.racingRuntime.mu.Unlock()
+	budget := &a.racingRuntime.budget
+	a.settleAuxiliaryBudgetLocked(reserved, actual, &budget.capacityUsed, &budget.capacityReserved)
+}
+
+func (a *Vane) settleReprobeBudget(reserved, actual int64) {
+	a.racingRuntime.mu.Lock()
+	defer a.racingRuntime.mu.Unlock()
+	budget := &a.racingRuntime.budget
+	a.settleAuxiliaryBudgetLocked(reserved, actual, &budget.reprobeUsed, &budget.reprobeReserved)
+}
+
+func (a *Vane) settleAuxiliaryBudgetLocked(reserved, actual int64, used, auxiliaryReserved *int64) {
 	if reserved <= 0 {
 		return
 	}
@@ -1305,21 +1349,20 @@ func (a *Vane) settleCapacityBudget(reserved, actual int64) {
 	if actual > reserved {
 		actual = reserved
 	}
-	a.racingRuntime.mu.Lock()
 	a.rolloverRaceBudgetLocked(a.clock.Now())
-	if a.racingRuntime.budget.capacityReserved >= reserved {
-		a.racingRuntime.budget.capacityReserved -= reserved
+	budget := &a.racingRuntime.budget
+	if *auxiliaryReserved >= reserved {
+		*auxiliaryReserved -= reserved
 	} else {
-		a.racingRuntime.budget.capacityReserved = 0
+		*auxiliaryReserved = 0
 	}
-	if a.racingRuntime.budget.reserved >= reserved {
-		a.racingRuntime.budget.reserved -= reserved
+	if budget.reserved >= reserved {
+		budget.reserved -= reserved
 	} else {
-		a.racingRuntime.budget.reserved = 0
+		budget.reserved = 0
 	}
-	a.racingRuntime.budget.used += actual
-	a.racingRuntime.budget.capacityUsed += actual
-	a.racingRuntime.mu.Unlock()
+	budget.used += actual
+	*used += actual
 }
 
 func (a *Vane) pruneCapabilitiesLocked(now time.Time) {

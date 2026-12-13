@@ -584,6 +584,10 @@ func (a *Vane) runFlowWatchdogTick(now time.Time) {
 	// promptly: the worker pool and the job feed both stop on ctx.Done instead
 	// of running to completion after the group is gone (#256).
 	ctx := a.racingRuntime.ctx
+	// Background re-probe rides this tick: it is due-gated inside, launches
+	// its own bounded batch, and must run even when no flow is currently
+	// tracked (the ticker itself only starts on the first tracked flow).
+	a.maybeScheduleReprobe(now)
 	a.expireHandoffs(now)
 	// The per-tick liveness allowance is shared by the pool workers, so the
 	// counter is atomic and a worker claims a slot with an add-then-check

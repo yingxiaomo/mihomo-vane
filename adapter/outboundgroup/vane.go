@@ -567,6 +567,7 @@ func newVaneWithClock(
 		flowSet:           make(map[*vaneFlow]struct{}),
 	}
 	group.gray = newVaneGrayObserver(false, clock, group.diagnostics)
+	group.racingRuntime.reprobeNextAt = clock.Now().Add(vaneReprobeInitialDelay)
 	learning := newVaneLearningState(option.Name, clock, nil, stateTTL, maxStates)
 	group.attachLearningState(learning, learning.generation)
 	group.refreshNodeIdentities(group.GetProxies(false))
@@ -1181,6 +1182,7 @@ func (a *Vane) Close() error {
 	// to actually exit so Close leaves no residual goroutine (#268). The
 	// watchdog never takes a lock Close still holds, so this cannot deadlock.
 	a.waitWatchdogQuiet(vaneWatchdogCloseWait)
+	a.waitReprobeQuiet(vaneReprobeCloseWait)
 	return nil
 }
 
