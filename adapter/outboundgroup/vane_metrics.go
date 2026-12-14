@@ -950,7 +950,9 @@ func vaneUnmeasuredCost(rate, low, high float64) float64 {
 // only the slope between the anchors steepens. The maxRate dimension shares
 // these anchors and moves with them: a peak rate below the slow line is the
 // same inconsistency. The default config returns the cached flat config
-// unchanged, bit for bit.
+// unchanged, bit for bit (the struct is returned as-is; the two derived rate
+// priors sit ~4e-15 off the old 0.80/0.78 literals, so only score totals — not
+// each float dimension — stay bit-equal to pre-#299).
 func vaneScoringForLow(lowBPS float64) vaneScoringConfig {
 	anchor := lowBPS
 	if !(anchor > 0) {
@@ -1057,11 +1059,12 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	// own line, so it is a better throughput signal than the app-limited
 	// learned EMA — but only while the evidence is fresh. As it fades we
 	// interpolate back towards the LEARNED cost, not towards the neutral
-	// missing cost: vaneMetricCost mixes confidence decay towards missing,
-	// and for throughput missing is 0.80 (a low 2.0/10, #253), so a stale
-	// slow probe would drag a proven-fast node even further down; blending
-	// towards the learned cost instead avoids that (PROBE-EVIDENCE-DECAY,
-	// 2026-12-03).
+	// missing cost: vaneMetricCostWithMissing mixes confidence decay towards
+	// missing, and for throughput missing is 0.80 (a low 2.0/10, #253) on the
+	// DEFAULT 5M..100M curve only — #299 re-derives it per anchor, so on a
+	// 20M slow line it is 1.0 (0/10) — and a stale slow probe would drag a
+	// proven-fast node even further down; blending towards the learned cost
+	// instead avoids that (PROBE-EVIDENCE-DECAY, 2026-12-03).
 	hasProbeHint := snapshot.probeHint.valid && snapshot.probeHint.confidence > 0
 	if hasProbeHint {
 		hintCost := vaneThroughputCostOf(config, snapshot.probeHint.value)

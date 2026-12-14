@@ -70,7 +70,10 @@ func TestVaneUnmeasuredPriorFixedRateAcrossAnchors(t *testing.T) {
 
 // TestVaneUnmeasuredPriorDefaultScoresUnchanged pins the totals captured from
 // the pre-#299 code at the default low=5M anchor: re-deriving the priors from
-// a fixed equivalent rate must leave every default score bit-for-bit equal.
+// a fixed equivalent rate must leave every default score's TOTAL MICROS
+// bit-for-bit equal. The per-dimension float costs are not bit-identical: the
+// exp/log round trip moves the two rate priors by ~4e-15, which the total's
+// rounding absorbs (explain's %.1f is unaffected; ranking only compares total).
 func TestVaneUnmeasuredPriorDefaultScoresUnchanged(t *testing.T) {
 	cases := []struct {
 		name     string

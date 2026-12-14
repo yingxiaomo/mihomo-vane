@@ -19,8 +19,10 @@ func vaneThroughputSnapshot(bps float64) vaneMetricsSnapshot {
 }
 
 // TestVaneScoringForLowDefaultUnchanged pins the regression anchor for #270
-// item 3: the default slow line (and the trigger-off 0) must score bit for
-// bit as before the low anchor became configurable.
+// item 3: the default slow line (and the trigger-off 0) must score the same
+// total micros as before the low anchor became configurable. Only the total
+// is bit-equal: #299 derives the two rate priors through exp/log, so their
+// float costs differ from the old 0.80/0.78 literals by ~4e-15.
 func TestVaneScoringForLowDefaultUnchanged(t *testing.T) {
 	flat := vaneScoringFlat()
 	for _, low := range []float64{float64(vaneDefaultLowThroughputBPS), 0, -1, math.NaN()} {
