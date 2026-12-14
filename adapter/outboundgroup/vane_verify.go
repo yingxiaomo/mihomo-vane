@@ -257,6 +257,13 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 	f.mu.Unlock()
 
 	proxy := a.proxyForNode(f.candidate)
+	// No defer fallback is needed here, unlike the race preflight and the
+	// re-probe batch: this goroutine has no collector to block on and every
+	// wait inside it is bounded (the probe carries vaneRacingProbeTimeout on
+	// its own ctx), and applyCapacityVerdict — the single exit — always clears
+	// f.verifying. A defer would only repeat that clear on a path that cannot
+	// run; a probe that ignored its ctx entirely would never reach the defer
+	// either.
 	go func() {
 		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneRacingProbeTimeout)
 		defer cancel()

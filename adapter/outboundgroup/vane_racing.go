@@ -1237,10 +1237,21 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 	// probe. Restoring the scored order here keeps the best candidates
 	// under test instead of whichever two happened to finish first.
 	passedFlags := make([]bool, len(pool))
+	// ABANDON-ON-CANCEL: a preflight that ignores cancellation (stuck in
+	// DialContext or a blocking Read) must not pin the race slot until the
+	// round deadline. Settlement runs in the probe goroutine before its send
+	// and outcomes is buffered to len(pool), so dropping the collection leaks
+	// neither budget nor a goroutine. Returning no candidates makes the caller
+	// record preflight-failed: noWinner stays true (cooldown) and lastProbed
+	// stays empty, so the cursor does not advance.
 	for range pool {
-		out := <-outcomes
-		if out.ok {
-			passedFlags[out.index] = true
+		select {
+		case <-ctx.Done():
+			return nil, vaneMemberLease{}
+		case out := <-outcomes:
+			if out.ok {
+				passedFlags[out.index] = true
+			}
 		}
 	}
 	passed := make([]vaneRaceCandidate, 0, len(pool))
@@ -1307,20 +1318,25 @@ func (a *Vane) reserveAuxiliaryBudgetBytesLocked(count int, per int64, now time.
 	if auxiliaryAvailable := quota - *used - *reserved; auxiliaryAvailable < available {
 		available = auxiliaryAvailable
 	}
-	minimum := vaneRacingMinimumReservation
-	if per < minimum {
-		minimum = per
-	}
+	// ALL-OR-NOTHING: auxiliary probes are compared against a threshold
+	// (capacity: paced when bps >= 2x refBPS), so a truncated reservation is
+	// not a weaker version of the same measurement — it is a different one.
+	// A 512KiB burst timed against the 100ms floor reads as ~41.9Mbps without
+	// being sustainable, and both consumers book a valid reading as a full
+	// one (capacity sets measured/paced; re-probe writes a capability and
+	// burns the 30-minute attempt cooldown). The race side may share a
+	// truncated limit because every candidate is measured identically, but a
+	// partial auxiliary window must not masquerade as a full one: fund the
+	// whole per-probe window or nothing. per is already clamped to the
+	// endpoint's advertised size (<= 2MiB), so a genuinely small endpoint
+	// still gets its full window.
+	minimum := per
 	limits := make([]int64, 0, count)
 	for len(limits) < count && available >= minimum {
-		limit := per
-		if available < limit {
-			limit = available
-		}
-		limits = append(limits, limit)
-		budget.reserved += limit
-		*reserved += limit
-		available -= limit
+		limits = append(limits, minimum)
+		budget.reserved += minimum
+		*reserved += minimum
+		available -= minimum
 	}
 	return limits
 }
