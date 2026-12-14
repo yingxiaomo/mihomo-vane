@@ -92,7 +92,7 @@ func TestVaneRestoreCapsCounters(t *testing.T) {
 
 	var switchAway vaneNodeState
 	_, invalidSwitch := restoreVaneProfile(&switchAway, vanePersistedNode{
-		SuccessCount: 1, CountersAt: now, SwitchAway: int(vaneLearningMaximumCounter) + 1,
+		SuccessCount: 1, CountersAt: now, SwitchAway: vaneLearningMaximumCounterInt() + 1,
 	}, now)
 	require.True(t, invalidSwitch, "a switch-away debt above the ceiling is corruption")
 	require.Zero(t, switchAway.switchAway)
@@ -373,7 +373,7 @@ func TestVaneRestoreRejectsJitterSamplesAboveCeiling(t *testing.T) {
 	layer := vanePersistedDecayLayer{Weight: 1, Sum: 100, UpdatedAt: now, Valid: true}
 	dual := vanePersistedDualMetric{Fast: layer, Slow: layer}
 
-	over := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounter + 1}
+	over := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounterInt() + 1}
 	tracker, valid, invalid := restoreVaneJitter(over, now)
 	require.False(t, valid)
 	require.True(t, invalid, "samples above the ceiling are corruption")
@@ -384,11 +384,11 @@ func TestVaneRestoreRejectsJitterSamplesAboveCeiling(t *testing.T) {
 	require.False(t, valid)
 	require.True(t, invalid, "a negative sample count stays corruption")
 
-	atCap := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounter}
+	atCap := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounterInt()}
 	tracker, valid, invalid = restoreVaneJitter(atCap, now)
 	require.True(t, valid, "the cap bounds, it does not ban")
 	require.False(t, invalid)
-	require.Equal(t, vaneLearningMaximumCounter, tracker.samples)
+	require.Equal(t, vaneLearningMaximumCounterInt(), tracker.samples)
 }
 
 // #14 (review 304): every live increment of a durable counter saturates at
@@ -432,18 +432,18 @@ func TestVaneLiveCountersSaturate(t *testing.T) {
 		group, _, alpha, _, _ := newVaneRacingEvidenceGroup(t)
 		group.mu.Lock()
 		group.ensureProxyNodeLocked(alpha, clock.Now())
-		group.nodes[alpha.Name()].switchAway = vaneLearningMaximumCounter
+		group.nodes[alpha.Name()].switchAway = vaneLearningMaximumCounterInt()
 		group.coolNodeLocked(alpha.Name(), clock.Now().Add(vaneSwitchAwayCooldown), true)
 		debt := group.nodes[alpha.Name()].switchAway
 		group.mu.Unlock()
-		require.Equal(t, vaneLearningMaximumCounter, debt,
+		require.Equal(t, vaneLearningMaximumCounterInt(), debt,
 			"cap+1 would be persisted and then rejected by the next restore")
 	})
 
 	t.Run("jitter samples", func(t *testing.T) {
-		tracker := vaneJitterTracker{samples: vaneLearningMaximumCounter}
+		tracker := vaneJitterTracker{samples: vaneLearningMaximumCounterInt()}
 		tracker.observeLatency(now, 10)
-		require.Equal(t, vaneLearningMaximumCounter, tracker.samples)
+		require.Equal(t, vaneLearningMaximumCounterInt(), tracker.samples)
 	})
 
 	t.Run("helper boundaries", func(t *testing.T) {
@@ -458,7 +458,28 @@ func TestVaneLiveCountersSaturate(t *testing.T) {
 
 		require.Equal(t, int64(vaneLearningMaximumCounter), vaneSaturatingAddInt64(vaneLearningMaximumCounter, 1))
 		require.Equal(t, int64(vaneLearningMaximumCounter), vaneSaturatingAddInt64(vaneLearningMaximumCounter-1, 2))
-		require.Equal(t, int(vaneLearningMaximumCounter), vaneSaturatingAddInt(vaneLearningMaximumCounter, 1))
-		require.Equal(t, int(vaneLearningMaximumCounter), vaneSaturatingAddInt(vaneLearningMaximumCounter-1, 2))
+		require.Equal(t, vaneLearningMaximumCounterInt(), vaneSaturatingAddInt(vaneLearningMaximumCounterInt(), 1))
+		require.Equal(t, vaneLearningMaximumCounterInt(), vaneSaturatingAddInt(vaneLearningMaximumCounterInt()-1, 2))
 	})
+}
+
+// #304 review nit: the hour-profile bucket count is a durable sample counter
+// too, so restore rejects a bucket above the ceiling and the live increment
+// saturates instead of freezing the bucket EMA at alpha ~ 0.
+func TestVaneProfileBucketCountersCapped(t *testing.T) {
+	now := time.Now().UTC()
+	over := &vanePersistedProfile{
+		BucketEMA: [vaneThroughputProfileBucketCount]float64{10: 1_000_000, 11: 2_000_000},
+		BucketN:   [vaneThroughputProfileBucketCount]int64{10: vaneLearningMaximumCounter + 1, 11: 64},
+	}
+	restored := restoreVaneThroughputProfile(over, now)
+	require.Zero(t, restored.buckets[10].samples, "a bucket count above the ceiling is corruption")
+	require.Equal(t, int64(32), restored.buckets[11].samples, "a legal bucket still halves")
+
+	index := vaneThroughputProfileHourBucket(now)
+	profile := vaneThroughputProfile{}
+	profile.buckets[index] = vaneThroughputProfileBucket{ema: 1_000_000, samples: vaneLearningMaximumCounter}
+	profile.observe(now, 1_000_000)
+	require.Equal(t, int64(vaneLearningMaximumCounter), profile.buckets[index].samples,
+		"the live bucket sample count must saturate at the ceiling")
 }

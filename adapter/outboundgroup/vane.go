@@ -226,11 +226,22 @@ func vaneSaturatingAddInt64(current, delta int64) int64 {
 	return current + delta
 }
 
+// vaneLearningMaximumCounterInt is the shared counter ceiling in int form.
+// 1<<40 is not representable as int on 32-bit builds (go vet: constant
+// overflows int), where the effective counter ceiling is math.MaxInt (#304).
+func vaneLearningMaximumCounterInt() int {
+	ceiling := int64(vaneLearningMaximumCounter)
+	if ceiling > int64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(ceiling)
+}
+
 // vaneSaturatingAddInt is the int flavour for the node switch-away debt and the
 // jitter sample count, which persist as int and are restored under the same
-// ceiling (#304).
+// ceiling (#304). On 32-bit builds the ceiling is math.MaxInt.
 func vaneSaturatingAddInt(current, delta int) int {
-	maximum := int(vaneLearningMaximumCounter)
+	maximum := vaneLearningMaximumCounterInt()
 	if current >= maximum || delta >= maximum-current {
 		return maximum
 	}

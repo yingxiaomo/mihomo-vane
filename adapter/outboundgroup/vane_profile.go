@@ -72,7 +72,7 @@ func (p *vaneThroughputProfile) observe(now time.Time, bitsPerSecond float64) {
 		alpha := vaneThroughputProfileAlphaBase / (1 + vaneThroughputProfileAlphaDecay*float64(bucket.samples))
 		bucket.ema += alpha * (bitsPerSecond - bucket.ema)
 	}
-	bucket.samples++
+	bucket.samples = vaneSaturatingAddInt64(bucket.samples, 1)
 }
 
 // vaneThroughputProfileHourBucket maps a timestamp onto its local-hour bucket.
@@ -219,7 +219,7 @@ func restoreVaneThroughputProfile(persisted *vanePersistedProfile, now time.Time
 	}
 	for index := 0; index < vaneThroughputProfileBucketCount; index++ {
 		ema, samples := persisted.BucketEMA[index], persisted.BucketN[index]
-		if math.IsNaN(ema) || math.IsInf(ema, 0) || ema <= 0 || samples <= 0 {
+		if math.IsNaN(ema) || math.IsInf(ema, 0) || ema <= 0 || samples <= 0 || samples > vaneLearningMaximumCounter {
 			continue
 		}
 		halved := samples / 2

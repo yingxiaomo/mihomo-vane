@@ -25,7 +25,8 @@ const (
 	vaneLearningMaximumJitterValue = 1e12 // raw milliseconds and squared milliseconds, not logs
 	vaneLearningPayloadLimit       = 2 * 1024 * 1024
 	// vaneLearningMaximumCounter bounds every durable sample counter
-	// (success/failure, latency samples, duration count, cumulative segments).
+	// (success/failure, latency samples, duration count, cumulative segments,
+	// and the hour-profile bucket count).
 	// Even one sample per millisecond for the whole 7-day profile window stays
 	// under 1e9, so 1<<40 leaves four orders of magnitude of headroom while
 	// keeping every counter far away from uint64 wraparound (#299).
@@ -772,7 +773,7 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 			// earned against, so a stale debt cannot outlive its evidence.
 			// A negative debt is out of domain (the store never writes one):
 			// the node is flagged invalid and the debt is dropped, not kept.
-			if node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter {
+			if node.SwitchAway < 0 || int64(node.SwitchAway) > vaneLearningMaximumCounter {
 				invalid = true
 			} else {
 				state.switchAway = node.SwitchAway
@@ -863,7 +864,7 @@ func restoreVaneJitter(persisted *vanePersistedJitter, now time.Time) (vaneJitte
 	// sample count would wrap negative on the next live observation and kill
 	// the jitter estimate. Above the cap the whole layer is invalid, matching
 	// the out-of-domain counter rule used by the node counters.
-	if persisted.Samples < 0 || persisted.Samples > vaneLearningMaximumCounter {
+	if persisted.Samples < 0 || int64(persisted.Samples) > vaneLearningMaximumCounter {
 		return vaneJitterTracker{}, false, true
 	}
 	if persisted.Samples == 0 {
