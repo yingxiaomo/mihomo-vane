@@ -23,8 +23,13 @@ func TestVaneLongStallEscalationGate(t *testing.T) {
 	// Low volume + long silence + no backlog, target-scoped -> escalate once.
 	require.True(t, rig.idle.escalateLongStall(true, now, vaneLongStallSilence),
 		"a low-volume target flow silent past the long line must escalate")
-	require.False(t, rig.idle.escalateLongStall(true, now, vaneLongStallSilence),
-		"one race per flow: a second tick must not re-spend the budget")
+	// Deciding to escalate does not consume the one shot: a tick the race
+	// engine rejects must be retried, so the marker is only set once a race is
+	// actually scheduled (TestVaneLongStallMarkerFollowsTheScheduledRace).
+	require.True(t, rig.idle.escalateLongStall(true, now, vaneLongStallSilence),
+		"the escalation decision alone never burns the one race")
+	require.False(t, vaneFlowLongStallEscalated(rig.idle),
+		"nothing was scheduled, so the marker must still be clear")
 
 	// Below the long line a slow first byte is not a stall.
 	rigShort := newVaneIdleSocketRig(t, "beta")

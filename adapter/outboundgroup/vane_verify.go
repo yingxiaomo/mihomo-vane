@@ -249,10 +249,14 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 		refBPS = windowBPS
 	}
 	f.mu.Lock()
-	if f.verifying || !f.limitedAt.IsZero() || f.closed || f.aborted || f.pacedVerifiedLocked(now) || f.pacedVouchHoldsLocked(sample.BitsPerSecond) {
+	if f.verifying || f.limitedVerdictActiveLocked(now) || f.closed || f.aborted || f.pacedVerifiedLocked(now) || f.pacedVouchHoldsLocked(sample.BitsPerSecond) {
 		f.mu.Unlock()
 		return
 	}
+	// CAPACITY-EPOCH: the check arbitrates THIS low episode. If the episode
+	// ends while the probe runs (a non-low real window, or the flow closing)
+	// the verdict describes a flow state that no longer exists.
+	epoch := f.capacityEpoch
 	f.verifying = true
 	f.mu.Unlock()
 
@@ -290,7 +294,7 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				}
 			}
 		}
-		f.applyCapacityVerdict(a.clock.Now(), outcome)
+		f.applyCapacityVerdict(a.clock.Now(), outcome, epoch)
 		a.diagnostics.record(vaneDiagnosticRecord{
 			kind: "capacity-check", reason: outcome.reason, target: f.target, bucket: f.targetKey.target,
 			port: f.port, from: f.candidate, bps: outcome.bps,
@@ -322,8 +326,17 @@ type vaneCapacityOutcome struct {
 // arbitrating, writing the degraded evidence they held back. An unmeasured
 // outcome only releases the in-flight flag and fails open the same way:
 // verification that never measured must not silence the signal.
-func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome) {
+func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome, epoch uint64) {
 	f.mu.Lock()
+	if epoch != f.capacityEpoch {
+		// The episode this check was arbitrating is over: the flow recovered,
+		// closed, or started a new round. A stale verdict must not write
+		// limitedAt, confirm pending windows the new round owns, or drop a
+		// streak/race the new round already built.
+		f.verifying = false
+		f.mu.Unlock()
+		return
+	}
 	f.verifying = false
 	if !outcome.measured {
 		// Unmeasured: fail open — the pending windows count as the old line
@@ -418,6 +431,19 @@ func (f *vaneFlow) pacedVouchHoldsLocked(bps float64) bool {
 func (f *vaneFlow) resetCapacityVerdictLocked() {
 	f.pacedAt, f.pacedChecks, f.limitedAt = time.Time{}, 0, time.Time{}
 	f.pacedBPS = 0
+	// CAPACITY-EPOCH: a check still in flight belongs to the episode that just
+	// ended; its verdict must not land on the next one.
+	f.capacityEpoch++
+}
+
+// limitedVerdictActiveLocked reports whether a limited capacity verdict still
+// gates verification. The caller holds f.mu. A limited verdict older than
+// vaneLimitedVerdictTTL is re-measured instead of trusted: a steady flow just
+// under the global low line never produces the non-low window that used to
+// clear limitedAt, so without the TTL the node would be judged limited forever
+// and switched on every round even after it recovered.
+func (f *vaneFlow) limitedVerdictActiveLocked(now time.Time) bool {
+	return !f.limitedAt.IsZero() && now.Sub(f.limitedAt) < vaneLimitedVerdictTTL
 }
 
 // markPathDead records that the node failed the liveness handshake: a switch
