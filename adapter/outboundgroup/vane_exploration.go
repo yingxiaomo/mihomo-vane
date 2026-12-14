@@ -159,7 +159,11 @@ func (a *Vane) maybeSelectExplorationLocked(
 			continue
 		}
 		lastOrdinal := uint64(0)
-		if state := a.nodeControls[candidate.name]; state != nil {
+		// IDENTITY-GATED: nodeControls is keyed by display name, and a
+		// provider rebind can leave the old row on the new incarnation until
+		// the next refreshNodeIdentities. Count the ordinal only when the row
+		// belongs to this candidate's incarnation.
+		if state := a.nodeControls[candidate.name]; state != nil && state.identity == candidate.identity {
 			lastOrdinal = state.lastExplored[scopeIndex]
 		}
 		if selected == nil || candidate.evidenceCoverageMicros < selected.evidenceCoverageMicros ||

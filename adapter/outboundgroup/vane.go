@@ -260,6 +260,12 @@ func (s *vaneNodeState) cumulLossRate(now time.Time) (float64, bool) {
 // vaneNodeControlState is generation-local policy state. None of these
 // fields may survive a reload or appear in the durable learning payload.
 type vaneNodeControlState struct {
+	// identity is the incarnation the throughput sample below belongs to.
+	// A provider can rebind a display name to a different endpoint while the
+	// row survives (refreshNodeIdentities drops it only on the next pick), so
+	// reads compare identity instead of trusting the name: the old endpoint's
+	// fresh sample must not promote the new one to knownGood.
+	identity            string
 	recentTCPThroughput vaneRecentThroughput
 	lastExplored        [vaneExplorationScopeCount]uint64
 	lastSeen            time.Time
@@ -284,6 +290,10 @@ func (s *vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMet
 	}
 	snapshot.loss = s.lossEstimate(now)
 	snapshot.latency = s.latencyEstimate(now)
+	// CAP-REHAB: age the latency evidence here, where the clock is known.
+	// vaneLatencyHardCapped has no clock of its own and must not hold a node
+	// capped on a spike that nothing can refresh.
+	snapshot.latencyStale = !s.latencyAt.IsZero() && now.Sub(s.latencyAt) > vaneEvidenceMaxAge
 	snapshot.success = s.successEstimate(now)
 	snapshot.maxRate = s.maxRateEstimate(now)
 	snapshot.duration = s.durationEstimate(now)
@@ -1250,6 +1260,66 @@ func (a *Vane) URLTest(ctx context.Context, url string, expectedStatus utils.Int
 	return a.GroupBase.URLTest(ctx, url, expectedStatus)
 }
 
+// vaneNodeStateLocked resolves the node state a selection path must use for
+// (name, identity): the live binding only when it belongs to that exact
+// identity, else the persisted learning entry for that (name, identity) pair,
+// rejecting stamps that are corrupt (far in the future) or expired (stateTTL).
+//
+// IDENTITY: a provider can rebind a display name to a different endpoint.
+// Reading a.nodes[name] without checking identity hands the new endpoint the
+// old one's evidence (and, in prepare, promotes it to knownGood); the learning
+// store is keyed by name+identity precisely so two incarnations never share
+// state.
+//
+// commit carries the write side pick used to have inline: a stale learning
+// entry is dropped and a fresh one is adopted into a.nodes. Read-only callers
+// pass false and leave no trace.
+//
+// The caller holds a.mu and a.learning.mu.
+func (a *Vane) vaneNodeStateLocked(name, identity string, now time.Time, commit bool) *vaneNodeState {
+	state := a.nodes[name]
+	if state != nil && state.identity != identity {
+		state = nil
+	}
+	if state != nil {
+		return state
+	}
+	key := vaneLearningNodeKey(name, identity)
+	state = a.learning.nodes[key]
+	if state == nil {
+		return nil
+	}
+	if state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) || now.Sub(state.lastObservedAt) >= a.stateTTL {
+		if commit {
+			a.deleteLearningNodeLocked(key, state)
+		}
+		return nil
+	}
+	if commit {
+		a.nodes[name] = state
+	}
+	return state
+}
+
+// vaneSnapshotForLocked is the single node-metrics read for every selection
+// path (pick, prepare, hashPinned, race, reprobe): identity-checked live state
+// with the learning fallback and the stateTTL/future-stamp guards. TCP is the
+// default transport; UDP selection uses vaneSnapshotForTransportLocked.
+func (a *Vane) vaneSnapshotForLocked(name, identity string, now time.Time) vaneMetricsSnapshot {
+	return a.vaneSnapshotForTransportLocked(vaneTransportTCP, name, identity, now, false)
+}
+
+// vaneSnapshotForTransportLocked is vaneSnapshotForLocked for callers that
+// select for a specific transport (pick) or that carry pick's write side
+// (commit deletes expired learning entries and adopts fresh ones).
+func (a *Vane) vaneSnapshotForTransportLocked(transport vaneTransport, name, identity string, now time.Time, commit bool) vaneMetricsSnapshot {
+	state := a.vaneNodeStateLocked(name, identity, now, commit)
+	if state == nil {
+		return vaneMetricsSnapshot{}
+	}
+	return state.snapshot(transport, now)
+}
+
 func (a *Vane) pick(metadata *C.Metadata, transport vaneTransport, touch, commit bool) C.Proxy {
 	return a.pickInternalDecision(context.Background(), metadata, transport, touch, commit, false).proxy
 }
@@ -1332,29 +1402,11 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	var capped []vaneRankedProxy
 	capFallback := false
 	for i, proxy := range allProxies {
-		snapshot := vaneMetricsSnapshot{}
 		identity := vaneProxyPersistentIdentity(proxy)
-		state := a.nodes[proxy.Name()]
-		if state != nil && state.identity != identity {
-			state = nil
-		}
-		if state == nil {
-			key := vaneLearningNodeKey(proxy.Name(), identity)
-			state = a.learning.nodes[key]
-			if state != nil && (state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) ||
-				now.Sub(state.lastObservedAt) >= a.stateTTL) {
-				if commit {
-					a.deleteLearningNodeLocked(key, state)
-				}
-				state = nil
-			}
-			if commit && state != nil {
-				a.nodes[proxy.Name()] = state
-			}
-		}
-		if state != nil {
-			snapshot = state.snapshot(transport, now)
-		}
+		// SNAPSHOT-UNIFY: identity-checked live state with the learning
+		// fallback and the stateTTL/future-stamp guards — one implementation
+		// shared with prepare, hashPinned, race and reprobe.
+		snapshot := a.vaneSnapshotForTransportLocked(transport, proxy.Name(), identity, now, commit)
 		// PROBE-EVIDENCE-PICK: a node that went bad keeps its 7-day learning
 		// score because every flow left it and no fresh samples arrive — the
 		// 2026-11-28 outage (probe 0.15Mbps, pick tp=0.42, twice in a row).
@@ -1903,8 +1955,9 @@ func (a *Vane) hashCandidateUsableLocked(candidate *vaneRankedProxy, transport v
 // hashPinnedCurrentLocked reports whether the flow's current node is the
 // hash-pinned choice for this target right now: the first usable member of
 // the scope's rendezvous pool, in the same order and with the same usability
-// guard pick uses. The caller holds a.mu; proxies is the group's current
-// proxy list.
+// guard pick uses. The caller holds a.mu and a.learning.mu (in that order):
+// the unified snapshot read below falls back to the learning store, so a.mu
+// alone is not enough. proxies is the group's current proxy list.
 //
 // A pinned scope has one exit by design. A flow switch away from the pinned
 // node only cools it for five minutes, and the next connection pins straight
@@ -1913,27 +1966,57 @@ func (a *Vane) hashCandidateUsableLocked(candidate *vaneRankedProxy, transport v
 // would immediately undo. Failover still works: when the pinned member is
 // unhealthy, cooling or capped, the first usable member is someone else and
 // the switch is allowed, exactly as a fresh pick would land elsewhere.
-func (a *Vane) hashPinnedCurrentLocked(target string, port uint16, current string, proxies []C.Proxy, now time.Time) bool {
+//
+// PIN-PARITY: the candidate set and the cap fallback mirror pick's ranked
+// pool exactly — unhealthy members are dropped whenever any healthy member
+// exists, and the latency cap only fails open when every remaining candidate
+// is capped. Counting an unhealthy, uncapped node as "uncapped" used to
+// suppress the fail-open and unpin a scope whose healthy members were all
+// capped, which pick would never do.
+//
+// metadata is the dial-side request when the caller has it. The hash rules can
+// match on PROCESS / IN-NAME / IN-USER / DSCP / SRC, and a metadata rebuilt
+// from target+port alone leaves those empty, so a RULE-SET keyed on them never
+// matched here and the commit moved a flow pick considered pinned. Only the
+// target/port fallback below is synthesized, and that fallback cannot match
+// those identity-only rules (see the TODO).
+func (a *Vane) hashPinnedCurrentLocked(target string, port uint16, current string, proxies []C.Proxy, metadata *C.Metadata, now time.Time) bool {
 	if len(a.hashRules) == 0 || current == "" {
 		return false
 	}
-	host := normalizeVaneTarget(target)
-	var ip C.Metadata
-	if addr, err := netip.ParseAddr(target); err == nil {
-		ip.DstIP = addr
+	if metadata == nil {
+		host := normalizeVaneTarget(target)
+		var ip C.Metadata
+		if addr, err := netip.ParseAddr(target); err == nil {
+			ip.DstIP = addr
+		}
+		metadata = &C.Metadata{Host: host, DstIP: ip.DstIP, DstPort: port, NetWork: C.TCP}
+		// TODO(PIN-METADATA): callers without dial metadata (tests, and plans
+		// rebuilt outside a dial) cannot match PROCESS / IN-NAME / IN-USER /
+		// DSCP rules. Production flows carry the original metadata on the flow
+		// and through the plan, so they do match.
 	}
-	metadata := &C.Metadata{Host: host, DstIP: ip.DstIP, DstPort: port, NetWork: C.TCP}
 	rule, ok := matchVaneFamilyRule(metadata, a.hashRules)
 	if !ok || rule.scope() == "" {
 		return false
 	}
+	// PIN-PARITY: pick ranks only healthy members when any member is alive;
+	// an unhealthy node must not decide whether the cap fails open either.
+	alive := make([]bool, len(proxies))
+	hasAlive := false
+	for i, proxy := range proxies {
+		alive[i] = proxy.AliveForTestUrl(a.testURL)
+		hasAlive = hasAlive || alive[i]
+	}
 	candidates := make([]vaneRankedProxy, 0, len(proxies))
-	for _, proxy := range proxies {
-		identity := vaneProxyPersistentIdentity(proxy)
-		snapshot := vaneMetricsSnapshot{}
-		if state := a.nodes[proxy.Name()]; state != nil && state.identity == identity {
-			snapshot = state.snapshot(vaneTransportTCP, now)
+	for i, proxy := range proxies {
+		if hasAlive && !alive[i] {
+			continue
 		}
+		identity := vaneProxyPersistentIdentity(proxy)
+		// SNAPSHOT-UNIFY: same identity-checked read (with learning fallback)
+		// pick uses, so a learning-only node is visible here too.
+		snapshot := a.vaneSnapshotForLocked(proxy.Name(), identity, now)
 		key := vaneCooldownKey{transport: vaneTransportTCP, target: target, port: port, candidate: proxy.Name(), identity: identity}
 		until := a.cooldownUntilLocked(key, now, false)
 		if flowUntil := a.cooldownUntilLockedWithCleanup(target, port, proxy.Name(), identity, now, false); flowUntil.After(until) {
@@ -1945,7 +2028,7 @@ func (a *Vane) hashPinnedCurrentLocked(target string, port uint16, current strin
 			identity:           identity,
 			cooldownUntil:      until,
 			hardCapped:         vaneLatencyHardCapped(snapshot),
-			healthy:            proxy.AliveForTestUrl(a.testURL),
+			healthy:            !hasAlive || alive[i],
 		})
 	}
 	if len(candidates) == 0 {
@@ -2341,7 +2424,13 @@ func (a *Vane) observeThroughputEpochIdentity(candidate, identity string, nodeEp
 	state.recordMaxRate(now, bitsPerSecond)
 	var demoteLease vaneMemberLease
 	if transport == vaneTransportTCP && a.nodeIdentityIsCurrentLocked(candidate, identity) {
-		a.ensureNodeControlLocked(candidate, now).recentTCPThroughput = vaneRecentThroughput{bitsPerSecond: bitsPerSecond, observedAt: now}
+		// IDENTITY: the sample belongs to this incarnation. Stamp it even when
+		// the row already exists — ensureProxyNodeLocked can rebind a name
+		// without dropping nodeControls, and a row still carrying the previous
+		// identity must not keep serving the old sample to the new endpoint.
+		control := a.ensureNodeControlLocked(candidate, now)
+		control.identity = identity
+		control.recentTCPThroughput = vaneRecentThroughput{bitsPerSecond: bitsPerSecond, observedAt: now}
 		demoteLease = vaneMemberLease{name: candidate, identity: identity, epoch: nodeEpoch}
 	}
 	a.learning.markDirtyLocked(now)
@@ -2539,9 +2628,26 @@ func (a *Vane) ensureNodeControlLocked(name string, now time.Time) *vaneNodeCont
 		state.lastSeen = now
 		return state
 	}
-	state := &vaneNodeControlState{lastSeen: now}
+	// Stamp the incarnation the row is created for. observeThroughputEpochIdentity
+	// re-stamps it from the observation's own identity (the authoritative one
+	// for the sample it writes); this covers rows created by other writers.
+	state := &vaneNodeControlState{lastSeen: now, identity: a.nodeIdentities[name]}
 	a.nodeControls[name] = state
 	return state
+}
+
+// nodeControlThroughputLocked returns the node's real-traffic sample only for
+// the incarnation named by identity. The row is keyed by display name and can
+// outlive a provider rebind until the next refreshNodeIdentities, so a read
+// that trusted the name alone handed the new endpoint the previous one's
+// evidence: prepare promoted it to knownGood and commit accepted the plan.
+// An identity mismatch reads as no sample.
+func (a *Vane) nodeControlThroughputLocked(name, identity string) vaneRecentThroughput {
+	state := a.nodeControls[name]
+	if state == nil || state.identity != identity {
+		return vaneRecentThroughput{}
+	}
+	return state.recentTCPThroughput
 }
 
 func (a *Vane) pruneLocked(now time.Time, active []C.Proxy) {

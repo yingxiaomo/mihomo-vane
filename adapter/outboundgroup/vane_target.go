@@ -698,8 +698,15 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	// the next pick, so the family would cycle A→B→A every cooldown period.
 	// Refuse before touching budget or cooldown; plans from prepare were
 	// already refused there, but the race path commits without preparing.
-	if a.hashPinnedCurrentLocked(plan.target, plan.port, plan.current, proxies, now) {
+	if a.hashPinnedCurrentLocked(plan.target, plan.port, plan.current, proxies, plan.metadata, now) {
 		return "hash-pinned"
+	}
+	// LATENCY-CAP: same guard as commitReconnectDetailed. prepare waives the
+	// cap only for a fully capped pool (capFallback); otherwise a challenger
+	// still above the hard cap at commit is refused before any budget,
+	// cooldown or hint.
+	if !plan.capFallback && vaneLatencyHardCapped(a.vaneSnapshotForLocked(plan.challenger, plan.challengerIdentity, now)) {
+		return "challenger-latency-capped"
 	}
 	if now.Sub(plan.preparedAt) > a.flow.hintTTL {
 		return "plan-expired"
@@ -729,7 +736,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	if a.cooldownUntilLocked(dialKey, now, false).After(now) {
 		return "candidate-cooldown"
 	}
-	if a.nodeCoolingLocked(plan.challenger, now) {
+	if a.nodeCoolingForIdentityLocked(plan.challenger, plan.challengerIdentity, now) {
 		return "challenger-slow-cooldown"
 	}
 	// CHAIN-01: the challenger must still have fresh evidence above the close

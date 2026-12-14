@@ -142,10 +142,12 @@ func vaneTLSHandshake(ctx context.Context, conn net.Conn, host string) bool {
 }
 
 // proxyForNode resolves a member by name from the providers. Called off the
-// selection path, with no lock held.
-func (a *Vane) proxyForNode(name string) C.Proxy {
+// selection path, with no lock held. An identity-mismatched same-name provider
+// is not the node the flow is on (the display name can be rebound), so it
+// reads as absent: nil.
+func (a *Vane) proxyForNode(name, identity string) C.Proxy {
 	for _, proxy := range a.GetProxies(false) {
-		if proxy.Name() == name {
+		if proxy.Name() == name && (identity == "" || vaneProxyPersistentIdentity(proxy) == identity) {
 			return proxy
 		}
 	}
@@ -190,7 +192,7 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if !a.claimLivenessSlot() {
 		return false, false
 	}
-	proxy := a.proxyForNode(f.candidate)
+	proxy := a.proxyForNode(f.candidate, f.identity)
 	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 	defer cancel()
 	alive := proxy != nil && a.racing.liveness(ctx, proxy, f.target, f.port)
@@ -299,7 +301,7 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 	f.verifying = true
 	f.mu.Unlock()
 
-	proxy := a.proxyForNode(f.candidate)
+	proxy := a.proxyForNode(f.candidate, f.identity)
 	// No defer fallback is needed here, unlike the race preflight and the
 	// re-probe batch: this goroutine has no collector to block on and every
 	// wait inside it is bounded (the probe carries vaneRacingProbeTimeout on

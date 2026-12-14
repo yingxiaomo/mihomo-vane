@@ -56,7 +56,7 @@ func chain01Prepare(t *testing.T, group *Vane, metadata *C.Metadata, current *va
 	group.learning.mu.Unlock()
 	group.mu.Unlock()
 	key := group.targetScopeKey(metadata.Host, metadata.DstPort)
-	return group.prepareReconnectForNodeDetailed(key, metadata.Host, metadata.DstPort, current.Name(), identity, epoch, currentBPS)
+	return group.prepareReconnectForNodeDetailed(key, metadata.Host, metadata.DstPort, current.Name(), identity, epoch, currentBPS, metadata)
 }
 
 // CHAIN-01-01: cold start with delay-only challengers must not close the flow.

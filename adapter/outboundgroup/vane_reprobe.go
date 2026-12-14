@@ -410,16 +410,7 @@ func (a *Vane) snapshotReprobeCandidates(now time.Time) ([]vaneReprobeCandidate,
 				continue
 			}
 		}
-		state := a.nodes[proxy.Name()]
-		if state != nil && state.identity != identity {
-			state = nil
-		}
-		if state == nil {
-			state = a.learning.nodes[vaneLearningNodeKey(proxy.Name(), identity)]
-			if state != nil && (state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) || now.Sub(state.lastObservedAt) >= a.stateTTL) {
-				state = nil
-			}
-		}
+		state := a.vaneNodeStateLocked(proxy.Name(), identity, now, false)
 		snapshot := vaneMetricsSnapshot{}
 		if state != nil {
 			if state.cooldown.After(now) {
