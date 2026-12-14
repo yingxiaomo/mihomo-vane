@@ -85,6 +85,46 @@ func TestVanePreflightAbandonsOnRoundCancel(t *testing.T) {
 	}, 2*time.Second, time.Millisecond, "the late preflight settles without blocking")
 }
 
+// TestVanePreflightAbandonsWhenOutcomesAreReady pins the second half of #299
+// item 12: select picks at random when ctx.Done() and a ready outcome are both
+// available, so an already-cancelled round can still drain every outcome and
+// return passing candidates. The caller would then reserve a full probe round
+// for a race that is already over. The post-collection ctx.Err() check must
+// turn that into the same empty result as the ctx.Done() branch.
+func TestVanePreflightAbandonsWhenOutcomesAreReady(t *testing.T) {
+	clock := newVaneConnTestClock()
+	alpha := newVaneTestProxy("alpha", true, true)
+	beta := newVaneTestProxy("beta", true, true)
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
+	t.Cleanup(func() { _ = group.Close(); dropVaneRecordedEvents(group) })
+	group.racing.budgetBytesHour = 64 << 20
+	group.racing.preflight = func(_ context.Context, _ C.Proxy, _ *url.URL, limit int64) vanePreflightResult {
+		return vanePreflightResult{ok: true, reason: "range", bytes: limit}
+	}
+
+	passed, lease := group.preflightRaceCandidatesWithCursor(
+		vaneOutcomesWinContext{Context: t.Context()},
+		newVanePreflightTestCandidates(alpha, beta),
+	)
+	require.Empty(t, passed, "a cancelled round must not hand candidates to the full probe")
+	require.Equal(t, vaneMemberLease{}, lease, "an abandoned round funds no member")
+	require.Eventually(t, func() bool {
+		group.racingRuntime.mu.Lock()
+		defer group.racingRuntime.mu.Unlock()
+		return group.racingRuntime.budget.reserved == 0
+	}, 2*time.Second, time.Millisecond, "the abandoned preflights still settle their reservations")
+}
+
+// vaneOutcomesWinContext is a cancelled context whose Done channel is never
+// closed. It models the select having taken the outcomes branch: the
+// collection deterministically drains every outcome while ctx.Err() already
+// reports cancellation, which is exactly the state the post-collection check
+// must catch (with a real cancelled ctx, select would pick either case).
+type vaneOutcomesWinContext struct{ context.Context }
+
+func (vaneOutcomesWinContext) Done() <-chan struct{} { return nil }
+func (vaneOutcomesWinContext) Err() error            { return context.Canceled }
+
 // TestVaneReprobeBatchAbandonsOnGroupCancel pins the same gap in the
 // background re-probe batch: wg.Wait used to block on a probe that ignored
 // cancellation, so reprobeRunning (and the in-flight marks of its members)

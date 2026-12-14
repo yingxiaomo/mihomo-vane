@@ -1238,12 +1238,16 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 	// under test instead of whichever two happened to finish first.
 	passedFlags := make([]bool, len(pool))
 	// ABANDON-ON-CANCEL: a preflight that ignores cancellation (stuck in
-	// DialContext or a blocking Read) must not pin the race slot until the
-	// round deadline. Settlement runs in the probe goroutine before its send
-	// and outcomes is buffered to len(pool), so dropping the collection leaks
-	// neither budget nor a goroutine. Returning no candidates makes the caller
-	// record preflight-failed: noWinner stays true (cooldown) and lastProbed
-	// stays empty, so the cursor does not advance.
+	// DialContext or a blocking Read) must not pin the race slot past the
+	// round deadline or a cancel. Settlement runs in the probe goroutine
+	// before its send and outcomes is buffered to len(pool), so dropping the
+	// collection blocks neither that goroutine nor the budget release: the
+	// reservation is settled when the probe finally returns, and a late send
+	// lands in the buffer. A probe that never returns at all keeps its
+	// reservation and its goroutine, but the race slot is still released.
+	// Returning no candidates makes the caller record preflight-failed:
+	// noWinner stays true (cooldown) and lastProbed stays empty, so the cursor
+	// does not advance.
 	for range pool {
 		select {
 		case <-ctx.Done():
@@ -1253,6 +1257,15 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 				passedFlags[out.index] = true
 			}
 		}
+	}
+	// SELECT-FAIRNESS: when ctx is already cancelled and outcomes is also
+	// ready, select picks between the two cases at random, so the loop can
+	// drain every outcome and hand a cancelled ctx to the caller — which would
+	// then reserve a full probe round for a race that is already over. Check
+	// once more after the collection so abandonment does not depend on which
+	// case won; the result matches the ctx.Done() branch above.
+	if ctx.Err() != nil {
+		return nil, vaneMemberLease{}
 	}
 	passed := make([]vaneRaceCandidate, 0, len(pool))
 	for index, candidate := range pool {
@@ -1330,13 +1343,12 @@ func (a *Vane) reserveAuxiliaryBudgetBytesLocked(count int, per int64, now time.
 	// whole per-probe window or nothing. per is already clamped to the
 	// endpoint's advertised size (<= 2MiB), so a genuinely small endpoint
 	// still gets its full window.
-	minimum := per
 	limits := make([]int64, 0, count)
-	for len(limits) < count && available >= minimum {
-		limits = append(limits, minimum)
-		budget.reserved += minimum
-		*reserved += minimum
-		available -= minimum
+	for len(limits) < count && available >= per {
+		limits = append(limits, per)
+		budget.reserved += per
+		*reserved += per
+		available -= per
 	}
 	return limits
 }
