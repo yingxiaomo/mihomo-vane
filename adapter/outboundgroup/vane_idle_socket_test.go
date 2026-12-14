@@ -42,6 +42,7 @@ func newVaneIdleSocketRig(t *testing.T, siblingNode string) *vaneIdleSocketRig {
 		rig.actions = append(rig.actions, action)
 	})
 	rig.sibling = newVaneFlow(group, siblingNode, &C.Metadata{Host: "rr-live.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+	rig.sibling.identity, rig.sibling.nodeEpoch = decision.identity, decision.nodeEpoch
 	t.Cleanup(rig.idle.releaseActiveFlowCount)
 	t.Cleanup(rig.sibling.releaseActiveFlowCount)
 	return rig

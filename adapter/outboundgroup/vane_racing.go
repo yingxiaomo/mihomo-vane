@@ -204,6 +204,10 @@ type vaneRaceResult struct {
 	winner        vaneMemberLease
 	lowerBoundBPS float64
 	source        string
+	// hardCapped is true when the winner survived only through the LATENCY-CAP
+	// fail-open (every candidate was capped). The plan carries it as
+	// capFallback so commit does not re-reject the waived challenger.
+	hardCapped bool
 }
 
 type vaneRaceCandidate struct {
@@ -513,7 +517,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 			}
 			noWinner = false
 			a.recordRaceQualified(request, taskID, candidate.member, candidate.targetBPS, "target-evidence")
-			callback(vaneRaceResult{request: request, taskID: taskID, winner: candidate.member, lowerBoundBPS: candidate.targetBPS, source: "target-evidence"})
+			callback(vaneRaceResult{request: request, taskID: taskID, winner: candidate.member, lowerBoundBPS: candidate.targetBPS, source: "target-evidence", hardCapped: candidate.hardCapped})
 			return
 		}
 	}
@@ -526,7 +530,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 			}
 			noWinner = false
 			a.recordRaceQualified(request, taskID, candidate.member, candidate.capabilityBPS, "capability-cache")
-			callback(vaneRaceResult{request: request, taskID: taskID, winner: candidate.member, lowerBoundBPS: candidate.capabilityBPS, source: "capability-cache"})
+			callback(vaneRaceResult{request: request, taskID: taskID, winner: candidate.member, lowerBoundBPS: candidate.capabilityBPS, source: "capability-cache", hardCapped: candidate.hardCapped})
 			return
 		}
 	}
@@ -667,7 +671,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		probeCancel()
 		noWinner = false
 		a.recordRaceQualified(request, taskID, best.candidate.member, best.result.lowerBoundBPS, "probe")
-		callback(vaneRaceResult{request: request, taskID: taskID, winner: best.candidate.member, lowerBoundBPS: best.result.lowerBoundBPS, source: "probe"})
+		callback(vaneRaceResult{request: request, taskID: taskID, winner: best.candidate.member, lowerBoundBPS: best.result.lowerBoundBPS, source: "probe", hardCapped: best.candidate.hardCapped})
 		for remaining > 0 {
 			// The winner is already committed and probeCancel has fired;
 			// draining only banks surplus measurements. A probe that
@@ -792,10 +796,7 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		// records written under epoch 0 are found by the zero-epoch fallback
 		// in prepare/commit.
 		member := a.memberLeaseLocked(proxy.Name(), identity)
-		snapshot := vaneMetricsSnapshot{}
-		if state := a.nodes[proxy.Name()]; state != nil && state.identity == identity {
-			snapshot = state.snapshot(vaneTransportTCP, now)
-		}
+		snapshot := a.vaneSnapshotForLocked(proxy.Name(), identity, now)
 		targetBPS, targetFresh, targetDegraded := a.targetEvidenceLocked(request.targetKey, member, now)
 		// Round3 item 8a: fresh real-target evidence below the race bar proves
 		// the candidate slow for this target — probing its generic capability

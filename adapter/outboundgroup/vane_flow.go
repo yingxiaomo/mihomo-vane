@@ -342,6 +342,12 @@ type vaneFlow struct {
 	port           uint16
 	targetKey      vaneFlowKey
 	targetStateKey vaneTargetKey
+	// metadata is the dial-side request this flow was opened with. prepare
+	// and the commit hash-pin check carry it through the plan so a hash rule
+	// matching PROCESS / IN-NAME / IN-USER / DSCP / SRC sees the same values
+	// pick saw. Rebuilding a Host/port-only metadata lost those rules, so the
+	// commit moved flows pick considered pinned (PIN-METADATA).
+	metadata *C.Metadata
 	// CREATED-AT: the zero-sample watchdog branch ages silence from here,
 	// because a flow that never produced a sample has no lastSampleAt.
 	createdAt time.Time
@@ -487,6 +493,14 @@ func newVaneFlow(group *Vane, candidate string, metadata *C.Metadata, handoff ..
 	}
 	targetStateKey := group.flowStateKeyForTarget(target, port)
 	flow := &vaneFlow{group: group, candidate: candidate, target: target, port: port, targetKey: targetKey, targetStateKey: targetStateKey, targetScoped: targetScoped, createdAt: group.clock.Now()}
+	// Copy the request: the flow outlives the dial call and the hash-pin
+	// re-check at commit must see exactly the values pick matched on
+	// (PIN-METADATA). Metadata holds no locks, so a shallow copy is enough;
+	// its slice fields are only ever read.
+	if metadata != nil {
+		request := *metadata
+		flow.metadata = &request
+	}
 	if len(handoff) > 0 && handoff[0] != nil {
 		flow.handoff = handoff[0]
 		// §E: this flow is the one the switch was made for — arm the
@@ -827,7 +841,7 @@ const vaneSiblingLiveness = vaneFastGrace
 // switch splits the bucket across two nodes, and a flow stalled on the old
 // one must not be excused by the new one serving it.
 func (a *Vane) siblingDelivering(exclude *vaneFlow, now time.Time) bool {
-	for _, sibling := range a.siblingFlows(exclude.targetKey, exclude.candidate, exclude) {
+	for _, sibling := range a.siblingFlows(exclude.targetKey, exclude.candidate, exclude.identity, exclude) {
 		sibling.mu.Lock()
 		at, done := sibling.lastNonLowAt, sibling.closed || sibling.aborted
 		sibling.mu.Unlock()
@@ -1419,7 +1433,7 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	// commit gates honor it too; it also skips the queued-action recovery
 	// recheck, which only guards against a burst that arrives before the close.
 	starving := lowWindows >= config.maxLowWindows && creditBits < guardBits
-	plan, reason := f.group.prepareReconnectForNodeDetailedSkipCooldown(f.targetKey, f.target, f.port, f.candidate, f.identity, f.nodeEpoch, sample.BitsPerSecond, starving)
+	plan, reason := f.group.prepareReconnectForNodeDetailedSkipCooldown(f.targetKey, f.target, f.port, f.candidate, f.identity, f.nodeEpoch, sample.BitsPerSecond, starving, f.metadata)
 	mode := f.group.switchMode
 	if reason != "" && reason != "no-challenger" && reason != "no-evidence-candidate" {
 		f.recordReconnectSuppressed(reason, sample, lowWindows)
@@ -1661,6 +1675,7 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 			preparedAt: f.group.clock.Now(), totalBytes: sample.TotalBytes, age: sample.Age, lowWindows: lowWindows,
 			skipReconnectCooldown: skipReconnectCooldown,
 			weakTrigger:           sample.synthetic && f.weakTrigger(),
+			capFallback:           result.hardCapped,
 		}
 		f.group.diagnostics.record(vaneDiagnosticRecord{
 			kind: "handoff-would-commit", reason: result.source, handoffID: result.taskID,
@@ -1760,7 +1775,7 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		// parallel streams do not stay stalled after a switch. Each sibling
 		// rechecks its own evidence; healthy or unmeasured flows stay open.
 		// Do not commit again: this commit wrote the budget, cooldown and hint.
-		for _, sibling := range f.group.siblingFlows(plan.targetKey, f.candidate, f) {
+		for _, sibling := range f.group.siblingFlows(plan.targetKey, f.candidate, f.identity, f) {
 			sibling.submitPolicyAction(sibling.siblingCloseAction(plan, sample), true)
 		}
 		return true
@@ -1769,7 +1784,7 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 
 // siblingFlows snapshots the other active flows for the same target that
 // are still on candidate, so a committed switch can close them too.
-func (a *Vane) siblingFlows(targetKey vaneFlowKey, candidate string, exclude *vaneFlow) []*vaneFlow {
+func (a *Vane) siblingFlows(targetKey vaneFlowKey, candidate, identity string, exclude *vaneFlow) []*vaneFlow {
 	if a == nil {
 		return nil
 	}
@@ -1780,7 +1795,7 @@ func (a *Vane) siblingFlows(targetKey vaneFlowKey, candidate string, exclude *va
 		if flow == exclude || flow == nil {
 			continue
 		}
-		if flow.targetKey != targetKey || flow.candidate != candidate {
+		if flow.targetKey != targetKey || flow.candidate != candidate || flow.identity != identity {
 			continue
 		}
 		siblings = append(siblings, flow)
@@ -1932,7 +1947,7 @@ func (f *vaneFlow) reconnectValve(stalled bool) bool {
 	f.group.mu.Unlock()
 
 	plan, reason := f.group.prepareReconnectForNodeDetailedSkipCooldown(
-		f.targetKey, f.target, f.port, f.candidate, f.identity, f.nodeEpoch, currentBPS, true)
+		f.targetKey, f.target, f.port, f.candidate, f.identity, f.nodeEpoch, currentBPS, true, f.metadata)
 	f.group.diagnostics.record(vaneDiagnosticRecord{
 		kind: "reconnect-valve", reason: reason,
 		target: f.target, bucket: f.targetKey.target, port: f.port,
@@ -2035,6 +2050,10 @@ type vaneChallenger struct {
 	// node throughput > capability). Admission only used to gate candidates;
 	// this ranks admitted candidates whose evidence differs.
 	evidenceBPS float64
+	// hardCapped marks a challenger whose RTT EMA exceeds the pick latency
+	// cap. prepare drops those from the candidate pool (fail open only when
+	// the whole pool is capped) — see the LATENCY-CAP block after the loop.
+	hardCapped bool
 }
 
 type vaneReconnectPlan struct {
@@ -2069,6 +2088,14 @@ type vaneReconnectPlan struct {
 	weakTrigger bool
 	// Only a still-unmeasured handoff may authorize its recovery commit.
 	expectedHandoff *vaneHandoffToken
+	// capFallback is true when every challenger in the pool was latency-hard-
+	// capped, so this plan exists only through the fail-open path: commit
+	// must not re-reject the challenger on the cap prepare already waived.
+	capFallback bool
+	// metadata is the dial-side request pick matched the hash rules on; the
+	// commit hash-pin re-check uses the same values so PROCESS / IN-NAME /
+	// SRC rules match the same request pick saw (PIN-METADATA).
+	metadata *C.Metadata
 }
 
 // SWITCH-LEDGER: one record per target answers every "may we switch again?"
@@ -2370,19 +2397,23 @@ func (a *Vane) vaneIdentityCurrent(name, identity string, nodeEpoch uint64) bool
 	return stateCurrent
 }
 
-func (a *Vane) prepareReconnectDetailed(targetKey vaneFlowKey, target string, port uint16, current string, currentBPS float64) (vaneReconnectPlan, string) {
-	return a.prepareReconnectForNodeDetailed(targetKey, target, port, current, "", 0, currentBPS)
+func (a *Vane) prepareReconnectDetailed(targetKey vaneFlowKey, target string, port uint16, current string, currentBPS float64, metadata ...*C.Metadata) (vaneReconnectPlan, string) {
+	return a.prepareReconnectForNodeDetailed(targetKey, target, port, current, "", 0, currentBPS, metadata...)
 }
 
-func (a *Vane) prepareReconnectForNodeDetailed(targetKey vaneFlowKey, target string, port uint16, current, identity string, nodeEpoch uint64, currentBPS float64) (vaneReconnectPlan, string) {
-	return a.prepareReconnectForNodeDetailedSkipCooldown(targetKey, target, port, current, identity, nodeEpoch, currentBPS, false)
+func (a *Vane) prepareReconnectForNodeDetailed(targetKey vaneFlowKey, target string, port uint16, current, identity string, nodeEpoch uint64, currentBPS float64, metadata ...*C.Metadata) (vaneReconnectPlan, string) {
+	return a.prepareReconnectForNodeDetailedSkipCooldown(targetKey, target, port, current, identity, nodeEpoch, currentBPS, false, metadata...)
 }
 
 // prepareReconnectForNodeDetailedSkipCooldown is the §E valve and starving
 // entry: the re-run must bypass the observation window the original commit
 // armed (the flag rides the plan so both commit checks honor it too). The
 // switch budget is not bypassed.
-func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey, target string, port uint16, current, identity string, nodeEpoch uint64, currentBPS float64, skipReconnectCooldown bool) (vaneReconnectPlan, string) {
+func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey, target string, port uint16, current, identity string, nodeEpoch uint64, currentBPS float64, skipReconnectCooldown bool, metadata ...*C.Metadata) (vaneReconnectPlan, string) {
+	var requestMeta *C.Metadata
+	if len(metadata) > 0 {
+		requestMeta = metadata[0]
+	}
 	proxies := a.GetProxies(false)
 	health := make([]vaneFlowHealth, 0, len(proxies))
 	for _, proxy := range proxies {
@@ -2445,7 +2476,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	// budget, cooling the node, or arming a hint. The commit paths re-check
 	// the same condition for plans built elsewhere (the race path never
 	// calls prepare).
-	if a.hashPinnedCurrentLocked(target, port, current, proxies, now) {
+	if a.hashPinnedCurrentLocked(target, port, current, proxies, requestMeta, now) {
 		return vaneReconnectPlan{}, "hash-pinned"
 	}
 
@@ -2477,11 +2508,12 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 			continue
 		}
 
-		snapshot := vaneMetricsSnapshot{}
+		// SNAPSHOT: the identity-checked lookup pick uses (learning fallback,
+		// stateTTL and future-stamp validation included). A bare
+		// a.nodes[proxy.Name()] reused a same-name state bound to a different
+		// identity after a provider rebind and never saw learning-only nodes.
+		snapshot := a.vaneSnapshotForLocked(proxy.Name(), challengerIdentity, now)
 		var recent vaneRecentThroughput
-		if state := a.nodes[proxy.Name()]; state != nil {
-			snapshot = state.snapshot(vaneTransportTCP, now)
-		}
 		if state := a.nodeControls[proxy.Name()]; state != nil {
 			recent = state.recentTCPThroughput
 		}
@@ -2566,7 +2598,25 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 			scoreMicros:   scoreVaneMetricsPartsWith(scoring, snapshot).total,
 			delay:         item.delay,
 			evidenceBPS:   bestEvidence,
+			hardCapped:    vaneLatencyHardCapped(snapshot),
 		})
+	}
+	// LATENCY-CAP: pick refuses a node whose RTT EMA exceeds the hard cap,
+	// but prepare never checked it — a capped challenger could be selected and
+	// committed (cool the current node, spend budget, arm a hint) only for the
+	// next pick to reject the hint. Filter capped candidates out of the pool;
+	// fail open when every candidate is capped (the same shape as pick's
+	// capFallback). capFallback rides the plan so commit does not re-reject
+	// the challenger this filter waived.
+	uncapped := candidates[:0]
+	for _, candidate := range candidates {
+		if !candidate.hardCapped {
+			uncapped = append(uncapped, candidate)
+		}
+	}
+	capFallback := len(uncapped) == 0
+	if !capFallback {
+		candidates = uncapped
 	}
 	if len(candidates) == 0 {
 		if sawEvidenceFiltered {
@@ -2626,6 +2676,8 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		// §E: valve-triggered plans carry the skip so both commit checks and
 		// the execution-time recovery recheck honor it.
 		skipReconnectCooldown: skipReconnectCooldown,
+		capFallback:           capFallback,
+		metadata:              requestMeta,
 	}, ""
 }
 
@@ -2688,8 +2740,15 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	}
 	// HASH-PIN: same refusal as commitTargetHandoff — a pinned scope keeps
 	// its one exit, and the baseline commit must not move it either.
-	if a.hashPinnedCurrentLocked(plan.target, plan.port, plan.current, proxies, now) {
+	if a.hashPinnedCurrentLocked(plan.target, plan.port, plan.current, proxies, plan.metadata, now) {
 		return "hash-pinned"
+	}
+	// LATENCY-CAP: prepare waives the cap only for a fully capped pool
+	// (capFallback). Otherwise the challenger must still be under the cap at
+	// commit time: a fresh RTT EMA above it is refused before any cooldown,
+	// budget spend or hint write.
+	if !plan.capFallback && vaneLatencyHardCapped(a.vaneSnapshotForLocked(plan.challenger, plan.challengerIdentity, now)) {
+		return "challenger-latency-capped"
 	}
 	if now.Sub(plan.preparedAt) > a.flow.hintTTL {
 		return "plan-expired"

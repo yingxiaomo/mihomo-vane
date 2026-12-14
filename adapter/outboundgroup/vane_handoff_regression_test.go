@@ -309,6 +309,7 @@ func TestVaneHandoffSilentLandingProtectionAndBudget(t *testing.T) {
 			case "sibling":
 				sibling := newVaneFlow(group, flow.candidate, metadata)
 				t.Cleanup(sibling.releaseActiveFlowCount)
+				sibling.identity, sibling.nodeEpoch = flow.identity, flow.nodeEpoch
 				sibling.mu.Lock()
 				sibling.lastNonLowAt = clock.Now().Add(90 * time.Second)
 				sibling.mu.Unlock()

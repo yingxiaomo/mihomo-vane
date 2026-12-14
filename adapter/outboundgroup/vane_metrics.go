@@ -789,6 +789,14 @@ type vaneMetricsSnapshot struct {
 	// slow probe wash a proven-fast node's score down to the middle of the
 	// scale).
 	probeHint vaneMetricEstimate
+	// latencyStale marks the latency EMA as older than vaneEvidenceMaxAge.
+	// The hard cap is a selection filter, so it must not rest on evidence
+	// nothing can refresh: a capped node is excluded from pick, race,
+	// reprobe and exploration, so it can never earn the fresh sample that
+	// would lift the cap (CAP-REHAB). The staleness is computed where the
+	// clock is known (vaneNodeState.snapshot) and read by
+	// vaneLatencyHardCapped, which has no clock of its own.
+	latencyStale bool
 }
 
 func (m *vaneMetrics) snapshot(now time.Time) vaneMetricsSnapshot {
@@ -1099,12 +1107,34 @@ func vaneDownloadTotalCost(logBytes float64) float64 {
 // a third of the pool before the throughput score could judge it.
 const vaneLatencyHardCapMs = 500.0
 
+// vaneLatencyHardCapMinConfidence is the evidence floor for the hard cap. The
+// latency EMA's confidence is samples/10, so 0.5 means at least five samples:
+// one 600ms spike (confidence 0.1) must not bench a node for the whole
+// vaneProfileAgeReset window, because a capped node is excluded from every path
+// that could produce the next sample (CAP-REHAB).
+const vaneLatencyHardCapMinConfidence = 0.5
+
 // vaneLatencyHardCapped reports whether the node's live-window RTT EMA
 // exceeds the hard cap. Pick and race share this one formula so the two
 // selection paths cannot drift apart: a capped node must not win a race
 // (or the capability-cache fast path) that pick would never have chosen.
+//
+// Two evidence guards keep the cap from becoming a one-way door:
+//   - confidence must reach vaneLatencyHardCapMinConfidence, so a single slow
+//     sample cannot lock a node;
+//   - the latency evidence must be younger than vaneEvidenceMaxAge. A capped
+//     node is filtered out of pick, race, reprobe and exploration, so nothing
+//     would ever refresh its EMA; without the age guard an old spike would
+//     hold the cap for the full seven-day profile window. Stale evidence is
+//     treated as no evidence, which gives the node a bounded chance to earn
+//     fresh samples (and, if it is still slow, to be capped again on ≥5 of
+//     them).
 func vaneLatencyHardCapped(snapshot vaneMetricsSnapshot) bool {
-	return snapshot.latency.valid && snapshot.latency.value > math.Log(vaneLatencyHardCapMs)
+	if !snapshot.latency.valid || snapshot.latencyStale ||
+		snapshot.latency.confidence < vaneLatencyHardCapMinConfidence {
+		return false
+	}
+	return snapshot.latency.value > math.Log(vaneLatencyHardCapMs)
 }
 
 // Latency estimates are already in log(milliseconds).

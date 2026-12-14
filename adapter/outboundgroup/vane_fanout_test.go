@@ -59,7 +59,7 @@ func TestVaneFlowSiblingFlowsCloseTogether(t *testing.T) {
 	require.NotNil(t, fb)
 	t.Cleanup(func() { fb.releaseActiveFlowCount() })
 
-	siblings := group.siblingFlows(key, alpha.Name(), f1)
+	siblings := group.siblingFlows(key, alpha.Name(), f1.identity, f1)
 	require.Len(t, siblings, 3)
 	for _, sib := range siblings {
 		require.NotSame(t, f1, sib, "the tripping flow must be excluded")
