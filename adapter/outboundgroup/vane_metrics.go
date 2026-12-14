@@ -645,7 +645,9 @@ func (t *vaneJitterTracker) observeLatency(now time.Time, elapsedMillis float64)
 	delta := elapsedMillis - meanMillis
 	t.mean.observe(vaneMetricJitter, now, elapsedMillis, 1)
 	t.deviation.observe(vaneMetricJitter, now, delta*delta, 1)
-	t.samples++
+	// SATURATE: restore rejects a sample count above vaneLearningMaximumCounter,
+	// so the live increment must never write one (#304).
+	t.samples = vaneSaturatingAddInt(t.samples, 1)
 }
 
 func (t *vaneJitterTracker) estimate(now time.Time) vaneMetricEstimate {
