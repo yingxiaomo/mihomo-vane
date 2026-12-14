@@ -2261,11 +2261,10 @@ func (a *Vane) clearLandingLocked(targetKey vaneFlowKey, node string) {
 // KNOWN RESIDUAL: this read is by display name only, so after a provider
 // rebind the old endpoint's cooldown still parks the new one. Callers that
 // know the incarnation gate with nodeCoolingForIdentityLocked instead
-// (prepare, commitReconnectDetailed, commitTargetHandoff); the remaining
-// callers are the race prefilter (vane_racing.go, a probe-saving skip that
-// only delays a probe — every commit gate re-checks) and penalizeSlowLanding
-// (which has no identity for the ledger's verifyNode and is conservative in
-// the safe direction: a new incarnation is not double-penalized).
+// (prepare, commitReconnectDetailed, commitTargetHandoff, the race prefilter).
+// The remaining caller is penalizeSlowLanding (which has no identity for the
+// ledger's verifyNode and is conservative in the safe direction: a new
+// incarnation is not double-penalized).
 func (a *Vane) nodeCoolingLocked(name string, now time.Time) bool {
 	state := a.nodes[name]
 	return state != nil && state.cooldown.After(now)

@@ -812,10 +812,12 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		}
 		blockUntil, commitBlocked := a.targetMemberBlockedLocked(request.targetKey, member, now)
 		// NODE-COOLDOWN: a node sits out on its own record, across every target.
-		if state := a.nodes[member.name]; state != nil && state.cooldown.After(blockUntil) {
+		// Identity-gated like the commit-side gates: a cooldown recorded on the
+		// endpoint a provider rebind replaced must not park the new incarnation.
+		if state := a.nodes[member.name]; state != nil && (member.identity == "" || state.identity == member.identity) && state.cooldown.After(blockUntil) {
 			blockUntil = state.cooldown
 		}
-		if a.nodeCoolingLocked(member.name, now) {
+		if a.nodeCoolingForIdentityLocked(member.name, member.identity, now) {
 			commitBlocked = true
 		}
 		// Step 3: the loss and stall records stay observations — they only
