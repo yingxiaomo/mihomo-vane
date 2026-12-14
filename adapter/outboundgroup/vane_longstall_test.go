@@ -61,8 +61,9 @@ func TestVaneLongStallEscalationGate(t *testing.T) {
 
 // VIRGIN-STALL end to end: a first connection that never produced a sample and
 // has no handoff token has no valve to rescue it. Past the long line the
-// watchdog must fund one race from the budget and switch on the winner instead
-// of hanging until the client times out.
+// watchdog must rescue it instead of hanging until the client times out. The
+// seeded beta evidence makes the plan knownGood, so the rescue commits straight
+// from that evidence; the budgeted race is the no-known-good fallback.
 func TestVaneVirginLongStallFundsRace(t *testing.T) {
 	rig := newVaneIdleSocketRig(t, "beta")
 	endpoint, err := url.Parse("https://speed.example/__down?bytes=33554432")
@@ -85,7 +86,11 @@ func TestVaneVirginLongStallFundsRace(t *testing.T) {
 	rig.idle.observeSyntheticStall(rig.clock.Now())
 	waitVaneRaceIdle(t, rig.group)
 
-	require.NotEmpty(t, rig.submitted, "long silence on a virgin target flow must fund a race and switch")
-	require.Equal(t, 1, countVaneEvents(rig.group, "long-stall-escalated", ""),
-		"the escalation fires exactly once per flow")
+	require.NotEmpty(t, rig.submitted, "long silence on a virgin target flow must rescue the flow and switch")
+	require.True(t, rig.submitted[0], "a knownGood plan commits immediately, without waiting for a race")
+	// long-stall-escalated counts races actually scheduled, not decision ticks
+	// the budget or cooldown rejected. This commit schedules no race, so the
+	// flow's one shot stays unspent and nothing is counted here.
+	require.Zero(t, countVaneEvents(rig.group, "long-stall-escalated", ""),
+		"an immediate knownGood commit schedules no race, so it is not counted")
 }

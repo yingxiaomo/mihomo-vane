@@ -321,18 +321,21 @@ func TestVaneP2StaleCloseProfileResetsOnClose(t *testing.T) {
 }
 
 // #227: capacity checks that never measured anything are counted apart from
-// the measured outcomes — paced + limited + unmeasured == all checks.
+// the measured outcomes, and a verdict the capacity epoch discarded is its own
+// bucket — paced + limited + unmeasured + stale == all checks.
 func TestVaneP2CapacityUnmeasuredCountedSeparately(t *testing.T) {
 	group, _, _ := newVaneObservationRig(t, vaneSwitchLive)
-	for _, reason := range []string{"paced", "limited", "no-proxy", "budget-denied", "probe-invalid"} {
+	for _, reason := range []string{"paced", "limited", "no-proxy", "budget-denied", "probe-invalid", "stale-limited"} {
 		group.diagnostics.record(vaneDiagnosticRecord{kind: "capacity-check", reason: reason})
 	}
 	counters := group.VaneDiagnostics().Counters
-	require.Equal(t, uint64(5), counters.CapacityChecks)
+	require.Equal(t, uint64(6), counters.CapacityChecks)
 	require.Equal(t, uint64(1), counters.CapacityPaced)
 	require.Equal(t, uint64(1), counters.CapacityLimited)
 	require.Equal(t, uint64(3), counters.CapacityUnmeasured)
-	require.Equal(t, counters.CapacityChecks, counters.CapacityPaced+counters.CapacityLimited+counters.CapacityUnmeasured)
+	require.Equal(t, uint64(1), counters.CapacityStale)
+	require.Equal(t, counters.CapacityChecks,
+		counters.CapacityPaced+counters.CapacityLimited+counters.CapacityUnmeasured+counters.CapacityStale)
 }
 
 // #228: a typo'd option must fail the parse naming the key; valid options

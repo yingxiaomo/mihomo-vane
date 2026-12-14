@@ -90,10 +90,16 @@ type VaneDiagnosticCounters struct {
 	CapacityChecks  uint64 `json:"capacityChecks"`
 	CapacityPaced   uint64 `json:"capacityPaced"`
 	CapacityLimited uint64 `json:"capacityLimited"`
+	// CapacityStale counts checks whose verdict was discarded because the low
+	// episode it arbitrated had already ended (recovery, close, abort, or a new
+	// round). The probe ran but booked nothing: filing it as Paced/Limited
+	// credited a verdict the flow never used, and Unmeasured would deny that
+	// the node was tested at all.
+	CapacityStale uint64 `json:"capacityStale"`
 	// CapacityUnmeasured counts checks that never tested the node
 	// ("no-proxy", "budget-denied", "probe-invalid"): no verdict, so they
-	// belong in neither Paced nor Limited. Paced + Limited + Unmeasured ==
-	// Checks, always.
+	// belong in neither Paced nor Limited. Paced + Limited + Unmeasured +
+	// Stale == Checks, always.
 	CapacityUnmeasured uint64 `json:"capacityUnmeasured"`
 	// Background re-probe counters are separate from race ProbeCount: filling
 	// missing evidence must not inflate the reconnect race's success rate.
@@ -773,10 +779,14 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		// blamed the node for a check that produced no evidence — during
 		// budget exhaustion every check read as node-limited, exactly the
 		// wrong operational conclusion.
-		switch record.reason {
-		case "paced":
+		// A stale- prefixed reason is a verdict the capacity epoch discarded:
+		// it tested the node but booked nothing, so it is its own bucket.
+		switch {
+		case strings.HasPrefix(record.reason, "stale-"):
+			next.Counters.CapacityStale++
+		case record.reason == "paced":
 			next.Counters.CapacityPaced++
-		case "limited":
+		case record.reason == "limited":
 			next.Counters.CapacityLimited++
 		default:
 			next.Counters.CapacityUnmeasured++

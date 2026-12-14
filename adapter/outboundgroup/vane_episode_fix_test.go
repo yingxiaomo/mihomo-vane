@@ -73,6 +73,23 @@ func vanePacedProbeResult(limit int64) vaneProbeResult {
 	return vaneProbeResult{valid: true, reason: "time-hit", bytes: limit, duration: time.Second, lowerBoundBPS: 40_000_000}
 }
 
+// vaneAbortFlowAsSiblingClose runs the production sibling-close path so the
+// test exercises the real abort transition (aborted + capacity-epoch bump)
+// instead of assigning the field. The flow must carry its own recent low
+// evidence for the close to fire.
+func vaneAbortFlowAsSiblingClose(t *testing.T, flow *vaneFlow, now time.Time) {
+	t.Helper()
+	flow.mu.Lock()
+	flow.lowWindows = flow.group.flow.lowWindows
+	flow.hasSample = true
+	flow.lastSample = vaneThroughputObservation{BitsPerSecond: 1_000_000, TotalBytes: 8 << 20, Age: 20 * time.Second}
+	flow.lastSampleAt = now
+	flow.mu.Unlock()
+	plan := vaneReconnectPlan{targetKey: flow.targetKey, current: flow.candidate, challenger: "beta"}
+	require.True(t, flow.siblingCloseAction(plan, vaneThroughputObservation{BitsPerSecond: 1_000_000})(),
+		"the sibling close aborts the flow")
+}
+
 func TestVaneCapacityVerdictStaysInItsEpisode(t *testing.T) {
 	t.Run("recovery during the probe discards the verdict", func(t *testing.T) {
 		release := make(chan struct{})
@@ -155,6 +172,43 @@ func TestVaneCapacityVerdictStaysInItsEpisode(t *testing.T) {
 		require.True(t, flow.pacedAt.IsZero(), "and must not vouch for the node")
 		flow.mu.Unlock()
 	})
+
+	// ABORTED: a committed switch or a fan-out sibling close ends the low
+	// episode too, so an in-flight verdict must not land on the connection
+	// that is already leaving.
+	t.Run("an aborted flow records no limited verdict", func(t *testing.T) {
+		release := make(chan struct{})
+		_, clock, flow := newVaneCapacityEpisodeRig(t, release, vaneLimitedProbeResult(vaneVerifyProbeBytes))
+		require.Nil(t, flow.observe(vaneCapacityEpisodeWindow()))
+		require.True(t, vaneFlowVerifying(flow), "the pending low armed the check")
+		vaneAbortFlowAsSiblingClose(t, flow, clock.Now())
+		close(release)
+		require.Eventually(t, func() bool { return !vaneFlowVerifying(flow) }, time.Second, time.Millisecond)
+		flow.mu.Lock()
+		require.True(t, flow.limitedAt.IsZero(), "an aborted flow must not be marked limited")
+		require.Equal(t, flow.group.flow.lowWindows, flow.lowWindows,
+			"a stale verdict must not confirm the pending window on an aborted flow")
+		require.Equal(t, 1, flow.pendingSignalLows,
+			"the pending window still belongs to the aborted episode")
+		flow.mu.Unlock()
+		flow.group.mu.Lock()
+		require.Empty(t, flow.group.targetEvidence, "no group evidence may be written for an aborted flow")
+		flow.group.mu.Unlock()
+	})
+
+	t.Run("an aborted flow keeps the streak a paced verdict would drop", func(t *testing.T) {
+		release := make(chan struct{})
+		_, clock, flow := newVaneCapacityEpisodeRig(t, release, vanePacedProbeResult(vaneVerifyProbeBytes))
+		require.Nil(t, flow.observe(vaneCapacityEpisodeWindow()))
+		vaneAbortFlowAsSiblingClose(t, flow, clock.Now())
+		close(release)
+		require.Eventually(t, func() bool { return !vaneFlowVerifying(flow) }, time.Second, time.Millisecond)
+		flow.mu.Lock()
+		require.Equal(t, flow.group.flow.lowWindows, flow.lowWindows,
+			"a stale paced verdict must not drop an aborted flow's streak")
+		require.True(t, flow.pacedAt.IsZero(), "and must not vouch for the node")
+		flow.mu.Unlock()
+	})
 }
 
 // #9 LONG-STALL: the one shot is consumed by the scheduled race, not by the
@@ -200,15 +254,16 @@ func TestVaneLongStallMarkerFollowsTheScheduledRace(t *testing.T) {
 
 		rig.clock.Advance(vaneLongStallSilence)
 		rig.idle.observeSyntheticStall(rig.clock.Now())
-		require.Equal(t, 1, countVaneEvents(rig.group, "long-stall-escalated", ""))
+		require.Zero(t, countVaneEvents(rig.group, "long-stall-escalated", ""),
+			"a rejected race scheduled nothing, so the counter must not move")
 		require.False(t, vaneFlowLongStallEscalated(rig.idle), "a rejected race must not consume the one shot")
 		require.Empty(t, rig.submitted)
 
 		// The next tick still escalates and tries again.
 		rig.clock.Advance(vaneWatchdogTick)
 		rig.idle.observeSyntheticStall(rig.clock.Now())
-		require.Equal(t, 2, countVaneEvents(rig.group, "long-stall-escalated", ""),
-			"the flow must be able to escalate again on a later tick")
+		require.Zero(t, countVaneEvents(rig.group, "long-stall-escalated", ""),
+			"the retry is still a decision, not a scheduled race")
 		require.False(t, vaneFlowLongStallEscalated(rig.idle))
 		require.Empty(t, rig.submitted)
 	})
@@ -294,6 +349,31 @@ func TestVaneBackloggedSilenceSpendsNoLivenessAndEarnsNoProbe(t *testing.T) {
 		})
 		rig.idle.mu.Lock()
 		require.Equal(t, 1, rig.idle.syntheticLowWindows)
+		rig.idle.mu.Unlock()
+	})
+
+	// ZERO-SAMPLE: a flow that never produced a sample takes the other branch
+	// of the watchdog, which ages from flow start. It must run the same
+	// backlog-first excuse before spending the tick's liveness allowance.
+	t.Run("the zero-sample branch also excuses backlog before liveness", func(t *testing.T) {
+		rig := newVaneIdleSocketRig(t, "beta")
+		var handshakes atomic.Int32
+		rig.group.racing.liveness = func(context.Context, C.Proxy, string, uint16) bool {
+			handshakes.Add(1)
+			return false
+		}
+		rig.clock.Advance(vaneZeroSampleSilence + time.Second)
+		rig.idle.mu.Lock()
+		rig.idle.backloggedAt = rig.clock.Now()
+		rig.idle.mu.Unlock()
+		rig.idle.observeSyntheticStall(rig.clock.Now())
+
+		require.Zero(t, handshakes.Load(), "a backlogged zero-sample flow must not spend a handshake")
+		require.Zero(t, rig.group.VaneDiagnostics().Counters.LivenessDead)
+		require.Zero(t, vaneFlowLowWindows(rig.idle))
+		require.Zero(t, countVaneEvents(rig.group, "long-stall-escalated", ""))
+		rig.idle.mu.Lock()
+		require.Zero(t, rig.idle.syntheticLowWindows, "a graced window earns no probe eligibility")
 		rig.idle.mu.Unlock()
 	})
 }
