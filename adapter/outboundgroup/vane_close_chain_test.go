@@ -23,6 +23,7 @@ func TestVaneCommitRejectsExpiredEvidenceForKnownGoodPlan(t *testing.T) {
 	now := group.clock.Now()
 	group.mu.Lock()
 	group.nodeControls["beta"] = &vaneNodeControlState{
+		identity: group.nodeIdentities["beta"],
 		recentTCPThroughput: vaneRecentThroughput{
 			bitsPerSecond: 6_000_000,
 			observedAt:    now.Add(-vaneEvidenceMaxAge - time.Second),
@@ -57,6 +58,7 @@ func TestVaneCommitRejectsChallengerBelowRatioForFastPlan(t *testing.T) {
 	now := group.clock.Now()
 	group.mu.Lock()
 	group.nodeControls["beta"] = &vaneNodeControlState{
+		identity: group.nodeIdentities["beta"],
 		recentTCPThroughput: vaneRecentThroughput{
 			bitsPerSecond: 6_000_000,
 			observedAt:    now,
@@ -942,6 +944,7 @@ func TestVaneCommitAcceptsRescueBelowDemand(t *testing.T) {
 	now := group.clock.Now()
 	group.mu.Lock()
 	group.nodeControls["beta"] = &vaneNodeControlState{
+		identity: group.nodeIdentities["beta"],
 		recentTCPThroughput: vaneRecentThroughput{
 			bitsPerSecond: 13_600_000,
 			observedAt:    now,

@@ -1667,16 +1667,7 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 		if f.group.switchMode != vaneSwitchLive {
 			return
 		}
-		plan := vaneReconnectPlan{
-			targetKey: f.targetKey, targetStateKey: f.targetStateKey, target: f.target, port: f.port,
-			current: f.candidate, identity: f.identity, nodeEpoch: f.nodeEpoch,
-			challenger: result.winner.name, challengerIdentity: result.winner.identity, challengerEpoch: result.winner.epoch,
-			generation: result.request.generation, raceID: result.taskID, currentBPS: sample.BitsPerSecond,
-			preparedAt: f.group.clock.Now(), totalBytes: sample.TotalBytes, age: sample.Age, lowWindows: lowWindows,
-			skipReconnectCooldown: skipReconnectCooldown,
-			weakTrigger:           sample.synthetic && f.weakTrigger(),
-			capFallback:           result.hardCapped,
-		}
+		plan := f.raceReconnectPlan(result, sample, lowWindows, skipReconnectCooldown)
 		f.group.diagnostics.record(vaneDiagnosticRecord{
 			kind: "handoff-would-commit", reason: result.source, handoffID: result.taskID,
 			leaseID: vaneRaceLeaseID(result.request.generation, result.taskID), target: f.target,
@@ -1693,6 +1684,28 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 		if !suppressionRecorded && reason != "race-in-flight" && reason != "race-concurrency-cap" && reason != "no-winner-cooldown" {
 			f.recordReconnectSuppressed(reason, sample, lowWindows)
 		}
+	}
+}
+
+// raceReconnectPlan is the race path's plan construction point. Unlike
+// prepare it has no metadata parameter, so the flow's dial metadata must ride
+// the plan from here: commitTargetHandoff's hash-pin check matches PROCESS /
+// IN-NAME / IN-USER / SRC rules on plan.metadata, and a nil value falls back
+// to the target/port-synthesized metadata, which cannot match those rules.
+// Without it a race commit still moved a scope pick considered pinned (the
+// A→B→A shape #4 removes). capFallback carries the race's hard-capped verdict
+// so commit does not re-reject the winner the cap fail-open waived.
+func (f *vaneFlow) raceReconnectPlan(result vaneRaceResult, sample vaneThroughputObservation, lowWindows int, skipReconnectCooldown bool) vaneReconnectPlan {
+	return vaneReconnectPlan{
+		targetKey: f.targetKey, targetStateKey: f.targetStateKey, target: f.target, port: f.port,
+		current: f.candidate, identity: f.identity, nodeEpoch: f.nodeEpoch,
+		challenger: result.winner.name, challengerIdentity: result.winner.identity, challengerEpoch: result.winner.epoch,
+		generation: result.request.generation, raceID: result.taskID, currentBPS: sample.BitsPerSecond,
+		preparedAt: f.group.clock.Now(), totalBytes: sample.TotalBytes, age: sample.Age, lowWindows: lowWindows,
+		skipReconnectCooldown: skipReconnectCooldown,
+		weakTrigger:           sample.synthetic && f.weakTrigger(),
+		capFallback:           result.hardCapped,
+		metadata:              f.metadata,
 	}
 }
 
@@ -2244,9 +2257,31 @@ func (a *Vane) clearLandingLocked(targetKey vaneFlowKey, node string) {
 
 // nodeCoolingLocked reports whether a node sits on its own cooldown, which
 // applies to every target because the node is the failing unit.
+//
+// KNOWN RESIDUAL: this read is by display name only, so after a provider
+// rebind the old endpoint's cooldown still parks the new one. Callers that
+// know the incarnation gate with nodeCoolingForIdentityLocked instead
+// (prepare, commitReconnectDetailed, commitTargetHandoff); the remaining
+// callers are the race prefilter (vane_racing.go, a probe-saving skip that
+// only delays a probe — every commit gate re-checks) and penalizeSlowLanding
+// (which has no identity for the ledger's verifyNode and is conservative in
+// the safe direction: a new incarnation is not double-penalized).
 func (a *Vane) nodeCoolingLocked(name string, now time.Time) bool {
 	state := a.nodes[name]
 	return state != nil && state.cooldown.After(now)
+}
+
+// nodeCoolingForIdentityLocked is nodeCoolingLocked for callers that know the
+// incarnation they are gating. A cooldown recorded on the endpoint a provider
+// rebind replaced must not park the new one (pick's
+// candidateCoolingLockedWithCleanup is identity-checked; these commit-side
+// gates were not). An empty identity keeps the name-wide read.
+func (a *Vane) nodeCoolingForIdentityLocked(name, identity string, now time.Time) bool {
+	if identity == "" {
+		return a.nodeCoolingLocked(name, now)
+	}
+	state := a.nodes[name]
+	return state != nil && state.identity == identity && state.cooldown.After(now)
 }
 
 // sharedStateWritableLocked reports whether this group may still write node
@@ -2489,7 +2524,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 			continue
 		}
 		challengerIdentity := vaneProxyPersistentIdentity(proxy)
-		if a.nodeCoolingLocked(proxy.Name(), now) {
+		if a.nodeCoolingForIdentityLocked(proxy.Name(), challengerIdentity, now) {
 			continue
 		}
 		// Same lease shape (name + identity + epoch) the failure records are
@@ -2513,21 +2548,23 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		// a.nodes[proxy.Name()] reused a same-name state bound to a different
 		// identity after a provider rebind and never saw learning-only nodes.
 		snapshot := a.vaneSnapshotForLocked(proxy.Name(), challengerIdentity, now)
-		var recent vaneRecentThroughput
-		if state := a.nodeControls[proxy.Name()]; state != nil {
-			recent = state.recentTCPThroughput
-		}
+		// IDENTITY: the throughput row is name-keyed and can outlive a rebind;
+		// reading it by name handed the new endpoint the old one's knownGood
+		// promotion (the same gap the snapshot read above closes for metrics).
+		recent := a.nodeControlThroughputLocked(proxy.Name(), challengerIdentity)
 		throughputBPS := 0.0
 		knownGood := false
 		freshThroughput := recent.bitsPerSecond > 0 && !recent.observedAt.IsZero() && now.Sub(recent.observedAt) <= vaneEvidenceMaxAge
 		if freshThroughput {
 			throughputBPS = recent.bitsPerSecond
 			knownGood = throughputBPS >= a.flow.lowThroughputBPS && throughputBPS >= a.flow.demandBPS && throughputBPS >= currentBPS*a.flow.challengerRatio
-			if rate, ok := a.nodes[proxy.Name()].cumulLossRate(now); ok && rate > vaneDefaultHighLossRate {
-				// B.3: a node that keeps retransmitting on a long horizon is
-				// not a knownGood candidate however fast one probe looked.
-				// Its capability probe still counts, just below this tier.
-				knownGood = false
+			if state := a.vaneNodeStateLocked(proxy.Name(), challengerIdentity, now, false); state != nil {
+				if rate, ok := state.cumulLossRate(now); ok && rate > vaneDefaultHighLossRate {
+					// B.3: a node that keeps retransmitting on a long horizon is
+					// not a knownGood candidate however fast one probe looked.
+					// Its capability probe still counts, just below this tier.
+					knownGood = false
+				}
 			}
 		}
 		// CHAIN-01: real traffic first, capability cache only when there is no
@@ -2774,24 +2811,22 @@ func (a *Vane) commitReconnectDetailed(plan vaneReconnectPlan) string {
 	}, now); blocked {
 		return "candidate-blocked"
 	}
-	if a.nodeCoolingLocked(plan.challenger, now) {
+	if a.nodeCoolingForIdentityLocked(plan.challenger, plan.challengerIdentity, now) {
 		return "challenger-slow-cooldown"
 	}
 	// CHAIN-08: a plan admitted on fresh throughput must still have fresh
 	// evidence at commit. The old check silently skipped when nodeControls was
 	// missing (for example after a reload replaced the same-named node).
-	state := a.nodeControls[plan.challenger]
-	var recent vaneRecentThroughput
-	if state != nil {
-		recent = state.recentTCPThroughput
-	}
-	if plan.knownGood && (state == nil || recent.bitsPerSecond <= 0 || recent.observedAt.IsZero() ||
+	// IDENTITY: read the row for this incarnation only — after a rebind the
+	// previous endpoint's sample must not admit the new one.
+	recent := a.nodeControlThroughputLocked(plan.challenger, plan.challengerIdentity)
+	if plan.knownGood && (recent.bitsPerSecond <= 0 || recent.observedAt.IsZero() ||
 		now.Sub(recent.observedAt) > vaneEvidenceMaxAge) {
 		return "challenger-no-evidence"
 	}
 	// CHAIN-04: re-check the same admission lines at commit, including demand
 	// for plans that were admitted on throughput.
-	if state != nil && recent.bitsPerSecond > 0 && !recent.observedAt.IsZero() &&
+	if recent.bitsPerSecond > 0 && !recent.observedAt.IsZero() &&
 		now.Sub(recent.observedAt) <= vaneEvidenceMaxAge &&
 		(recent.bitsPerSecond < a.flow.lowThroughputBPS ||
 			recent.bitsPerSecond < plan.currentBPS*a.flow.challengerRatio) {
@@ -2891,11 +2926,11 @@ func (a *Vane) checkChallengerEvidenceLocked(plan vaneReconnectPlan, caps map[va
 		}
 	}
 	if best <= 0 {
-		if state := a.nodeControls[plan.challenger]; state != nil {
-			recent := state.recentTCPThroughput
-			if recent.bitsPerSecond > 0 && !recent.observedAt.IsZero() && now.Sub(recent.observedAt) <= vaneEvidenceMaxAge {
-				best = recent.bitsPerSecond
-			}
+		// IDENTITY: only this incarnation's own sample counts; a same-name
+		// rebind must not inherit the previous endpoint's throughput.
+		if recent := a.nodeControlThroughputLocked(plan.challenger, plan.challengerIdentity); recent.bitsPerSecond > 0 &&
+			!recent.observedAt.IsZero() && now.Sub(recent.observedAt) <= vaneEvidenceMaxAge {
+			best = recent.bitsPerSecond
 		}
 	}
 	if best <= 0 {

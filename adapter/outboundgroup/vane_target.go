@@ -736,7 +736,7 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 	if a.cooldownUntilLocked(dialKey, now, false).After(now) {
 		return "candidate-cooldown"
 	}
-	if a.nodeCoolingLocked(plan.challenger, now) {
+	if a.nodeCoolingForIdentityLocked(plan.challenger, plan.challengerIdentity, now) {
 		return "challenger-slow-cooldown"
 	}
 	// CHAIN-01: the challenger must still have fresh evidence above the close

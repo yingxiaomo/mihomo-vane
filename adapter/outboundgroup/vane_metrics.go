@@ -1127,8 +1127,10 @@ const vaneLatencyHardCapMinConfidence = 0.5
 //     would ever refresh its EMA; without the age guard an old spike would
 //     hold the cap for the full seven-day profile window. Stale evidence is
 //     treated as no evidence, which gives the node a bounded chance to earn
-//     fresh samples (and, if it is still slow, to be capped again on ≥5 of
-//     them).
+//     fresh samples. latencySamples is not reset by the unseal, so one fresh
+//     sample is enough to cap the node again (the EMA still carries ~80% of
+//     the old value); that is deliberate — a node still slow after the age
+//     guard lapses must not keep a free pass.
 func vaneLatencyHardCapped(snapshot vaneMetricsSnapshot) bool {
 	if !snapshot.latency.valid || snapshot.latencyStale ||
 		snapshot.latency.confidence < vaneLatencyHardCapMinConfidence {

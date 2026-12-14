@@ -200,6 +200,12 @@ func (s *vaneNodeState) cumulLossRate(now time.Time) (float64, bool) {
 // vaneNodeControlState is generation-local policy state. None of these
 // fields may survive a reload or appear in the durable learning payload.
 type vaneNodeControlState struct {
+	// identity is the incarnation the throughput sample below belongs to.
+	// A provider can rebind a display name to a different endpoint while the
+	// row survives (refreshNodeIdentities drops it only on the next pick), so
+	// reads compare identity instead of trusting the name: the old endpoint's
+	// fresh sample must not promote the new one to knownGood.
+	identity            string
 	recentTCPThroughput vaneRecentThroughput
 	lastExplored        [vaneExplorationScopeCount]uint64
 	lastSeen            time.Time
@@ -1874,8 +1880,9 @@ func (a *Vane) hashCandidateUsableLocked(candidate *vaneRankedProxy, transport v
 // hashPinnedCurrentLocked reports whether the flow's current node is the
 // hash-pinned choice for this target right now: the first usable member of
 // the scope's rendezvous pool, in the same order and with the same usability
-// guard pick uses. The caller holds a.mu; proxies is the group's current
-// proxy list.
+// guard pick uses. The caller holds a.mu and a.learning.mu (in that order):
+// the unified snapshot read below falls back to the learning store, so a.mu
+// alone is not enough. proxies is the group's current proxy list.
 //
 // A pinned scope has one exit by design. A flow switch away from the pinned
 // node only cools it for five minutes, and the next connection pins straight
@@ -2341,7 +2348,13 @@ func (a *Vane) observeThroughputEpochIdentity(candidate, identity string, nodeEp
 	state.recordMaxRate(now, bitsPerSecond)
 	var demoteLease vaneMemberLease
 	if transport == vaneTransportTCP && a.nodeIdentityIsCurrentLocked(candidate, identity) {
-		a.ensureNodeControlLocked(candidate, now).recentTCPThroughput = vaneRecentThroughput{bitsPerSecond: bitsPerSecond, observedAt: now}
+		// IDENTITY: the sample belongs to this incarnation. Stamp it even when
+		// the row already exists — ensureProxyNodeLocked can rebind a name
+		// without dropping nodeControls, and a row still carrying the previous
+		// identity must not keep serving the old sample to the new endpoint.
+		control := a.ensureNodeControlLocked(candidate, now)
+		control.identity = identity
+		control.recentTCPThroughput = vaneRecentThroughput{bitsPerSecond: bitsPerSecond, observedAt: now}
 		demoteLease = vaneMemberLease{name: candidate, identity: identity, epoch: nodeEpoch}
 	}
 	a.learning.markDirtyLocked(now)
@@ -2539,9 +2552,26 @@ func (a *Vane) ensureNodeControlLocked(name string, now time.Time) *vaneNodeCont
 		state.lastSeen = now
 		return state
 	}
-	state := &vaneNodeControlState{lastSeen: now}
+	// Stamp the incarnation the row is created for. observeThroughputEpochIdentity
+	// re-stamps it from the observation's own identity (the authoritative one
+	// for the sample it writes); this covers rows created by other writers.
+	state := &vaneNodeControlState{lastSeen: now, identity: a.nodeIdentities[name]}
 	a.nodeControls[name] = state
 	return state
+}
+
+// nodeControlThroughputLocked returns the node's real-traffic sample only for
+// the incarnation named by identity. The row is keyed by display name and can
+// outlive a provider rebind until the next refreshNodeIdentities, so a read
+// that trusted the name alone handed the new endpoint the previous one's
+// evidence: prepare promoted it to knownGood and commit accepted the plan.
+// An identity mismatch reads as no sample.
+func (a *Vane) nodeControlThroughputLocked(name, identity string) vaneRecentThroughput {
+	state := a.nodeControls[name]
+	if state == nil || state.identity != identity {
+		return vaneRecentThroughput{}
+	}
+	return state.recentTCPThroughput
 }
 
 func (a *Vane) pruneLocked(now time.Time, active []C.Proxy) {

@@ -181,7 +181,9 @@ func TestVanePrepareReconnectDoesNotReuseReboundIdentityState(t *testing.T) {
 	provider.setProxies(cur, newAlpha, beta)
 
 	group.mu.Lock()
+	group.learning.mu.Lock()
 	snap := group.vaneSnapshotForLocked(alpha.Name(), newAlpha.identity, clock.Now())
+	group.learning.mu.Unlock()
 	group.mu.Unlock()
 	require.False(t, snap.latency.valid, "the new identity must not see the old identity's latency state")
 
@@ -261,7 +263,9 @@ func TestVaneHashPinCappedParityWithUnhealthyUncapped(t *testing.T) {
 
 	proxies := group.GetProxies(false)
 	group.mu.Lock()
+	group.learning.mu.Lock()
 	got := group.hashPinnedCurrentLocked(metadata.Host, metadata.DstPort, picked.Name(), proxies, metadata, now)
+	group.learning.mu.Unlock()
 	group.mu.Unlock()
 	require.True(t, got, "all healthy candidates capped + one unhealthy uncapped must fail open like pick")
 }
@@ -294,7 +298,9 @@ func TestVaneHashPinSeesLearningOnlyNode(t *testing.T) {
 	require.True(t, vaneLatencyHardCapped(snap), "the learning-only node's capped state must be visible")
 
 	group.mu.Lock()
+	group.learning.mu.Lock()
 	still := group.hashPinnedCurrentLocked(metadata.Host, metadata.DstPort, name, group.GetProxies(false), metadata, now)
+	group.learning.mu.Unlock()
 	group.mu.Unlock()
 	require.False(t, still, "a learning-only capped pin must fail over like any other capped member")
 }
