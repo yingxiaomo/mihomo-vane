@@ -149,8 +149,12 @@ type vaneObservedConn struct {
 	onClose                 func(vaneConnectionCloseObservation)
 	onNaturalCloseOwnership func()
 	// §E: fired when a settled 5-second window produced no qualified sample;
-	// wired to the flow's valve counter. Registered post-construction.
-	onEmptyWindow func(bytes int64)
+	// wired to the flow's valve counter. Registered post-construction. The
+	// window's own length rides along because the trickle decision is a RATE:
+	// a slow flow can settle a window far longer than vaneThroughputWindow
+	// (segments accumulate across gaps up to vaneSegmentMaxAge), so a fixed
+	// byte floor would call 1 KiB/60 s delivery.
+	onEmptyWindow func(bytes int64, window time.Duration)
 
 	mu        sync.Mutex
 	createdAt time.Time
@@ -621,6 +625,10 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 	var observation vaneThroughputObservation
 	var emptyWindow bool
 	var emptyWindowBytes int64
+	// emptyWindowAge is the settled window's own length, captured before the
+	// segment is cleared. The valve judges trickle by bytes per second, and a
+	// slow flow's window can span many multiples of vaneThroughputWindow.
+	var emptyWindowAge time.Duration
 
 	c.mu.Lock()
 	// Resolve the raw socket once under mu; the pointer is immutable after
@@ -677,15 +685,19 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 	}
 
 	if now.Sub(c.segmentStart) >= vaneThroughputWindow {
-		throughput, recordThroughput = vaneThroughputSample(c.segmentStart, now, c.segmentBytes)
+		segmentStart := c.segmentStart
+		throughput, recordThroughput = vaneThroughputSample(segmentStart, now, c.segmentBytes)
 		if recordThroughput {
-			observation = c.throughputObservationLocked(throughput, c.segmentStart, now, c.segmentBytes, now)
+			observation = c.throughputObservationLocked(throughput, segmentStart, now, c.segmentBytes, now)
 		} else {
 			// §E: a full window with no qualified sample arms the valve.
-			// The window's byte count rides along: a sub-gate trickle is
-			// delivery, not silence, and the valve must tell them apart.
+			// The window's byte count and duration ride along: a sub-gate
+			// trickle is delivery, not silence, and the valve must tell them
+			// apart — by rate, not by an absolute byte count that a longer
+			// window would satisfy.
 			emptyWindow = true
 			emptyWindowBytes = c.segmentBytes
+			emptyWindowAge = now.Sub(segmentStart)
 		}
 		c.clearSegmentLocked()
 	} else if c.closing {
@@ -709,7 +721,7 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		c.onThroughput(throughput)
 	}
 	if emptyWindow && c.onEmptyWindow != nil {
-		c.onEmptyWindow(emptyWindowBytes)
+		c.onEmptyWindow(emptyWindowBytes, emptyWindowAge)
 	}
 	if recordThroughput && c.onWindow != nil {
 		c.mu.Lock()
@@ -752,10 +764,12 @@ func (c *vaneObservedConn) enableShadowObserve() {
 
 // setOnEmptyWindow registers the §E valve counter hook (one per connection,
 // set right after construction before any read runs). The hook receives the
-// window's delivered byte count: a window that missed the sample gate may
-// still have delivered a trickle, and the valve must tell delivery from
-// silence.
-func (c *vaneObservedConn) setOnEmptyWindow(fn func(bytes int64)) {
+// window's delivered byte count and its own duration: a window that missed the
+// sample gate may still have delivered a trickle, and the valve must tell
+// delivery from silence — but "trickle" is a rate, so the byte count alone is
+// not enough to decide it (a long slow window can carry more bytes than a
+// short one while delivering less per second).
+func (c *vaneObservedConn) setOnEmptyWindow(fn func(bytes int64, window time.Duration)) {
 	c.mu.Lock()
 	c.onEmptyWindow = fn
 	c.mu.Unlock()

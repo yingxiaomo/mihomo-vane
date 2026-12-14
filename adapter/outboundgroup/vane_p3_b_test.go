@@ -371,14 +371,14 @@ func TestVaneP3B_LivenessMapLimitEnforcedWhenAllFresh(t *testing.T) {
 		a := &Vane{clock: clock}
 		a.racingRuntime = newVaneRacingRuntime()
 		for i := 0; i <= vaneLivenessStateLimit; i++ {
-			a.recordLiveness(fmt.Sprintf("node-%02d", i), "id", true)
+			a.recordLiveness(fmt.Sprintf("node-%02d", i), "id", "a.example", 443, true)
 			clock.Advance(time.Second)
 		}
 		require.Len(t, a.racingRuntime.liveness, vaneLivenessStateLimit)
-		_, oldest := a.racingRuntime.liveness[vaneLivenessKey{name: "node-00", identity: "id"}]
+		_, oldest := a.racingRuntime.liveness[vaneLivenessKey{name: "node-00", identity: "id", target: "a.example", port: 443}]
 		require.False(t, oldest, "the oldest fresh entry must be evicted first")
 		_, newest := a.racingRuntime.liveness[vaneLivenessKey{
-			name: fmt.Sprintf("node-%02d", vaneLivenessStateLimit), identity: "id",
+			name: fmt.Sprintf("node-%02d", vaneLivenessStateLimit), identity: "id", target: "a.example", port: 443,
 		}]
 		require.True(t, newest, "the newest entry must survive")
 	})
@@ -388,10 +388,10 @@ func TestVaneP3B_LivenessMapLimitEnforcedWhenAllFresh(t *testing.T) {
 		a := &Vane{clock: clock}
 		a.racingRuntime = newVaneRacingRuntime()
 		for i := 0; i <= vaneLivenessStateLimit; i++ {
-			a.recordLiveness(fmt.Sprintf("node-%02d", i), "id", true)
+			a.recordLiveness(fmt.Sprintf("node-%02d", i), "id", "a.example", 443, true)
 		}
 		require.Len(t, a.racingRuntime.liveness, vaneLivenessStateLimit)
-		_, smallest := a.racingRuntime.liveness[vaneLivenessKey{name: "node-00", identity: "id"}]
+		_, smallest := a.racingRuntime.liveness[vaneLivenessKey{name: "node-00", identity: "id", target: "a.example", port: 443}]
 		require.False(t, smallest, "same-instant ties must break on the key, deterministically")
 	})
 }

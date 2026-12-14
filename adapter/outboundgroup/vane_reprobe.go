@@ -4,7 +4,6 @@ import (
 	"context"
 	"math"
 	"sort"
-	"sync"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
@@ -190,15 +189,35 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 			}
 			batch = append(batch, funded{candidate: candidate, limit: limits[0]})
 		}
-		var wg sync.WaitGroup
+		// ABANDON-ON-CANCEL: a probe that ignores cancellation (stuck in
+		// DialContext or a blocking Read) must not pin the batch — and through
+		// it reprobeRunning — until it decides to return. The completion
+		// channel is buffered per goroutine, so a late send after this function
+		// has returned never blocks, and no extra waiter goroutine is needed.
+		// ctx here is the group's racing context, so cancellation means Close:
+		// clearing the batch's in-flight marks cannot admit a duplicate attempt
+		// (markReprobeAttempt rejects while closed) and the abandoned probe's
+		// own delete is idempotent.
+		probeDone := make(chan struct{}, len(batch))
 		for _, item := range batch {
-			wg.Add(1)
 			go func(item funded) {
-				defer wg.Done()
+				defer func() { probeDone <- struct{}{} }()
 				a.probeReprobeCandidate(ctx, generation, item.candidate, item.limit)
 			}(item)
 		}
-		wg.Wait()
+		for waiting := len(batch); waiting > 0; {
+			select {
+			case <-ctx.Done():
+				a.racingRuntime.mu.Lock()
+				for _, item := range batch {
+					delete(a.racingRuntime.reprobeInFlight, item.candidate.member)
+				}
+				a.racingRuntime.mu.Unlock()
+				return
+			case <-probeDone:
+				waiting--
+			}
+		}
 		if denied || ctx.Err() != nil {
 			return
 		}

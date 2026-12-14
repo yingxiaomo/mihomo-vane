@@ -21,16 +21,19 @@ const (
 	// vaneLivenessTimeout bounds the handshake that answers "is the path from
 	// this node to the flow's own target still up".
 	vaneLivenessTimeout = 5 * time.Second
-	// vaneLivenessTrust is how long an "alive" verdict excuses silent flows on
-	// the node. It doubles with every consecutive success up to the cap below,
-	// so an idle player costs about one handshake every two minutes, and
-	// resets on a failure.
+	// vaneLivenessTrust is how long an "alive" verdict excuses silent flows to
+	// the target that was verified (node + identity + host:port; see
+	// vaneLivenessKey), not every flow on the node. It doubles with every
+	// consecutive success up to the cap below, so an idle player costs about
+	// one handshake every two minutes, and resets on a failure.
 	vaneLivenessTrustMin = 30 * time.Second
 	// The trust cap bounds how long a dead node can hide behind a stale
 	// "alive" verdict while a resumed player buffers. Buffering does not
 	// wait ten minutes, so the cap is two.
 	vaneLivenessTrustMax = 2 * time.Minute
-	// vaneLivenessStateLimit bounds the per-node verdict table.
+	// vaneLivenessStateLimit bounds the per-target verdict table: one entry per
+	// (node, identity, target host, target port), so the budget is shared
+	// across every target a node is checked against.
 	vaneLivenessStateLimit = 64
 	// vaneLivenessPerTick bounds how many handshakes one watchdog tick may run.
 	vaneLivenessPerTick = 2
@@ -60,12 +63,44 @@ type vaneLivenessState struct {
 	successes int
 }
 
-// vaneLivenessKey keys a verdict by node NAME + IDENTITY so a provider that
-// rebinds a display name to a different backend does not inherit the old
-// node's alive/dead verdict.
+// vaneLivenessKey keys a verdict by node NAME + IDENTITY + TARGET so a
+// provider that rebinds a display name to a different backend does not inherit
+// the old node's alive/dead verdict, and — #299 — so one target's verdict
+// cannot speak for another target on the same node.
+//
+// The target is part of the key because the verdict is a statement about the
+// node's path to ONE host:port (nodePathDead handshakes f.target/f.port), not
+// about the node. Without it, a host that happens to answer vouched for every
+// other host on the node for up to vaneLivenessTrustMax (2 min), and a host
+// that failed convicted all of them — the alive case hid a truly dead target,
+// the dead case charged a full switch (markPathDead → weakTrigger=false) and a
+// landing penalty for a target that was never checked. A non-443 check is
+// weaker still (dial only), so its "alive" must not be reused by a 443 flow
+// either. Coarsening the key to a target bucket instead would still merge
+// different hosts; the host:port pair is the unit that was actually verified.
 type vaneLivenessKey struct {
 	name     string
 	identity string
+	target   string
+	port     uint16
+}
+
+// vaneLivenessKeyLess is the deterministic tie-break for evicting entries that
+// share a timestamp: name, then identity, then target, then port. Every field
+// of the key participates, so two verdicts for the same node and identity but
+// different targets still have a stable order and the map's iteration order can
+// never decide which one is dropped.
+func vaneLivenessKeyLess(a, b vaneLivenessKey) bool {
+	if a.name != b.name {
+		return a.name < b.name
+	}
+	if a.identity != b.identity {
+		return a.identity < b.identity
+	}
+	if a.target != b.target {
+		return a.target < b.target
+	}
+	return a.port < b.port
 }
 
 // livenessVanePath dials the flow's own target through the node and finishes
@@ -142,10 +177,12 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if a.racing.liveness == nil || f.target == "" {
 		return true, false
 	}
-	// Key the verdict by node NAME + IDENTITY: a provider can rebind a display
-	// name to a different backend, and a stale verdict must not hide the new
-	// node's real liveness (nor wrongly excuse it).
-	cacheKey := vaneLivenessKey{name: f.candidate, identity: f.identity}
+	// Key the verdict by node NAME + IDENTITY + the flow's own TARGET: a
+	// provider can rebind a display name to a different backend, and a stale
+	// verdict must not hide the new node's real liveness (nor wrongly excuse
+	// it). The target is part of the key because the handshake below verifies
+	// the path to f.target:f.port, not the node in general (#299).
+	cacheKey := vaneLivenessKey{name: f.candidate, identity: f.identity, target: f.target, port: f.port}
 	a.racingRuntime.mu.Lock()
 	state, cached := a.racingRuntime.liveness[cacheKey]
 	a.racingRuntime.mu.Unlock()
@@ -159,13 +196,16 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 	defer cancel()
 	alive := proxy != nil && a.racing.liveness(ctx, proxy, f.target, f.port)
-	a.recordLiveness(f.candidate, f.identity, alive)
+	a.recordLiveness(f.candidate, f.identity, f.target, f.port, alive)
 	return !alive, true
 }
 
-func (a *Vane) recordLiveness(name, identity string, alive bool) {
+// recordLiveness stores one verdict for the (node, identity, target) it was
+// measured on. The target is carried explicitly rather than read back from a
+// flow so a caller can never store a verdict under a target it did not check.
+func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive bool) {
 	now := a.clock.Now()
-	key := vaneLivenessKey{name: name, identity: identity}
+	key := vaneLivenessKey{name: name, identity: identity, target: target, port: port}
 	a.racingRuntime.mu.Lock()
 	state := a.racingRuntime.liveness[key]
 	if alive {
@@ -204,8 +244,7 @@ func (a *Vane) recordLiveness(name, identity string, alive bool) {
 			first := true
 			for node, entry := range a.racingRuntime.liveness {
 				if first || entry.at.Before(oldestAt) ||
-					(entry.at.Equal(oldestAt) && (node.name < oldestKey.name ||
-						(node.name == oldestKey.name && node.identity < oldestKey.identity))) {
+					(entry.at.Equal(oldestAt) && vaneLivenessKeyLess(node, oldestKey)) {
 					oldestKey, oldestAt, first = node, entry.at, false
 				}
 			}
@@ -251,14 +290,26 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 		refBPS = windowBPS
 	}
 	f.mu.Lock()
-	if f.verifying || !f.limitedAt.IsZero() || f.closed || f.aborted || f.pacedVerifiedLocked(now) || f.pacedVouchHoldsLocked(sample.BitsPerSecond) {
+	if f.verifying || f.limitedVerdictActiveLocked(now) || f.closed || f.aborted || f.pacedVerifiedLocked(now) || f.pacedVouchHoldsLocked(sample.BitsPerSecond) {
 		f.mu.Unlock()
 		return
 	}
+	// CAPACITY-EPOCH: the check arbitrates THIS low episode. If the episode
+	// ends while the probe runs (a non-low real window, or the flow closing)
+	// the verdict describes a flow state that no longer exists.
+	epoch := f.capacityEpoch
 	f.verifying = true
 	f.mu.Unlock()
 
 	proxy := a.proxyForNode(f.candidate, f.identity)
+	// No defer fallback is needed here, unlike the race preflight and the
+	// re-probe batch: this goroutine has no collector to block on and every
+	// wait inside it is bounded (the probe carries vaneRacingProbeTimeout on
+	// its own ctx), and applyCapacityVerdict — currently the only exit —
+	// always clears f.verifying. A defer would only repeat that clear on the
+	// paths this function takes today; it would start to earn its keep with an
+	// early return (or a recovered panic), so add it together with such a
+	// change.
 	go func() {
 		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneRacingProbeTimeout)
 		defer cancel()
@@ -292,9 +343,18 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				}
 			}
 		}
-		f.applyCapacityVerdict(a.clock.Now(), outcome)
+		applied := f.applyCapacityVerdict(a.clock.Now(), outcome, epoch)
+		reason := outcome.reason
+		if !applied && outcome.measured {
+			// CAPACITY-EPOCH: the episode this check arbitrated already ended,
+			// so the measured verdict booked nothing. Keep the event (the probe
+			// really ran) but mark it stale so the counters and a human reader
+			// do not book it as this round's verdict. An unmeasured outcome
+			// never was a verdict: it stays in the Unmeasured bucket.
+			reason = "stale-" + reason
+		}
 		a.diagnostics.record(vaneDiagnosticRecord{
-			kind: "capacity-check", reason: outcome.reason, target: f.target, bucket: f.targetKey.target,
+			kind: "capacity-check", reason: reason, target: f.target, bucket: f.targetKey.target,
 			port: f.port, from: f.candidate, bps: outcome.bps,
 		})
 	}()
@@ -314,7 +374,9 @@ type vaneCapacityOutcome struct {
 	windowBPS float64
 }
 
-// applyCapacityVerdict books one capacity check. A measured "paced" verdict
+// applyCapacityVerdict books one capacity check and reports whether the
+// verdict belonged to the episode it was arbitrating (false means a stale
+// verdict that wrote nothing). A measured "paced" verdict
 // vouches for the node for a backing-off window, drops the streak however
 // long it has grown, and cancels any race the streak already started: the
 // #218 cut happened because a paced verdict 0.5s before the switch could
@@ -324,8 +386,17 @@ type vaneCapacityOutcome struct {
 // arbitrating, writing the degraded evidence they held back. An unmeasured
 // outcome only releases the in-flight flag and fails open the same way:
 // verification that never measured must not silence the signal.
-func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome) {
+func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome, epoch uint64) bool {
 	f.mu.Lock()
+	if epoch != f.capacityEpoch {
+		// The episode this check was arbitrating is over: the flow recovered,
+		// closed, or started a new round. A stale verdict must not write
+		// limitedAt, confirm pending windows the new round owns, or drop a
+		// streak/race the new round already built.
+		f.verifying = false
+		f.mu.Unlock()
+		return false
+	}
 	f.verifying = false
 	if !outcome.measured {
 		// Unmeasured: fail open — the pending windows count as the old line
@@ -334,7 +405,7 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 		f.pendingSignalLows = 0
 		f.lowWindows += pending
 		f.mu.Unlock()
-		return
+		return true
 	}
 	if !outcome.paced {
 		f.limitedAt, f.pacedChecks, f.pacedBPS = now, 0, 0
@@ -346,7 +417,7 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 		if pending > 0 {
 			f.confirmPendingEvidence(pendingBPS)
 		}
-		return
+		return true
 	}
 	// Paced: the client is pacing itself. The window rate it was paced at is
 	// the flow's own demand, so it becomes the steady rate.
@@ -362,6 +433,7 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 		f.pacedBPS = outcome.windowBPS
 	}
 	f.mu.Unlock()
+	return true
 }
 
 // confirmPendingEvidence writes the degraded target evidence a limited
@@ -420,6 +492,19 @@ func (f *vaneFlow) pacedVouchHoldsLocked(bps float64) bool {
 func (f *vaneFlow) resetCapacityVerdictLocked() {
 	f.pacedAt, f.pacedChecks, f.limitedAt = time.Time{}, 0, time.Time{}
 	f.pacedBPS = 0
+	// CAPACITY-EPOCH: a check still in flight belongs to the episode that just
+	// ended; its verdict must not land on the next one.
+	f.capacityEpoch++
+}
+
+// limitedVerdictActiveLocked reports whether a limited capacity verdict still
+// gates verification. The caller holds f.mu. A limited verdict older than
+// vaneLimitedVerdictTTL is re-measured instead of trusted: a steady flow just
+// under the global low line never produces the non-low window that used to
+// clear limitedAt, so without the TTL the node would be judged limited forever
+// and switched on every round even after it recovered.
+func (f *vaneFlow) limitedVerdictActiveLocked(now time.Time) bool {
+	return !f.limitedAt.IsZero() && now.Sub(f.limitedAt) < vaneLimitedVerdictTTL
 }
 
 // markPathDead records that the node failed the liveness handshake: a switch

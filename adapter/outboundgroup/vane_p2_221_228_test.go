@@ -124,13 +124,13 @@ func TestVaneP2SteadyVoiceFlowIsNotLow(t *testing.T) {
 func TestVaneP2ValveIgnoresTricklingWindows(t *testing.T) {
 	group, _, _, _, _, flow, observed, _, _, _ := newValveRig(t, 2_000_000)
 
-	flow.noteEmptyWindow(6 * 1024)
-	flow.noteEmptyWindow(6 * 1024)
+	flow.noteEmptyWindow(6*1024, vaneThroughputWindow)
+	flow.noteEmptyWindow(6*1024, vaneThroughputWindow)
 	require.Zero(t, valveEventCount(t, group), "trickling windows must not arm the valve")
 	require.False(t, observed.policyClosed)
 
-	flow.noteEmptyWindow(0)
-	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0, vaneThroughputWindow)
+	flow.noteEmptyWindow(0, vaneThroughputWindow)
 	require.Equal(t, 1, valveEventCount(t, group), "two truly empty windows still fire the valve")
 }
 
@@ -144,23 +144,29 @@ func TestVaneP2ValveRequiresKnownGoodChallenger(t *testing.T) {
 	group.mu.Unlock()
 	seedChain01Capability(t, group, gammaLease, 12_000_000, clock.Now())
 
-	flow.noteEmptyWindow(0)
-	flow.noteEmptyWindow(0)
+	flow.noteEmptyWindow(0, vaneThroughputWindow)
+	flow.noteEmptyWindow(0, vaneThroughputWindow)
 	require.False(t, observed.policyClosed, "a capability-only challenger must not move a landing that produced no samples")
 	require.Equal(t, 1, countVaneEvents(group, "reconnect-valve", "no-known-good-challenger"))
 }
 
 // #223: the conn hook reports the window's delivered bytes, not just that a
-// window was empty.
+// window was empty. #299: it also reports the window's own length, because the
+// valve judges trickle by rate and a slow flow's window can be much longer than
+// the nominal 5 s.
 func TestVaneP2ConnEmptyWindowReportsBytes(t *testing.T) {
 	clock := newVaneConnTestClock()
 	var got []int64
+	var windows []time.Duration
 	reads := make([]vaneConnTestRead, 12)
 	for i := range reads {
 		reads[i] = vaneConnTestRead{payload: make([]byte, 1024)}
 	}
 	observed := newVaneObservedConn(&vaneConnTestConn{reads: reads}, clock, nil, nil).(*vaneObservedConn)
-	observed.setOnEmptyWindow(func(bytes int64) { got = append(got, bytes) })
+	observed.setOnEmptyWindow(func(bytes int64, window time.Duration) {
+		got = append(got, bytes)
+		windows = append(windows, window)
+	})
 	for i := 0; i < 6; i++ {
 		if i > 0 {
 			clock.Advance(time.Second)
@@ -169,6 +175,7 @@ func TestVaneP2ConnEmptyWindowReportsBytes(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, []int64{6 * 1024}, got, "the hook reports the window's delivered bytes")
+	require.Equal(t, []time.Duration{vaneThroughputWindow}, windows, "the hook reports the window's own length")
 }
 
 // #224: a restore decays the cumulative-loss counters once, and the decayed
@@ -321,18 +328,21 @@ func TestVaneP2StaleCloseProfileResetsOnClose(t *testing.T) {
 }
 
 // #227: capacity checks that never measured anything are counted apart from
-// the measured outcomes — paced + limited + unmeasured == all checks.
+// the measured outcomes, and a verdict the capacity epoch discarded is its own
+// bucket — paced + limited + unmeasured + stale == all checks.
 func TestVaneP2CapacityUnmeasuredCountedSeparately(t *testing.T) {
 	group, _, _ := newVaneObservationRig(t, vaneSwitchLive)
-	for _, reason := range []string{"paced", "limited", "no-proxy", "budget-denied", "probe-invalid"} {
+	for _, reason := range []string{"paced", "limited", "no-proxy", "budget-denied", "probe-invalid", "stale-limited"} {
 		group.diagnostics.record(vaneDiagnosticRecord{kind: "capacity-check", reason: reason})
 	}
 	counters := group.VaneDiagnostics().Counters
-	require.Equal(t, uint64(5), counters.CapacityChecks)
+	require.Equal(t, uint64(6), counters.CapacityChecks)
 	require.Equal(t, uint64(1), counters.CapacityPaced)
 	require.Equal(t, uint64(1), counters.CapacityLimited)
 	require.Equal(t, uint64(3), counters.CapacityUnmeasured)
-	require.Equal(t, counters.CapacityChecks, counters.CapacityPaced+counters.CapacityLimited+counters.CapacityUnmeasured)
+	require.Equal(t, uint64(1), counters.CapacityStale)
+	require.Equal(t, counters.CapacityChecks,
+		counters.CapacityPaced+counters.CapacityLimited+counters.CapacityUnmeasured+counters.CapacityStale)
 }
 
 // #228: a typo'd option must fail the parse naming the key; valid options

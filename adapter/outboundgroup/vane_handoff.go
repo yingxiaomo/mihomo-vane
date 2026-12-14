@@ -306,7 +306,7 @@ func (f *vaneFlow) recoverUnmeasuredHandoff(now time.Time) bool {
 	f.mu.Lock()
 	token := f.handoff
 	blocked := f.closed || f.aborted || f.handoffStallTried ||
-		!f.backloggedAt.IsZero() && now.Sub(f.backloggedAt) < vaneBacklogGrace
+		backlogGraceActive(f.backloggedAt, now)
 	f.mu.Unlock()
 	if blocked || token == nil || f.group.switchMode != vaneSwitchLive || !f.group.handoffPending(token) {
 		return false
