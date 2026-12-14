@@ -114,8 +114,10 @@ func TestVaneScoringForLowProductionWiring(t *testing.T) {
 		gammaScore float64
 	}
 	cases := []wiringCase{
+		// low=20M scores were re-pinned after #299: the missing priors are now
+		// derived from a fixed equivalent rate (previously 4.011431 / 4.454364).
 		{name: "low=5M", low: 5_000_000, wantWinner: "beta", betaScore: 5.805891, gammaScore: 5.507931},
-		{name: "low=20M", low: 20_000_000, wantWinner: "gamma", betaScore: 4.011431, gammaScore: 4.454364},
+		{name: "low=20M", low: 20_000_000, wantWinner: "gamma", betaScore: 4.011230, gammaScore: 4.454163},
 	}
 
 	type wiringGroup struct {
