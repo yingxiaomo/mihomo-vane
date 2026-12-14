@@ -533,9 +533,13 @@ func vaneSpec(kind vaneMetricKind) vaneMetricSpec {
 	case vaneMetricResponse:
 		return vaneMetricSpec{5 * time.Minute, 2 * time.Hour, 6, 0.55}
 	case vaneMetricThroughput:
-		// 0.80 (2.0/10): an unmeasured line is not assumed fast. The old 0.60
-		// neutral let "never measured" outrank a node a probe showed to be
-		// merely ordinary, so exploring a node could only hurt it (#253).
+		// 0.80 (2.0/10) is the prior on the DEFAULT 5M..100M curve only. An
+		// unmeasured line is not assumed fast — the old 0.60 neutral let
+		// "never measured" outrank a node a probe showed to be merely
+		// ordinary, so exploring a node could only hurt it (#253) — but the
+		// cost is not the invariant: vaneScoringForLow re-derives it from the
+		// constant vaneUnmeasuredThroughputBPS so the rate it stands for does
+		// not move with the configured slow line (#299).
 		return vaneMetricSpec{10 * time.Minute, 6 * time.Hour, 4, 0.80}
 	case vaneMetricJitter:
 		return vaneMetricSpec{5 * time.Minute, 2 * time.Hour, 6, 0.55}
@@ -553,7 +557,9 @@ func vaneSpec(kind vaneMetricKind) vaneMetricSpec {
 		// A peak rate is a lower bound proven by one sample, so a seen peak
 		// keeps confidence 1. But "never proven" must not sit at the 5.0/10
 		// neutral and outrank a proven-ordinary peak (#253): 0.78 => 2.2/10
-		// until a peak is observed.
+		// until a peak is observed. Like throughput, 0.78 is the DEFAULT
+		// 5M..100M value; vaneScoringForLow re-derives it from
+		// vaneUnmeasuredMaxRateBPS (#299).
 		return vaneMetricSpec{10 * time.Minute, 6 * time.Hour, 1, 0.78}
 	case vaneMetricDuration:
 		return vaneMetricSpec{5 * time.Minute, 2 * time.Hour, 10, 0.50}
@@ -821,10 +827,18 @@ type vaneScoringConfig struct {
 	jitterBadMillis     float64
 	throughputLowBPS    float64
 	throughputHighBPS   float64
-	latencyGoodMillis   float64
-	latencyBadMillis    float64
-	durationGoodSeconds float64
-	durationBadSeconds  float64
+	// throughputMissingCost / maxRateMissingCost are the "never measured"
+	// fallbacks for the two rate dimensions. They are NOT constants: both are
+	// derived from throughputLowBPS/throughputHighBPS and one fixed equivalent
+	// rate (vaneUnmeasuredThroughputBPS / vaneUnmeasuredMaxRateBPS), so moving
+	// the slow line re-prices the same assumed rate instead of moving the
+	// assumed rate with it (#299).
+	throughputMissingCost float64
+	maxRateMissingCost    float64
+	latencyGoodMillis     float64
+	latencyBadMillis      float64
+	durationGoodSeconds   float64
+	durationBadSeconds    float64
 }
 
 // normalized keeps the eleven weights summing to 1.0 while preserving their
@@ -876,6 +890,56 @@ var vaneFlatScoring = buildVaneScoringFlat()
 
 func vaneScoringFlat() vaneScoringConfig { return vaneFlatScoring }
 
+const (
+	// The default throughput curve's anchors. vaneScoringForLow moves the low
+	// one; the high one is fixed.
+	vaneDefaultThroughputLowBPS  = float64(vaneDefaultLowThroughputBPS)
+	vaneDefaultThroughputHighBPS = 100_000_000.0
+)
+
+// vaneUnmeasuredThroughputBPS / vaneUnmeasuredMaxRateBPS are the fixed
+// "never measured" equivalent rates behind the two rate dimensions' missing
+// priors. The prior used to be a fixed COST (0.80 / 0.78) on a curve whose low
+// anchor moves with the configured slow line, so the rate the cost stood for
+// moved with it: on a 20M slow line the throughput prior priced ~27.6 Mbps and
+// the peak prior ~28.5 Mbps, so a node proven at 21 Mbps scored 0.3/10 on the
+// peak dimension while an unmeasured one sat at 2.2/10 — probing it made it
+// WORSE, and recordMaxRate only raises its value, so it could not recover for
+// the 7-day profile window (#299).
+//
+// Inverting the default 5M..100M curve once fixes the RATE instead. The 0.80
+// prior means ~9.10 Mbps (about 1.82x the default 5 Mbps slow line) and 0.78
+// means ~9.66 Mbps; both are deliberately below the default curve's middle, so
+// an unmeasured line is still assumed slow, but it stays the same assumed rate
+// when the anchor moves: moving the anchor can re-price it on the curve, never
+// re-rank it against measured evidence.
+var (
+	vaneUnmeasuredThroughputBPS = vaneUnmeasuredRateForPrior(
+		vaneSpec(vaneMetricThroughput).missingCost, vaneDefaultThroughputLowBPS, vaneDefaultThroughputHighBPS,
+	)
+	vaneUnmeasuredMaxRateBPS = vaneUnmeasuredRateForPrior(
+		vaneSpec(vaneMetricMaxRate).missingCost, vaneDefaultThroughputLowBPS, vaneDefaultThroughputHighBPS,
+	)
+)
+
+// vaneUnmeasuredRateForPrior inverts vaneThroughputCost: the rate whose cost is
+// prior on the (low, high) curve. It is the one place the two rate dimensions'
+// default priors (0.80 / 0.78) are turned into a rate.
+func vaneUnmeasuredRateForPrior(prior, low, high float64) float64 {
+	if !(prior > 0 && prior < 1 && low > 0 && high > low) {
+		return low
+	}
+	return math.Exp(math.Log(high) - prior*math.Log(high/low))
+}
+
+// vaneUnmeasuredCost prices a fixed equivalent rate on the given anchors. The
+// clamp is deliberate: an anchor above the assumed rate bottoms the dimension
+// out at the slow line's own cost instead of inventing a better-than-the-line
+// prior.
+func vaneUnmeasuredCost(rate, low, high float64) float64 {
+	return vaneClamp(vaneThroughputCost(math.Log(rate), low, high), 0, 1)
+}
+
 // vaneScoringForLow returns the flat scoring config with the throughput
 // curve's low anchor moved to the configured slow line (low-throughput-bps),
 // so ranking and the low-window trigger judge the same rate the same way.
@@ -886,7 +950,9 @@ func vaneScoringFlat() vaneScoringConfig { return vaneFlatScoring }
 // only the slope between the anchors steepens. The maxRate dimension shares
 // these anchors and moves with them: a peak rate below the slow line is the
 // same inconsistency. The default config returns the cached flat config
-// unchanged, bit for bit.
+// unchanged, bit for bit (the struct is returned as-is; the two derived rate
+// priors sit ~4e-15 off the old 0.80/0.78 literals, so only score totals — not
+// each float dimension — stay bit-equal to pre-#299).
 func vaneScoringForLow(lowBPS float64) vaneScoringConfig {
 	anchor := lowBPS
 	if !(anchor > 0) {
@@ -905,11 +971,15 @@ func vaneScoringForLow(lowBPS float64) vaneScoringConfig {
 	}
 	scoring := vaneFlatScoring
 	scoring.throughputLowBPS = anchor
+	// Re-derive both rate dimensions' missing priors from the fixed equivalent
+	// rates on the moved curve (#299). A fixed cost here would make the
+	// assumed rate drift with the anchor.
+	scoring.throughputMissingCost = vaneUnmeasuredCost(vaneUnmeasuredThroughputBPS, anchor, scoring.throughputHighBPS)
+	scoring.maxRateMissingCost = vaneUnmeasuredCost(vaneUnmeasuredMaxRateBPS, anchor, scoring.throughputHighBPS)
 	return scoring
 }
 
 func buildVaneScoringFlat() vaneScoringConfig {
-	const mbps = 1_000_000
 	weights := vaneWeights
 	scoring := vaneScoringConfig{}
 	scoring.throughputWeight = weights.throughput
@@ -928,7 +998,9 @@ func buildVaneScoringFlat() vaneScoringConfig {
 	// 5Mbps still plays 1080p and 100Mbps is a fast line; the ratio matches the
 	// old 1-20Mbps curve (ln 20), so the cost slope stays and only the position
 	// moves, which is what separates a 20Mbps node from a 90Mbps one.
-	scoring.throughputLowBPS, scoring.throughputHighBPS = 5*mbps, 100*mbps
+	scoring.throughputLowBPS, scoring.throughputHighBPS = vaneDefaultThroughputLowBPS, vaneDefaultThroughputHighBPS
+	scoring.throughputMissingCost = vaneUnmeasuredCost(vaneUnmeasuredThroughputBPS, scoring.throughputLowBPS, scoring.throughputHighBPS)
+	scoring.maxRateMissingCost = vaneUnmeasuredCost(vaneUnmeasuredMaxRateBPS, scoring.throughputLowBPS, scoring.throughputHighBPS)
 	scoring.jitterGoodMillis, scoring.jitterBadMillis = 3, 100
 	// 50ms is a healthy CDN path; 500ms is the high-latency line.
 	scoring.latencyGoodMillis, scoring.latencyBadMillis = 50, 500
@@ -980,21 +1052,22 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	response := vaneMetricCost(snapshot.response, vaneMetricResponse, func(value float64) float64 {
 		return vaneLatencyCost(value, config.responseGoodMillis, config.responseBadMillis)
 	})
-	throughput := vaneMetricCost(snapshot.throughput, vaneMetricThroughput, func(value float64) float64 {
-		return vaneThroughputCost(value, config.throughputLowBPS, config.throughputHighBPS)
+	throughput := vaneMetricCostWithMissing(snapshot.throughput, config.throughputMissingCost, func(value float64) float64 {
+		return vaneThroughputCostOf(config, value)
 	})
 	// PROBE-HINT-BLEND: a racing probe measures a steady rate on the node's
 	// own line, so it is a better throughput signal than the app-limited
 	// learned EMA — but only while the evidence is fresh. As it fades we
 	// interpolate back towards the LEARNED cost, not towards the neutral
-	// missing cost: vaneMetricCost mixes confidence decay towards missing,
-	// and for throughput missing is 0.80 (a low 2.0/10, #253), so a stale
-	// slow probe would drag a proven-fast node even further down; blending
-	// towards the learned cost instead avoids that (PROBE-EVIDENCE-DECAY,
-	// 2026-12-03).
+	// missing cost: vaneMetricCostWithMissing mixes confidence decay towards
+	// missing, and for throughput missing is 0.80 (a low 2.0/10, #253) on the
+	// DEFAULT 5M..100M curve only — #299 re-derives it per anchor, so on a
+	// 20M slow line it is 1.0 (0/10) — and a stale slow probe would drag a
+	// proven-fast node even further down; blending towards the learned cost
+	// instead avoids that (PROBE-EVIDENCE-DECAY, 2026-12-03).
 	hasProbeHint := snapshot.probeHint.valid && snapshot.probeHint.confidence > 0
 	if hasProbeHint {
-		hintCost := vaneClamp(vaneThroughputCost(snapshot.probeHint.value, config.throughputLowBPS, config.throughputHighBPS), 0, 1)
+		hintCost := vaneThroughputCostOf(config, snapshot.probeHint.value)
 		confidence := vaneClamp(snapshot.probeHint.confidence, 0, 1)
 		// As the probe fades the weight drops and the learned estimate takes
 		// over again.
@@ -1016,8 +1089,8 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	success := vaneMetricCost(snapshot.success, vaneMetricSuccess, func(value float64) float64 {
 		return 1 - vaneClamp(value, 0, 1)
 	})
-	maxRate := vaneMetricCost(snapshot.maxRate, vaneMetricMaxRate, func(value float64) float64 {
-		return vaneThroughputCost(value, config.throughputLowBPS, config.throughputHighBPS)
+	maxRate := vaneMetricCostWithMissing(snapshot.maxRate, config.maxRateMissingCost, func(value float64) float64 {
+		return vaneThroughputCostOf(config, value)
 	})
 	duration := vaneMetricCost(snapshot.duration, vaneMetricDuration, func(value float64) float64 {
 		return vaneDurationCost(value, config.durationGoodSeconds, config.durationBadSeconds)
@@ -1050,12 +1123,31 @@ func scoreVaneMetricsPartsWith(config vaneScoringConfig, snapshot vaneMetricsSna
 	return parts
 }
 func vaneMetricCost(estimate vaneMetricEstimate, kind vaneMetricKind, observed func(float64) float64) float64 {
-	missing := vaneSpec(kind).missingCost
+	return vaneMetricCostWithMissing(estimate, vaneSpec(kind).missingCost, observed)
+}
+
+// vaneMetricCostWithMissing is vaneMetricCost with the missing fallback passed
+// in: the two rate dimensions derive theirs from the current anchors (#299).
+func vaneMetricCostWithMissing(estimate vaneMetricEstimate, missing float64, observed func(float64) float64) float64 {
 	if !estimate.valid {
 		return missing
 	}
 	confidence := vaneClamp(estimate.confidence, 0, 1)
 	return confidence*vaneClamp(observed(estimate.value), 0, 1) + (1-confidence)*missing
+}
+
+// vaneThroughputCostOf prices a log-rate on the config's throughput curve.
+func vaneThroughputCostOf(config vaneScoringConfig, logBPS float64) float64 {
+	return vaneClamp(vaneThroughputCost(logBPS, config.throughputLowBPS, config.throughputHighBPS), 0, 1)
+}
+
+// vaneLearnedThroughputCost is the blended throughput cost the pick scores for
+// the node's learned estimate alone (no probe hint). A cap-hit floor may only
+// be written when it prices below this (#299).
+func vaneLearnedThroughputCost(config vaneScoringConfig, snapshot vaneMetricsSnapshot) float64 {
+	return vaneMetricCostWithMissing(snapshot.throughput, config.throughputMissingCost, func(value float64) float64 {
+		return vaneThroughputCostOf(config, value)
+	})
 }
 
 // vaneLossCost: under 1% retransmission is healthy, over 5% is degraded — the

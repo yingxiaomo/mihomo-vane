@@ -1333,8 +1333,23 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				// a proven-fast node's score to the middle of the scale.
 				// A confidence of 0 means the record has no evidential value
 				// left: it must not touch the estimate at all.
+				//
+				// CAPHIT-FLOOR (#299): a cap-hit only proves the line is AT
+				// LEAST as fast as the bytes/time it managed before the byte
+				// cap, so it is a floor on the rate — a ceiling on the cost.
+				// The rate guard above is not enough: the hint is blended at
+				// full confidence (a replacement), so a floor that passes it
+				// can still price WORSE on the current curve and pull a
+				// low-confidence learned estimate down (12 Mbps on a 20 Mbps
+				// slow line prices at the bottom; any floor between the
+				// learned rate and the unmeasured prior does the same on the
+				// default curve). A floor may only raise the estimate, so
+				// write it only when it actually lowers the cost.
 				if confidence := vaneProbeEvidenceFreshness(now, latestCap.observedAt); confidence > 0 {
-					snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: confidence, valid: true}
+					hint := vaneMetricEstimate{value: logBPS, evidence: 1, confidence: confidence, valid: true}
+					if !latestCap.capHit || vaneThroughputCostOf(scoring, logBPS) < vaneLearnedThroughputCost(scoring, snapshot) {
+						snapshot.probeHint = hint
+					}
 				}
 			}
 		}
