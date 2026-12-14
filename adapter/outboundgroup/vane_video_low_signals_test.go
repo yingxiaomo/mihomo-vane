@@ -328,7 +328,7 @@ func TestVanePacedVerdictVetoesQueuedClose(t *testing.T) {
 
 	flow.applyCapacityVerdict(clock.Now(), vaneCapacityOutcome{
 		measured: true, paced: true, bps: 40_000_000, reason: "paced", windowBPS: 1_000_000,
-	})
+	}, flow.capacityEpoch)
 	require.False(t, action(), "a queued close must not fire after a paced verdict")
 	require.Equal(t, 1, countVaneEvents(group, "reconnect-rejected", "capacity-paced"))
 	require.Zero(t, countVaneEvents(group, "handoff-committed", ""))
@@ -349,7 +349,7 @@ func TestVanePacedVerdictVetoesQueuedClose(t *testing.T) {
 	action2 := flow2.policyActionForPlan(plan2, sample, vaneDefaultLowWindows, true)
 	flow2.applyCapacityVerdict(clock2.Now(), vaneCapacityOutcome{
 		measured: true, paced: false, bps: 3_000_000, reason: "limited", windowBPS: 1_000_000,
-	})
+	}, flow2.capacityEpoch)
 	_ = action2()
 	require.Zero(t, countVaneEvents(group2, "reconnect-rejected", "capacity-paced"))
 }
