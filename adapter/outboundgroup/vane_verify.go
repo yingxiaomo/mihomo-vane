@@ -296,11 +296,12 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 		}
 		applied := f.applyCapacityVerdict(a.clock.Now(), outcome, epoch)
 		reason := outcome.reason
-		if !applied {
+		if !applied && outcome.measured {
 			// CAPACITY-EPOCH: the episode this check arbitrated already ended,
-			// so the verdict booked nothing. Keep the event (the probe really
-			// ran) but mark it stale so the counters and a human reader do not
-			// book it as this round's verdict.
+			// so the measured verdict booked nothing. Keep the event (the probe
+			// really ran) but mark it stale so the counters and a human reader
+			// do not book it as this round's verdict. An unmeasured outcome
+			// never was a verdict: it stays in the Unmeasured bucket.
 			reason = "stale-" + reason
 		}
 		a.diagnostics.record(vaneDiagnosticRecord{

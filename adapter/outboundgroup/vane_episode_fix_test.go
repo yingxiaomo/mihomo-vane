@@ -194,6 +194,9 @@ func TestVaneCapacityVerdictStaysInItsEpisode(t *testing.T) {
 		flow.group.mu.Lock()
 		require.Empty(t, flow.group.targetEvidence, "no group evidence may be written for an aborted flow")
 		flow.group.mu.Unlock()
+		require.Eventually(t, func() bool {
+			return flow.group.VaneDiagnostics().Counters.CapacityStale == 1
+		}, time.Second, time.Millisecond, "the discarded measured verdict lands in CapacityStale")
 	})
 
 	t.Run("an aborted flow keeps the streak a paced verdict would drop", func(t *testing.T) {
