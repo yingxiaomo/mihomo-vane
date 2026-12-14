@@ -288,8 +288,11 @@ func TestVaneReprobeBudgetTotalCapAndCrossHourSettlement(t *testing.T) {
 	group, clock := newVaneReprobeGroup(t, alpha)
 	now := clock.Now()
 	group.racingRuntime.budget = vaneRacingBudget{startedAt: now, used: group.racing.budgetBytesHour - 1024*1024}
+	require.Empty(t, group.reserveReprobeBudgetBytes(1, vaneVerifyProbeBytes, now),
+		"a shared hourly pool tail shorter than the window funds nothing")
+	group.racingRuntime.budget = vaneRacingBudget{startedAt: now, used: group.racing.budgetBytesHour - vaneVerifyProbeBytes}
 	limits := group.reserveReprobeBudgetBytes(1, vaneVerifyProbeBytes, now)
-	require.Equal(t, []int64{1024 * 1024}, limits, "the shared hourly pool caps the reservation")
+	require.Equal(t, []int64{vaneVerifyProbeBytes}, limits, "the shared hourly pool caps the reservation")
 	group.settleReprobeBudget(limits[0], limits[0]*2)
 	require.Equal(t, group.racing.budgetBytesHour, group.racingRuntime.budget.used, "settlement clamps to the reservation")
 	require.Zero(t, group.racingRuntime.budget.reserved)
@@ -363,7 +366,11 @@ func TestVaneReprobeCloseCancelsBatch(t *testing.T) {
 	}
 	_, ok := vaneReprobeCapability(group, "alpha")
 	require.False(t, ok)
-	require.Equal(t, uint64(1), group.VaneDiagnostics().Counters.ReprobeCanceled)
+	// Close no longer waits for a probe that ignores cancellation: the
+	// abandoned goroutine files its canceled record asynchronously.
+	require.Eventually(t, func() bool {
+		return group.VaneDiagnostics().Counters.ReprobeCanceled == 1
+	}, 2*time.Second, time.Millisecond)
 }
 
 func TestVaneReprobeStaleGenerationDoesNotRecord(t *testing.T) {
