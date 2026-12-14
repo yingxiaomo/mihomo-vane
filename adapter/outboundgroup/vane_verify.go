@@ -60,12 +60,44 @@ type vaneLivenessState struct {
 	successes int
 }
 
-// vaneLivenessKey keys a verdict by node NAME + IDENTITY so a provider that
-// rebinds a display name to a different backend does not inherit the old
-// node's alive/dead verdict.
+// vaneLivenessKey keys a verdict by node NAME + IDENTITY + TARGET so a
+// provider that rebinds a display name to a different backend does not inherit
+// the old node's alive/dead verdict, and — #299 — so one target's verdict
+// cannot speak for another target on the same node.
+//
+// The target is part of the key because the verdict is a statement about the
+// node's path to ONE host:port (nodePathDead handshakes f.target/f.port), not
+// about the node. Without it, a host that happens to answer vouched for every
+// other host on the node for up to vaneLivenessTrustMax (2 min), and a host
+// that failed convicted all of them — the alive case hid a truly dead target,
+// the dead case charged a full switch (markPathDead → weakTrigger=false) and a
+// landing penalty for a target that was never checked. A non-443 check is
+// weaker still (dial only), so its "alive" must not be reused by a 443 flow
+// either. Coarsening the key to a target bucket instead would still merge
+// different hosts; the host:port pair is the unit that was actually verified.
 type vaneLivenessKey struct {
 	name     string
 	identity string
+	target   string
+	port     uint16
+}
+
+// vaneLivenessKeyLess is the deterministic tie-break for evicting entries that
+// share a timestamp: name, then identity, then target, then port. Every field
+// of the key participates, so two verdicts for the same node and identity but
+// different targets still have a stable order and the map's iteration order can
+// never decide which one is dropped.
+func vaneLivenessKeyLess(a, b vaneLivenessKey) bool {
+	if a.name != b.name {
+		return a.name < b.name
+	}
+	if a.identity != b.identity {
+		return a.identity < b.identity
+	}
+	if a.target != b.target {
+		return a.target < b.target
+	}
+	return a.port < b.port
 }
 
 // livenessVanePath dials the flow's own target through the node and finishes
@@ -140,10 +172,12 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if a.racing.liveness == nil || f.target == "" {
 		return true, false
 	}
-	// Key the verdict by node NAME + IDENTITY: a provider can rebind a display
-	// name to a different backend, and a stale verdict must not hide the new
-	// node's real liveness (nor wrongly excuse it).
-	cacheKey := vaneLivenessKey{name: f.candidate, identity: f.identity}
+	// Key the verdict by node NAME + IDENTITY + the flow's own TARGET: a
+	// provider can rebind a display name to a different backend, and a stale
+	// verdict must not hide the new node's real liveness (nor wrongly excuse
+	// it). The target is part of the key because the handshake below verifies
+	// the path to f.target:f.port, not the node in general (#299).
+	cacheKey := vaneLivenessKey{name: f.candidate, identity: f.identity, target: f.target, port: f.port}
 	a.racingRuntime.mu.Lock()
 	state, cached := a.racingRuntime.liveness[cacheKey]
 	a.racingRuntime.mu.Unlock()
@@ -157,13 +191,16 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 	defer cancel()
 	alive := proxy != nil && a.racing.liveness(ctx, proxy, f.target, f.port)
-	a.recordLiveness(f.candidate, f.identity, alive)
+	a.recordLiveness(f.candidate, f.identity, f.target, f.port, alive)
 	return !alive, true
 }
 
-func (a *Vane) recordLiveness(name, identity string, alive bool) {
+// recordLiveness stores one verdict for the (node, identity, target) it was
+// measured on. The target is carried explicitly rather than read back from a
+// flow so a caller can never store a verdict under a target it did not check.
+func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive bool) {
 	now := a.clock.Now()
-	key := vaneLivenessKey{name: name, identity: identity}
+	key := vaneLivenessKey{name: name, identity: identity, target: target, port: port}
 	a.racingRuntime.mu.Lock()
 	state := a.racingRuntime.liveness[key]
 	if alive {
@@ -202,8 +239,7 @@ func (a *Vane) recordLiveness(name, identity string, alive bool) {
 			first := true
 			for node, entry := range a.racingRuntime.liveness {
 				if first || entry.at.Before(oldestAt) ||
-					(entry.at.Equal(oldestAt) && (node.name < oldestKey.name ||
-						(node.name == oldestKey.name && node.identity < oldestKey.identity))) {
+					(entry.at.Equal(oldestAt) && vaneLivenessKeyLess(node, oldestKey)) {
 					oldestKey, oldestAt, first = node, entry.at, false
 				}
 			}

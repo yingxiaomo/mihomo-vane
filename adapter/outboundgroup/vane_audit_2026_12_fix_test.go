@@ -26,11 +26,11 @@ func TestVaneAudit202612LivenessKeyedByIdentity(t *testing.T) {
 	a := &Vane{clock: clock}
 	a.racingRuntime = newVaneRacingRuntime()
 
-	a.recordLiveness("node", "id-1", true)
-	a.recordLiveness("node", "id-2", false)
+	a.recordLiveness("node", "id-1", "a.example", 443, true)
+	a.recordLiveness("node", "id-2", "a.example", 443, false)
 
-	v1 := a.racingRuntime.liveness[vaneLivenessKey{name: "node", identity: "id-1"}]
-	v2 := a.racingRuntime.liveness[vaneLivenessKey{name: "node", identity: "id-2"}]
+	v1 := a.racingRuntime.liveness[vaneLivenessKey{name: "node", identity: "id-1", target: "a.example", port: 443}]
+	v2 := a.racingRuntime.liveness[vaneLivenessKey{name: "node", identity: "id-2", target: "a.example", port: 443}]
 	require.True(t, v1.ok)
 	require.False(t, v2.ok)
 	require.Equal(t, vaneLivenessTrustMin, v1.trust, "first success must trust 30s, not 60s")

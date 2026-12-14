@@ -68,11 +68,23 @@ const (
 	// reconnect cooldown while it never produces enough bytes to settle.
 	vaneValveEmptyWindows = 2
 	vaneValveThrottle     = 10 * time.Minute
-	// vaneValveMinWindowBytes is the smallest delivery that proves a landing
-	// is alive: 1 KiB per 5 s window (~1.6 kbps) is below any real media
-	// trickle and above stray control frames, so a window that delivered at
-	// least this much is a trickling flow, not an empty one.
+	// vaneValveMinWindowBytes is the smallest delivery that can prove a landing
+	// is alive. It is a sample-size sanity floor only: the trickle decision
+	// below is a RATE (vaneValveMinWindowBPS), because the window the conn
+	// settles is not always the nominal 5 s.
 	vaneValveMinWindowBytes = 1024
+	// vaneValveMinWindowBPS is the delivery rate that proves a landing is
+	// alive: the 1 KiB per 5 s window above expressed as a rate (~1638 bps,
+	// below any real media trickle and above stray control frames). It is a
+	// rate and not an absolute byte count because a slow flow accumulates its
+	// throughput segment across gaps up to vaneSegmentMaxAge (60 s), so the
+	// same 1 KiB could be delivered in 5 s or in 60 s. Judged by absolute
+	// bytes, 600 B every 30 s (160 bps) and 1 KiB/60 s (136 bps) both cleared
+	// the old 1 KiB floor — about 320 bps of trickle was excused as delivery,
+	// reset the valve streak, and (because trickle refreshes last-read) kept
+	// the flow out of long-stall as well. Judging by rate makes one delivery
+	// mean the same thing in a 5 s window and a 60 s window.
+	vaneValveMinWindowBPS = float64(vaneValveMinWindowBytes) * 8 / float64(vaneThroughputWindow/time.Second)
 	// P1 (background mis-close): the observed rate is the delivery rate
 	// (min(node, client)), so a client that throttles briefly (background
 	// tab) looks like a slow node. A low sample within this window of the
@@ -1864,11 +1876,28 @@ func (f *vaneFlow) policyAborted() bool {
 	return f.aborted
 }
 
-// noteEmptyWindow is §E's counter hook: the connection settled a 5-second
-// window that produced no qualified sample. Only the flow the switch was
-// made for counts. A qualified sample resets the streak in
+// noteEmptyWindow is §E's counter hook: the connection settled a window that
+// produced no qualified sample, and reports how long that window was. Only the
+// flow the switch was made for counts. A qualified sample resets the streak in
 // observe(); two consecutive empty windows fire the valve once.
-func (f *vaneFlow) noteEmptyWindow(windowBytes int64) {
+//
+// #299: the window's delivery is judged by RATE, not by an absolute byte
+// count. A window that missed the sample gate can still be far longer than the
+// nominal 5 s (the conn accumulates a slow flow's segment across gaps up to
+// vaneSegmentMaxAge), so 1 KiB delivered over 60 s is ~136 bps — a trickle that
+// must count as empty, not delivery. The old absolute 1 KiB floor excused
+// 600 B/30 s and 1 KiB/60 s, which reset the streak and — since a trickle
+// refreshes last-read — also kept long-stall from ever firing.
+//
+// The optional strengthening (also feeding the window to observe() as a low
+// sample) is deliberately NOT done here: the conn already reports qualified
+// windows through the normal window policy, an unqualified window would arrive
+// as a synthetic sample on the read path, bypassing the watchdog's per-tick
+// slot arbitration and sibling checks and possibly submitting a policy action
+// from inside a Read. The valve is the designated rescue for a landing that
+// produces no samples, and with the rate fix it now sees these windows
+// correctly: two of them re-run prepare with the flow's own pre-switch speed.
+func (f *vaneFlow) noteEmptyWindow(windowBytes int64, window time.Duration) {
 	if f == nil || !f.switchedTo {
 		return
 	}
@@ -1878,15 +1907,18 @@ func (f *vaneFlow) noteEmptyWindow(windowBytes int64) {
 		f.mu.Unlock()
 		return
 	}
-	// §E: an "empty" window that still delivered bytes is a trickling flow,
-	// not a dead landing. The conn only calls this hook when the window
-	// missed the 32 KiB sample gate, so before this every sub-gate trickle
-	// counted — a healthy low-rate landing was re-switched ~10 s after
-	// landing. Delivery at or above the trickle floor resets the streak;
-	// only a window that delivered (essentially) nothing counts toward the
-	// valve. A truly dead landing never produces a sample either, but it is
-	// caught by the stall path (liveness + silence), not by this counter.
-	if windowBytes >= vaneValveMinWindowBytes {
+	// §E: an "empty" window that still delivered bytes at a real rate is a
+	// trickling flow, not a dead landing. The conn only calls this hook when
+	// the window missed the 32 KiB sample gate, so before this every sub-gate
+	// trickle counted — a healthy low-rate landing was re-switched ~10 s after
+	// landing. Delivery at or above vaneValveMinWindowBPS resets the streak;
+	// anything slower (including a long window that carried a byte count over
+	// the old floor) counts toward the valve. A truly dead landing never
+	// produces a sample either, but it is caught by the stall path (liveness +
+	// silence), not by this counter.
+	seconds := window.Seconds()
+	if windowBytes >= vaneValveMinWindowBytes && seconds > 0 &&
+		float64(windowBytes)*8/seconds >= vaneValveMinWindowBPS {
 		f.valveEmptyWindows = 0
 		f.mu.Unlock()
 		return
