@@ -322,7 +322,7 @@ func (s *vaneTargetFailureState) feedLoss(sample float64, now time.Time) {
 		alpha := vaneLossAlphaBase / (1 + vaneLossAlphaDecay*float64(s.lossSamples))
 		s.lossEMA += alpha * (sample - s.lossEMA)
 	}
-	s.lossSamples++
+	s.lossSamples = vaneSaturatingAddInt64(s.lossSamples, 1)
 	s.lastObservedAt = now
 }
 
@@ -438,9 +438,9 @@ func (a *Vane) recordStall(flow *vaneFlow, observation vaneConnectionCloseObserv
 	a.mu.Lock()
 	state := a.targetFailures[failureKey]
 	state = a.seedStateFromLearning(flow, state)
-	state.attemptCount++
+	state.attemptCount = vaneSaturatingAddInt64(state.attemptCount, 1)
 	if stalled {
-		state.suspectedStallCount++
+		state.suspectedStallCount = vaneSaturatingAddInt64(state.suspectedStallCount, 1)
 	}
 	state.lastObservedAt = now
 	a.targetFailures[failureKey] = state

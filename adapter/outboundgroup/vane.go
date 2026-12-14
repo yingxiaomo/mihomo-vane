@@ -201,8 +201,38 @@ func (s *vaneNodeState) profileFresh(now time.Time, at time.Time) bool {
 // vaneLearningMaximumCounter instead of wrapping uint64 on the increment after
 // the ceiling. It is the live-path half of the same cap restore enforces.
 func vaneSaturatingAdd(current, delta uint64) uint64 {
-	if current >= vaneLearningMaximumCounter || delta >= vaneLearningMaximumCounter-current {
-		return vaneLearningMaximumCounter
+	return vaneSaturatingAddCapped(current, delta, vaneLearningMaximumCounter)
+}
+
+// vaneSaturatingAddCapped is vaneSaturatingAdd with an explicit ceiling, so a
+// durable counter with a different bound (the download total) shares one
+// implementation instead of repeating the comparison (#304).
+func vaneSaturatingAddCapped(current, delta, maximum uint64) uint64 {
+	if current >= maximum || delta >= maximum-current {
+		return maximum
+	}
+	return current + delta
+}
+
+// vaneSaturatingAddInt64 is the signed flavour for the target telemetry
+// counters (loss samples, attempts, suspected stalls), which restore rejects
+// above the same ceiling: a MaxInt64 row seeded into live state would wrap
+// negative on the next increment (#304).
+func vaneSaturatingAddInt64(current, delta int64) int64 {
+	maximum := int64(vaneLearningMaximumCounter)
+	if current >= maximum || delta >= maximum-current {
+		return maximum
+	}
+	return current + delta
+}
+
+// vaneSaturatingAddInt is the int flavour for the node switch-away debt and the
+// jitter sample count, which persist as int and are restored under the same
+// ceiling (#304).
+func vaneSaturatingAddInt(current, delta int) int {
+	maximum := int(vaneLearningMaximumCounter)
+	if current >= maximum || delta >= maximum-current {
+		return maximum
 	}
 	return current + delta
 }
@@ -2262,12 +2292,8 @@ func (a *Vane) recordCloseProfileIdentity(candidate, identity string, nodeEpoch 
 			state.totalsAt = now
 		}
 		if observation.TotalReadBytes > 0 {
-			observed := uint64(observation.TotalReadBytes)
-			if state.downloadTotal >= vaneLearningMaximumTotalBytes || observed >= vaneLearningMaximumTotalBytes-state.downloadTotal {
-				state.downloadTotal = vaneLearningMaximumTotalBytes
-			} else {
-				state.downloadTotal += observed
-			}
+			state.downloadTotal = vaneSaturatingAddCapped(state.downloadTotal,
+				uint64(observation.TotalReadBytes), vaneLearningMaximumTotalBytes)
 			state.totalsAt = now
 		}
 		a.learning.markDirtyLocked(now)

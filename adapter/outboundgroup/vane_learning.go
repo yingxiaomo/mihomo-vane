@@ -39,6 +39,15 @@ const (
 // 1e12 ceiling let a hand-edited weight outlive the 7-day profile window by
 // weeks — decaying 1e12 back to ~52 at the 6h half-life takes about 8.5 days
 // (#299). 1e6 keeps every legitimate layer and closes that window.
+//
+// KNOWN GAP (#304, recorded only): the LIVE decay weight has no ceiling of its
+// own — only restore rejects a persisted weight above this one. A node observed
+// at a sustained high rate could in principle push a legitimate weight past 1e6
+// and then have its own row dropped on the next start. At the current
+// observation cadence the slow layer needs tens of observations per second on
+// one node for hours to get there, so this is documented rather than enforced:
+// clamping the live weight would change the EMA instead of merely bounding
+// corrupt input.
 const vaneLearningMaximumWeight = 1e6
 
 // vaneLearningMaximum*Average bound the persisted mean (sum/weight) of each
@@ -181,6 +190,13 @@ type vanePersistedTarget struct {
 
 // vaneLearningTargetLimit mirrors the target-state cap.
 const vaneLearningTargetLimit = 1024
+
+// vaneTargetTrimScanLimit is the over-cap size at or below which a straight
+// scan beats sorting the whole map. After the restore truncation the steady
+// state is over=1, where one scan of ~1024 records is cheaper than the sort's
+// allocation plus ~10k comparisons; the sort path still handles a large
+// overshoot (a fresh payload restore) in one pass (#304).
+const vaneTargetTrimScanLimit = 8
 
 func vaneLearningTargetKey(transport vaneTransport, targetScope string, port uint16, candidate, identity string) string {
 	key := vaneTargetKey{transport: transport, targetScope: targetScope, port: port}
@@ -641,7 +657,14 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		if target.TargetScope == "" || len(target.TargetScope) > 4096 ||
 			target.Candidate == "" || len(target.Candidate) > 4096 ||
 			target.Identity == "" || len(target.Identity) > 4096 ||
-			target.LossSamples < 0 || target.AttemptCount < 0 || target.SuspectedStallCount < 0 ||
+			// The three telemetry counters share the durable-counter ceiling with
+			// the node counters: a MaxInt64 row would seed a live record that
+			// wraps negative on its next increment and distorts the stall ratio
+			// (#304). Out of domain counts as corruption: the whole row is
+			// dropped, the same way an out-of-domain mean is.
+			target.LossSamples < 0 || target.LossSamples > vaneLearningMaximumCounter ||
+			target.AttemptCount < 0 || target.AttemptCount > vaneLearningMaximumCounter ||
+			target.SuspectedStallCount < 0 || target.SuspectedStallCount > vaneLearningMaximumCounter ||
 			target.LossSamples == 0 && target.AttemptCount == 0 ||
 			math.IsNaN(target.LossEMA) || math.IsInf(target.LossEMA, 0) || target.LossEMA < 0 || target.LossEMA > 1 ||
 			target.LastObservedAt.IsZero() || target.LastObservedAt.After(now.Add(vaneLearningFutureSkew)) {
@@ -836,7 +859,11 @@ func restoreVaneJitter(persisted *vanePersistedJitter, now time.Time) (vaneJitte
 	mean, meanValid, meanInvalid := restoreVaneDualMetric(persisted.Mean, now, vaneLearningMaximumJitterValue)
 	deviation, deviationValid, deviationInvalid := restoreVaneDualMetric(persisted.Deviation, now, vaneLearningMaximumJitterValue)
 	tracker := vaneJitterTracker{mean: mean, deviation: deviation, samples: persisted.Samples}
-	if persisted.Samples < 0 {
+	// Same ceiling as every other durable sample counter (#304): a MaxInt
+	// sample count would wrap negative on the next live observation and kill
+	// the jitter estimate. Above the cap the whole layer is invalid, matching
+	// the out-of-domain counter rule used by the node counters.
+	if persisted.Samples < 0 || persisted.Samples > vaneLearningMaximumCounter {
 		return vaneJitterTracker{}, false, true
 	}
 	if persisted.Samples == 0 {
@@ -931,20 +958,26 @@ func (s *vaneLearningState) pushTargetLocked(target vanePersistedTarget, now tim
 	s.markDirtyLocked(now.UTC())
 }
 
-// trimTargetsLocked deletes the oldest count target records in ONE pass:
-// collect every key, sort once (lastObservedAt ascending, key text breaking
-// ties) and delete the first count. The previous loop rescanned the whole map
-// once per evicted record, which is O(n²): the first push over a 7k-record
-// restore held both a.mu and learning.mu for seconds (#299).
+// trimTargetsLocked deletes the oldest count target records. A small overshoot
+// takes the scan path (one map walk per evicted record, no allocation); a large
+// one collects every key, sorts once (lastObservedAt ascending, key text
+// breaking ties) and deletes the first count. The previous loop rescanned the
+// whole map once per evicted record, which is O(n²): the first push over a
+// 7k-record restore held both a.mu and learning.mu for seconds (#299).
 //
 // The comparator invocation count is returned only so tests can pin that the
-// trim stays a single sort instead of degrading back to the rescan loop.
+// trim stays a single sort instead of degrading back to the rescan loop; the
+// scan path returns zero because it never compares through a sort.
 func (s *vaneLearningState) trimTargetsLocked(count int) int {
 	if count <= 0 {
 		return 0
 	}
 	if count > len(s.targets) {
 		count = len(s.targets)
+	}
+	if count <= vaneTargetTrimScanLimit {
+		s.trimTargetsScanLocked(count)
+		return 0
 	}
 	candidates := make([]vaneTruncateCandidate, 0, len(s.targets))
 	for key, target := range s.targets {
@@ -962,6 +995,27 @@ func (s *vaneLearningState) trimTargetsLocked(count int) int {
 		delete(s.targets, candidates[index].key)
 	}
 	return comparisons
+}
+
+// trimTargetsScanLocked evicts count records with one map walk each, picking
+// the oldest key (key text breaking ties) exactly like the sort path orders
+// them. Only used for a small overshoot, where count*n stays far below the
+// sort's cost (#304).
+func (s *vaneLearningState) trimTargetsScanLocked(count int) {
+	for ; count > 0; count-- {
+		var oldestKey string
+		var oldestAt time.Time
+		for key, target := range s.targets {
+			if oldestKey == "" || target.LastObservedAt.Before(oldestAt) ||
+				(target.LastObservedAt.Equal(oldestAt) && key < oldestKey) {
+				oldestKey, oldestAt = key, target.LastObservedAt
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(s.targets, oldestKey)
+	}
 }
 
 // seedTarget returns the persisted telemetry for one pair so a live record

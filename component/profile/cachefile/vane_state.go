@@ -221,14 +221,12 @@ func pruneVaneStateBuckets(data, meta *bbolt.Bucket, protectedKey []byte) error 
 	// two buckets keyed alike, so a store at the retention limit now costs two
 	// key walks instead of unmarshalling every 2 MB payload inside the write
 	// transaction.
-	dataCount, metaCount := 0, 0
-	if data != nil {
-		dataCount = data.Stats().KeyN
-	}
-	if meta != nil {
-		metaCount = meta.Stats().KeyN
-	}
-	entriesByKey := make(map[string]vaneStateEntry, dataCount+metaCount)
+	//
+	// The map is sized for the retention limit, not for the buckets: Stats()
+	// walks both page trees only to produce a capacity hint, which is two extra
+	// full traversals on every save (#304). A legacy bucket above the limit just
+	// grows the map.
+	entriesByKey := make(map[string]vaneStateEntry, vaneStateEntryLimit)
 	if meta != nil {
 		cursor := meta.Cursor()
 		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {

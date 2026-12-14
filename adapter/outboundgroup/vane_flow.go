@@ -2253,7 +2253,11 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 	// once. A penalty (slow landing, slow settle) cools the node without
 	// adding debt, or the same failure would be counted three times.
 	if switched {
-		state.switchAway++
+		// SATURATE: restore caps the debt at vaneLearningMaximumCounter, so the
+		// live increment must stop there too — cap+1 would be persisted and the
+		// next restore would drop the node's whole counter group as corrupt
+		// (#304).
+		state.switchAway = vaneSaturatingAddInt(state.switchAway, 1)
 	}
 	base := until.Sub(a.clock.Now())
 	if base > 0 && switched {

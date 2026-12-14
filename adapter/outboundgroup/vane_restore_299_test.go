@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	C "github.com/metacubex/mihomo/constant"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -299,4 +301,164 @@ func TestVaneDimensionAverageCapsMatchLiveDomains(t *testing.T) {
 	require.InDelta(t, math.Log(60000), vaneLearningMaximumResponseAverage, 1e-12)
 	require.InDelta(t, math.Log(1e9), vaneLearningMaximumThroughputAverage, 1e-12)
 	require.InDelta(t, 20.723265836946411, math.Log(1e9), 1e-9)
+}
+
+// #14 (review 304): the target table's three counters share the durable-counter
+// ceiling. A MaxInt64 row must be counted invalid and never seeded into live
+// state — there the next increment would wrap negative and distort stallRate.
+func TestVaneRestoreRejectsTargetCountersAboveCeiling(t *testing.T) {
+	clock := newVaneConnTestClock()
+	now := clock.Now().UTC()
+	target := func(scope string) vanePersistedTarget {
+		return vanePersistedTarget{
+			Transport: "tcp", TargetScope: scope, Port: 443,
+			Candidate: "alpha", Identity: "test:alpha",
+			LossEMA: 0.01, LossSamples: 1, AttemptCount: 1, LastObservedAt: now,
+		}
+	}
+	keyOf := func(scope string) string {
+		return vaneLearningTargetKey(vaneTransportTCP, scope, 443, "alpha", "test:alpha")
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*vanePersistedTarget)
+	}{
+		{"lossSamples", func(target *vanePersistedTarget) { target.LossSamples = math.MaxInt64 }},
+		{"attemptCount", func(target *vanePersistedTarget) { target.AttemptCount = math.MaxInt64 }},
+		{"suspectedStallCount", func(target *vanePersistedTarget) { target.SuspectedStallCount = math.MaxInt64 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad, good := target("bad.example"), target("good.example")
+			tc.mutate(&bad)
+			payload, err := json.Marshal(vaneLearningSnapshot{
+				SchemaVersion: VaneLearningSchemaVersion, Group: "vane-test", UpdatedAt: now,
+				Targets: []vanePersistedTarget{bad, good},
+			})
+			require.NoError(t, err)
+
+			restored := newVaneLearningState("vane-test", clock, nil, time.Hour, 64)
+			require.Error(t, restored.restore(payload), "a MaxInt64 target counter is corruption")
+			require.NotContains(t, restored.targets, keyOf("bad.example"),
+				"an out-of-domain counter drops the whole target row")
+			_, seeded := restored.seedTarget(vaneTransportTCP, "bad.example", 443, "alpha", "test:alpha")
+			require.False(t, seeded, "a MaxInt64 row must never seed live target state")
+			seed, seeded := restored.seedTarget(vaneTransportTCP, "good.example", 443, "alpha", "test:alpha")
+			require.True(t, seeded, "one corrupt row must not drop its neighbours")
+			require.Equal(t, int64(1), seed.AttemptCount)
+		})
+	}
+
+	// The cap bounds, it does not ban: a counter exactly at the ceiling is
+	// legitimate and still seeds.
+	atCap := target("cap.example")
+	atCap.LossSamples, atCap.AttemptCount, atCap.SuspectedStallCount = vaneLearningMaximumCounter, vaneLearningMaximumCounter, vaneLearningMaximumCounter
+	payload, err := json.Marshal(vaneLearningSnapshot{
+		SchemaVersion: VaneLearningSchemaVersion, Group: "vane-test", UpdatedAt: now,
+		Targets: []vanePersistedTarget{atCap},
+	})
+	require.NoError(t, err)
+	restored := newVaneLearningState("vane-test", clock, nil, time.Hour, 64)
+	require.NoError(t, restored.restore(payload))
+	seed, seeded := restored.seedTarget(vaneTransportTCP, "cap.example", 443, "alpha", "test:alpha")
+	require.True(t, seeded)
+	require.Equal(t, int64(vaneLearningMaximumCounter), seed.AttemptCount)
+}
+
+// #14 (review 304): a jitter sample count above the ceiling invalidates the
+// whole layer; a MaxInt value would wrap negative on the next observation.
+func TestVaneRestoreRejectsJitterSamplesAboveCeiling(t *testing.T) {
+	now := time.Now().UTC()
+	layer := vanePersistedDecayLayer{Weight: 1, Sum: 100, UpdatedAt: now, Valid: true}
+	dual := vanePersistedDualMetric{Fast: layer, Slow: layer}
+
+	over := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounter + 1}
+	tracker, valid, invalid := restoreVaneJitter(over, now)
+	require.False(t, valid)
+	require.True(t, invalid, "samples above the ceiling are corruption")
+	require.Zero(t, tracker.samples, "the whole layer is dropped, not clamped")
+
+	negative := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: -1}
+	_, valid, invalid = restoreVaneJitter(negative, now)
+	require.False(t, valid)
+	require.True(t, invalid, "a negative sample count stays corruption")
+
+	atCap := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounter}
+	tracker, valid, invalid = restoreVaneJitter(atCap, now)
+	require.True(t, valid, "the cap bounds, it does not ban")
+	require.False(t, invalid)
+	require.Equal(t, vaneLearningMaximumCounter, tracker.samples)
+}
+
+// #14 (review 304): every live increment of a durable counter saturates at
+// vaneLearningMaximumCounter, so the live path can never write a row the next
+// restore rejects (or a negative value after wraparound).
+func TestVaneLiveCountersSaturate(t *testing.T) {
+	clock := newVaneConnTestClock()
+	now := clock.Now()
+
+	t.Run("loss samples", func(t *testing.T) {
+		state := vaneTargetFailureState{lossSamples: vaneLearningMaximumCounter}
+		state.feedLoss(0.5, now)
+		require.Equal(t, int64(vaneLearningMaximumCounter), state.lossSamples)
+	})
+
+	t.Run("stall counters", func(t *testing.T) {
+		group, _, _, beta, _ := newVaneRacingEvidenceGroup(t)
+		request := newVaneStep3RaceRequest(t, group)
+		member := seedVaneCandidateEvidence(t, group, beta, 8_000_000)
+		seedVaneFailureState(t, group, request, member, func(state *vaneTargetFailureState) {
+			state.attemptCount = vaneLearningMaximumCounter
+			state.suspectedStallCount = vaneLearningMaximumCounter
+		})
+		flow := newVaneFlow(group, beta.Name(), &C.Metadata{Host: "rr.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+		require.NotNil(t, flow)
+		flow.identity, flow.nodeEpoch = member.identity, member.epoch
+		group.recordStall(flow, vaneConnectionCloseObservation{
+			WrotePayload: true, ResponseRecorded: true,
+			ResponseBytes: 4096, TotalReadBytes: 4096, ResponseAt: now.Add(-time.Minute),
+		}, now)
+
+		group.mu.Lock()
+		state := group.targetFailures[vaneTargetFailureKey{target: request.targetKey, member: member}]
+		group.mu.Unlock()
+		require.Equal(t, int64(vaneLearningMaximumCounter), state.attemptCount)
+		require.Equal(t, int64(vaneLearningMaximumCounter), state.suspectedStallCount,
+			"a matched stall signature must not wrap the counter")
+	})
+
+	t.Run("switch away debt", func(t *testing.T) {
+		group, _, alpha, _, _ := newVaneRacingEvidenceGroup(t)
+		group.mu.Lock()
+		group.ensureProxyNodeLocked(alpha, clock.Now())
+		group.nodes[alpha.Name()].switchAway = vaneLearningMaximumCounter
+		group.coolNodeLocked(alpha.Name(), clock.Now().Add(vaneSwitchAwayCooldown), true)
+		debt := group.nodes[alpha.Name()].switchAway
+		group.mu.Unlock()
+		require.Equal(t, vaneLearningMaximumCounter, debt,
+			"cap+1 would be persisted and then rejected by the next restore")
+	})
+
+	t.Run("jitter samples", func(t *testing.T) {
+		tracker := vaneJitterTracker{samples: vaneLearningMaximumCounter}
+		tracker.observeLatency(now, 10)
+		require.Equal(t, vaneLearningMaximumCounter, tracker.samples)
+	})
+
+	t.Run("helper boundaries", func(t *testing.T) {
+		require.Equal(t, uint64(vaneLearningMaximumCounter), vaneSaturatingAdd(vaneLearningMaximumCounter, 1))
+		require.Equal(t, uint64(vaneLearningMaximumCounter), vaneSaturatingAdd(vaneLearningMaximumCounter-1, 2))
+		require.Equal(t, uint64(vaneLearningMaximumCounter), vaneSaturatingAdd(0, vaneLearningMaximumCounter+1))
+		require.Equal(t, uint64(7), vaneSaturatingAdd(6, 1))
+
+		require.Equal(t, uint64(vaneLearningMaximumTotalBytes),
+			vaneSaturatingAddCapped(vaneLearningMaximumTotalBytes-1, 2, vaneLearningMaximumTotalBytes))
+		require.Equal(t, uint64(4096), vaneSaturatingAddCapped(2048, 2048, vaneLearningMaximumTotalBytes))
+
+		require.Equal(t, int64(vaneLearningMaximumCounter), vaneSaturatingAddInt64(vaneLearningMaximumCounter, 1))
+		require.Equal(t, int64(vaneLearningMaximumCounter), vaneSaturatingAddInt64(vaneLearningMaximumCounter-1, 2))
+		require.Equal(t, int(vaneLearningMaximumCounter), vaneSaturatingAddInt(vaneLearningMaximumCounter, 1))
+		require.Equal(t, int(vaneLearningMaximumCounter), vaneSaturatingAddInt(vaneLearningMaximumCounter-1, 2))
+	})
 }
