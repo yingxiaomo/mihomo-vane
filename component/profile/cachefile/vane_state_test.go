@@ -2,6 +2,7 @@ package cachefile
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -273,4 +274,106 @@ func TestVaneStateOversizedGateFollowsWriterSchema(t *testing.T) {
 	_, _, err = cache.GetVaneStateWithToken("writer-schema", 2)
 	require.ErrorIs(t, err, ErrVaneStateIncompatibleSchema,
 		"a row above the writer's schema is protected from downgrade")
+}
+
+// #18: an under-limit retention pass must not decode a single data payload.
+// The values here are deliberately undecodable, so any parse shows up in the
+// counter instead of being silently ignored.
+func TestVaneStatePruneSkipsPayloadDecodeUnderLimit(t *testing.T) {
+	db, err := bbolt.Open(t.TempDir()+"/cache.db", 0o600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
+		data, createErr := tx.CreateBucketIfNotExists(bucketVaneState)
+		if createErr != nil {
+			return createErr
+		}
+		meta, createErr := tx.CreateBucketIfNotExists(bucketVaneStateMeta)
+		if createErr != nil {
+			return createErr
+		}
+		for i := 0; i < vaneStateEntryLimit; i++ {
+			key := []byte(fmt.Sprintf("vane-state-v1:%03d", i))
+			if putErr := data.Put(key, []byte("{not json")); putErr != nil {
+				return putErr
+			}
+			lease, encodeErr := encodeVaneStateLease(bytes.Repeat([]byte{byte(i + 1)}, vaneStateTokenSize), time.Unix(int64(i), 0))
+			if encodeErr != nil {
+				return encodeErr
+			}
+			if putErr := meta.Put(key, lease); putErr != nil {
+				return putErr
+			}
+		}
+		return nil
+	}))
+
+	var decodes int
+	previous := vaneStateJSONUnmarshal
+	vaneStateJSONUnmarshal = func(value []byte, target any) error {
+		decodes++
+		return json.Unmarshal(value, target)
+	}
+	t.Cleanup(func() { vaneStateJSONUnmarshal = previous })
+
+	require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
+		return pruneVaneStateBuckets(tx.Bucket(bucketVaneState), tx.Bucket(bucketVaneStateMeta), []byte("protected"))
+	}))
+	require.Zero(t, decodes, "an under-limit retention pass must not decode any payload")
+}
+
+// #18: over the limit the eviction order comes from the meta lease stamp, not
+// from the data payload. The data stamps below run in reverse, so a prune that
+// still parsed them would keep exactly the wrong rows.
+func TestVaneStatePruneEvictsOldestMetaStamp(t *testing.T) {
+	db, err := bbolt.Open(t.TempDir()+"/cache.db", 0o600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	const extra = 3
+	require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
+		data, createErr := tx.CreateBucketIfNotExists(bucketVaneState)
+		if createErr != nil {
+			return createErr
+		}
+		meta, createErr := tx.CreateBucketIfNotExists(bucketVaneStateMeta)
+		if createErr != nil {
+			return createErr
+		}
+		for i := 0; i < vaneStateEntryLimit+extra; i++ {
+			key := []byte(fmt.Sprintf("vane-state-v1:%03d", i))
+			dataStamp := base.Add(time.Duration(vaneStateEntryLimit+extra-i) * time.Hour)
+			payload := []byte(fmt.Sprintf(`{"updatedAt":%q}`, dataStamp.Format(time.RFC3339Nano)))
+			if putErr := data.Put(key, payload); putErr != nil {
+				return putErr
+			}
+			lease, encodeErr := encodeVaneStateLease(bytes.Repeat([]byte{byte(i + 1)}, vaneStateTokenSize), base.Add(time.Duration(i)*time.Minute))
+			if encodeErr != nil {
+				return encodeErr
+			}
+			if putErr := meta.Put(key, lease); putErr != nil {
+				return putErr
+			}
+		}
+		// A pre-meta row: raw 16-byte token, zero stamp, so it must go first.
+		return meta.Put([]byte("vane-state-v1:legacy"), bytes.Repeat([]byte{0x7f}, vaneStateTokenSize))
+	}))
+
+	cache := &CacheFile{DB: db}
+	require.NoError(t, cache.SetVaneState("vane-state-v1:protected", []byte(`{"updatedAt":"2026-11-14T00:00:00Z"}`)))
+
+	require.NoError(t, db.View(func(tx *bbolt.Tx) error {
+		data := tx.Bucket(bucketVaneState)
+		meta := tx.Bucket(bucketVaneStateMeta)
+		require.Equal(t, vaneStateEntryLimit, data.Stats().KeyN)
+		require.Nil(t, data.Get([]byte("vane-state-v1:legacy")))
+		require.Nil(t, meta.Get([]byte("vane-state-v1:legacy")))
+		for _, gone := range []string{"vane-state-v1:000", "vane-state-v1:001", "vane-state-v1:002", "vane-state-v1:003"} {
+			require.Nil(t, data.Get([]byte(gone)), "the oldest meta stamp must be evicted")
+			require.Nil(t, meta.Get([]byte(gone)))
+		}
+		require.NotNil(t, data.Get([]byte("vane-state-v1:004")), "the next-oldest entry survives")
+		require.NotNil(t, data.Get([]byte("vane-state-v1:protected")))
+		return nil
+	}))
 }

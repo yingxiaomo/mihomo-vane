@@ -125,14 +125,23 @@ const vaneProfileAgeReset = 7 * 24 * time.Hour
 const vaneCumulDecayTauSeconds = 7 * 24 * 3600
 
 // vaneFutureStampTolerance absorbs small clock skew. A stamp further in the
-// future than this is treated as corrupt and the record is dropped; one inside
-// the window is kept, and the decay layer treats any interval to it as ZERO
-// (it is deliberately NOT re-stamped backwards — a rollback must not move the
-// decay origin, see TestVaneMetricsDecayAndValidity/MET-03), so the layer stays
-// at full weight until the wall clock catches up. It is deliberately not
-// applied by profileFresh or the restore paths: there a future stamp only makes
-// a dimension read as missing until the clock recovers, which loses no data.
+// future than this is corrupt and the record is dropped; one inside the window
+// is kept and booked as a ZERO elapsed interval. Every consumer must do the
+// same: the decay layer never moves its origin backwards (see
+// TestVaneMetricsDecayAndValidity/MET-03), and the profile/cumul restore and
+// live paths keep the value with a zero interval instead of dropping it. The
+// old zero-tolerance rule on those paths was wrong: a one-second rollback made
+// a field read as missing, restore skipped it, and the next persist wrote the
+// zero value back — silently losing a full 7-day window (#299).
 const vaneFutureStampTolerance = 5 * time.Minute
+
+// vaneFreshness reports whether a profile/cumul stamp is usable evidence at
+// now: present, no further in the future than the clock-skew tolerance, and no
+// older than the profile window. The live paths and the restore paths must use
+// this one predicate — they disagreed before #299.
+func vaneFreshness(at, now time.Time) bool {
+	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) < vaneProfileAgeReset
+}
 
 func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 	// AGE-RESET: counters stamped a full window ago are expired evidence,
@@ -144,14 +153,14 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 		s.successCount, s.failureCount = 0, 0
 	}
 	if success {
-		s.successCount++
+		s.successCount = vaneSaturatingAdd(s.successCount, 1)
 		// SWITCH-SCORE: a node that serves pays its debt back one step at a
 		// time, so a single bad minute does not label it forever.
 		if s.switchAway > 0 {
 			s.switchAway--
 		}
 	} else {
-		s.failureCount++
+		s.failureCount = vaneSaturatingAdd(s.failureCount, 1)
 	}
 	s.countersAt = now
 }
@@ -183,9 +192,19 @@ func (s *vaneNodeState) recordMaxRate(now time.Time, bitsPerSecond float64) {
 }
 
 func (s *vaneNodeState) profileFresh(now time.Time, at time.Time) bool {
-	// A timestamp from the future is not evidence of freshness: a clock jump
-	// must not pin a counter that would otherwise have expired.
-	return !at.IsZero() && !at.After(now) && now.Sub(at) < vaneProfileAgeReset
+	// A stamp slightly in the future is skew, not a reason to drop the field:
+	// see vaneFutureStampTolerance (#299).
+	return vaneFreshness(at, now)
+}
+
+// vaneSaturatingAdd keeps a durable counter at or below
+// vaneLearningMaximumCounter instead of wrapping uint64 on the increment after
+// the ceiling. It is the live-path half of the same cap restore enforces.
+func vaneSaturatingAdd(current, delta uint64) uint64 {
+	if current >= vaneLearningMaximumCounter || delta >= vaneLearningMaximumCounter-current {
+		return vaneLearningMaximumCounter
+	}
+	return current + delta
 }
 
 // cumulLossRate is the node's decayed TCP retransmission ratio. ok is false
@@ -2169,8 +2188,8 @@ func (a *Vane) recordCumulativeLossIdentity(candidate, identity string, nodeEpoc
 				state.cumulRetrans = uint64(math.Round(float64(state.cumulRetrans) * decay))
 			}
 		}
-		state.cumulSent += observation.SegsOut
-		state.cumulRetrans += observation.RetransSegs
+		state.cumulSent = vaneSaturatingAdd(state.cumulSent, observation.SegsOut)
+		state.cumulRetrans = vaneSaturatingAdd(state.cumulRetrans, observation.RetransSegs)
 		state.cumulAt = now
 		a.learning.markDirtyLocked(now)
 	}
@@ -2210,7 +2229,7 @@ func (a *Vane) recordLatencyIdentity(candidate, identity string, nodeEpoch uint6
 		} else {
 			state.latencyMs = 0.2*millis + 0.8*state.latencyMs
 		}
-		state.latencySamples++
+		state.latencySamples = vaneSaturatingAdd(state.latencySamples, 1)
 		state.latencyAt = now
 		a.learning.markDirtyLocked(now)
 	}
@@ -2239,11 +2258,16 @@ func (a *Vane) recordCloseProfileIdentity(candidate, identity string, nodeEpoch 
 		}
 		if observation.Age >= time.Second {
 			state.totalDuration += observation.Age
-			state.durationCount++
+			state.durationCount = vaneSaturatingAdd(state.durationCount, 1)
 			state.totalsAt = now
 		}
 		if observation.TotalReadBytes > 0 {
-			state.downloadTotal += uint64(observation.TotalReadBytes)
+			observed := uint64(observation.TotalReadBytes)
+			if state.downloadTotal >= vaneLearningMaximumTotalBytes || observed >= vaneLearningMaximumTotalBytes-state.downloadTotal {
+				state.downloadTotal = vaneLearningMaximumTotalBytes
+			} else {
+				state.downloadTotal += observed
+			}
 			state.totalsAt = now
 		}
 		a.learning.markDirtyLocked(now)

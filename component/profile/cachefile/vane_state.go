@@ -12,6 +12,11 @@ import (
 	"github.com/metacubex/bbolt"
 )
 
+// vaneStateJSONUnmarshal is the single decode indirection in this file. Tests
+// swap it to count decode calls and pin that the retention pass never parses a
+// data-bucket payload just to read its timestamp (#299).
+var vaneStateJSONUnmarshal = json.Unmarshal
+
 var (
 	ErrCacheUnavailable            = errors.New("cache database unavailable")
 	ErrVaneStateConflict           = errors.New("vane state changed since load")
@@ -33,7 +38,7 @@ func vaneOversizedStateError(value []byte, supportedSchema int) error {
 	var header struct {
 		SchemaVersion int `json:"schemaVersion"`
 	}
-	if err := json.Unmarshal(value, &header); err != nil {
+	if err := vaneStateJSONUnmarshal(value, &header); err != nil {
 		// Malformed legacy rows remain recoverable; only a valid declaration of a
 		// newer schema is protected from downgrade.
 		return fmt.Errorf("%w: exceeds %d bytes", ErrVaneStatePayloadTooLarge, vaneStatePayloadLimit)
@@ -47,10 +52,6 @@ func vaneOversizedStateError(value []byte, supportedSchema int) error {
 type vaneStateEntry struct {
 	key       []byte
 	updatedAt time.Time
-}
-
-type vaneStateTimestamp struct {
-	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 type vaneStateLeaseMeta struct {
@@ -67,7 +68,7 @@ func decodeVaneStateLease(value []byte) (token []byte, updatedAt time.Time, ok b
 		return append([]byte(nil), value...), time.Time{}, true
 	}
 	var meta vaneStateLeaseMeta
-	if err := json.Unmarshal(value, &meta); err != nil || len(meta.Token) != vaneStateTokenSize {
+	if err := vaneStateJSONUnmarshal(value, &meta); err != nil || len(meta.Token) != vaneStateTokenSize {
 		return nil, time.Time{}, false
 	}
 	return append([]byte(nil), meta.Token...), meta.UpdatedAt, true
@@ -215,32 +216,57 @@ func (c *CacheFile) setVaneState(key string, expectedToken []byte, compare bool,
 }
 
 func pruneVaneStateBuckets(data, meta *bbolt.Bucket, protectedKey []byte) error {
-	entriesByKey := make(map[string]vaneStateEntry)
+	// Key-only first pass: build the union of both buckets without decoding a
+	// single value, and return as soon as it fits (#299). Save and Get keep the
+	// two buckets keyed alike, so a store at the retention limit now costs two
+	// key walks instead of unmarshalling every 2 MB payload inside the write
+	// transaction.
+	dataCount, metaCount := 0, 0
 	if data != nil {
-		cursor := data.Cursor()
-		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
-			stamp := vaneStateTimestamp{}
-			_ = json.Unmarshal(value, &stamp)
-			copied := append([]byte(nil), key...)
-			entriesByKey[string(copied)] = vaneStateEntry{key: copied, updatedAt: stamp.UpdatedAt}
-		}
+		dataCount = data.Stats().KeyN
 	}
 	if meta != nil {
+		metaCount = meta.Stats().KeyN
+	}
+	entriesByKey := make(map[string]vaneStateEntry, dataCount+metaCount)
+	if meta != nil {
 		cursor := meta.Cursor()
-		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
 			copied := append([]byte(nil), key...)
-			entry := entriesByKey[string(key)]
-			if entry.key == nil {
-				entry.key = copied
+			entriesByKey[string(copied)] = vaneStateEntry{key: copied}
+		}
+	}
+	if data != nil {
+		cursor := data.Cursor()
+		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+			copied := append([]byte(nil), key...)
+			if _, exists := entriesByKey[string(copied)]; !exists {
+				entriesByKey[string(copied)] = vaneStateEntry{key: copied}
 			}
-			if _, leaseUpdatedAt, ok := decodeVaneStateLease(value); ok && leaseUpdatedAt.After(entry.updatedAt) {
-				entry.updatedAt = leaseUpdatedAt
-			}
-			entriesByKey[string(copied)] = entry
 		}
 	}
 	if len(entriesByKey) <= vaneStateEntryLimit {
 		return nil
+	}
+	// Over the limit: now read the lease stamps from the meta bucket. Save and
+	// Get write that stamp on every access, and it is always at least as new as
+	// the copy the data payload used to repeat, so parsing the payload was pure
+	// overhead (#299). A key with no meta row (a pre-meta legacy row) keeps a
+	// zero stamp and is evicted first — the right retention preference for
+	// state nothing owns.
+	if meta != nil {
+		cursor := meta.Cursor()
+		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+			name := string(key)
+			entry, ok := entriesByKey[name]
+			if !ok {
+				continue
+			}
+			if _, leaseUpdatedAt, valid := decodeVaneStateLease(value); valid {
+				entry.updatedAt = leaseUpdatedAt
+			}
+			entriesByKey[name] = entry
+		}
 	}
 	entries := make([]vaneStateEntry, 0, len(entriesByKey))
 	for _, entry := range entriesByKey {

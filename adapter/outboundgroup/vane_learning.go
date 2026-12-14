@@ -22,11 +22,42 @@ const (
 	vaneLearningRegistryLimit      = 256
 	vaneLearningPersistInterval    = 30 * time.Second
 	vaneLearningFutureSkew         = 5 * time.Minute
-	vaneLearningMaximumWeight      = 1e12
-	vaneLearningMaximumAverage     = 40.0
 	vaneLearningMaximumJitterValue = 1e12 // raw milliseconds and squared milliseconds, not logs
 	vaneLearningPayloadLimit       = 2 * 1024 * 1024
+	// vaneLearningMaximumCounter bounds every durable sample counter
+	// (success/failure, latency samples, duration count, cumulative segments).
+	// Even one sample per millisecond for the whole 7-day profile window stays
+	// under 1e9, so 1<<40 leaves four orders of magnitude of headroom while
+	// keeping every counter far away from uint64 wraparound (#299).
+	vaneLearningMaximumCounter = 1 << 40
 )
+
+// vaneLearningMaximumWeight bounds a restored decay layer's weight. Weight is
+// the accumulated quality of the evidence behind the mean: at the normal
+// observation cadence the slow layer (6h half-life) settles around 52, and even
+// a sample every few seconds for a week only reaches the low thousands. The old
+// 1e12 ceiling let a hand-edited weight outlive the 7-day profile window by
+// weeks — decaying 1e12 back to ~52 at the 6h half-life takes about 8.5 days
+// (#299). 1e6 keeps every legitimate layer and closes that window.
+const vaneLearningMaximumWeight = 1e6
+
+// vaneLearningMaximum*Average bound the persisted mean (sum/weight) of each
+// dual-EMA dimension. Those dimensions persist log-space values that the live
+// observer clamps to a domain, so a mean above the top of the domain can only
+// come from a hand-edited or corrupted row — and a forged mean is scored at
+// full confidence forever (#299). Restore drops the layer instead of clamping
+// it: sum and weight are one evidence pair, so clamping the mean while keeping
+// the forged weight would still hold the dimension at the ceiling.
+var (
+	vaneLearningMaximumFailureAverage    = 1.0             // failure is a 0..1 probability, not a log
+	vaneLearningMaximumConnectAverage    = math.Log(30000) // vaneLogClamp(ms, 1, 30_000)
+	vaneLearningMaximumResponseAverage   = math.Log(60000) // vaneLogClamp(ms, 1, 60_000)
+	vaneLearningMaximumThroughputAverage = math.Log(1e9)   // vaneLogClamp(bps, 8_192, 1e9)
+)
+
+// vaneLearningAverageSlack absorbs float rounding when a legitimate layer's
+// weighted mean lands a few ulps above the top of its domain.
+const vaneLearningAverageSlack = 1e-9
 
 // Sanity ceilings for restored scalars: a corrupted or hand-edited state file
 // must not pin a node as "best" with an absurd finite value (#257).
@@ -601,7 +632,6 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		s.nodeEpochs[key] = restored.epoch
 	}
 
-	s.restoredNodes = len(s.nodes)
 	// Round6 item 3: restore the telemetry targets. Bad entries count and
 	// skip — one corrupted record must not fail the whole snapshot. Only
 	// telemetry fields exist on the persisted struct, so nothing selection-
@@ -635,6 +665,12 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		}
 		s.targets[key] = target
 	}
+	// Bounded restore (#299): the payload is editor/attacker controlled, so the
+	// same caps the snapshot path applies must run here too. Without this a
+	// 2 MB row can park tens of thousands of nodes/targets in memory and turn
+	// the first over-cap pushTarget into a long O(n²) trim under a.mu and
+	// learning.mu.
+	s.truncateRestoredLocked()
 	// The durable revision is diagnostic metadata, not a cross-process CAS
 	// sequence. A fresh writer lease starts its own bounded local sequence.
 	s.revision = 0
@@ -654,20 +690,32 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 	state := &vaneNodeState{
 		name: node.Name, identity: node.Identity, tcp: tcp, udp: udp, lastObservedAt: node.LastSeen,
 	}
+	cumulInvalid := false
 	// E: the cumulative loss pair is only restored while fresh; stale counters
 	// are dropped entirely so a past lossy phase cannot label the node forever.
-	if !node.CumulObservedAt.IsZero() && !node.CumulObservedAt.After(now) &&
-		now.Sub(node.CumulObservedAt) < vaneProfileAgeReset {
-		// Apply the same decay the booking path applies, so a restart does not
-		// skip the interval between the last booking and now. The decayed
-		// counters are paired with NOW, not with the old stamp: the booking
-		// path decays over now.Sub(cumulAt), so keeping the old stamp would
-		// decay the same interval a second time on the first post-restart
-		// booking (exp(-2t/τ) instead of exp(-t/τ)).
-		decay := math.Exp(-now.Sub(node.CumulObservedAt).Seconds() / vaneCumulDecayTauSeconds)
-		state.cumulSent = uint64(math.Round(float64(node.CumulSent) * decay))
-		state.cumulRetrans = uint64(math.Round(float64(node.CumulRetrans) * decay))
-		state.cumulAt = now
+	if vaneFreshness(node.CumulObservedAt, now) {
+		if node.CumulSent > vaneLearningMaximumCounter || node.CumulRetrans > vaneLearningMaximumCounter {
+			// A segment counter beyond the ceiling is corruption, not evidence;
+			// adopting it would let a hand-edited row freeze the loss ratio.
+			cumulInvalid = true
+		} else {
+			// Apply the same decay the booking path applies, so a restart does not
+			// skip the interval between the last booking and now. The decayed
+			// counters are paired with NOW, not with the old stamp: the booking
+			// path decays over now.Sub(cumulAt), so keeping the old stamp would
+			// decay the same interval a second time on the first post-restart
+			// booking (exp(-2t/τ) instead of exp(-t/τ)).
+			// A stamp inside the clock-skew tolerance books a ZERO interval instead
+			// of a negative one, so a rollback cannot inflate the counters (#299).
+			elapsed := now.Sub(node.CumulObservedAt)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			decay := math.Exp(-elapsed.Seconds() / vaneCumulDecayTauSeconds)
+			state.cumulSent = uint64(math.Round(float64(node.CumulSent) * decay))
+			state.cumulRetrans = uint64(math.Round(float64(node.CumulRetrans) * decay))
+			state.cumulAt = now
+		}
 	}
 	profileValid, profileInvalid := restoreVaneProfile(state, node, now)
 	// A node whose only surviving reputation is the cumulative TCP loss pair
@@ -676,9 +724,9 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 	// so keep it instead of dropping it for lacking an EMA/profile sample.
 	cumulValid := state.cumulSent > 0 || state.cumulRetrans > 0
 	if !tcpValid && !udpValid && !profileValid && !cumulValid {
-		return nil, false, tcpInvalid || udpInvalid || profileInvalid
+		return nil, false, tcpInvalid || udpInvalid || profileInvalid || cumulInvalid
 	}
-	return state, true, tcpInvalid || udpInvalid || profileInvalid
+	return state, true, tcpInvalid || udpInvalid || profileInvalid || cumulInvalid
 }
 
 // restoreVaneProfile restores the C batch counters. Out-of-domain values are
@@ -687,18 +735,25 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.Time) (bool, bool) {
 	invalid := false
 	fresh := func(at time.Time) bool {
-		return !at.IsZero() && !at.After(now) && now.Sub(at) < vaneProfileAgeReset
+		return vaneFreshness(at, now)
 	}
 	if fresh(node.CountersAt) {
-		state.successCount, state.failureCount, state.countersAt = node.SuccessCount, node.FailureCount, node.CountersAt
-		// SWITCH-SCORE: the debt is restored with the counters it was
-		// earned against, so a stale debt cannot outlive its evidence.
-		// A negative debt is out of domain (the store never writes one):
-		// the node is flagged invalid and the debt is dropped, not kept.
-		if node.SwitchAway < 0 {
+		switch {
+		case node.SuccessCount > vaneLearningMaximumCounter || node.FailureCount > vaneLearningMaximumCounter:
+			// A counter above the ceiling is corruption, not evidence: adopting
+			// it would freeze the success ratio for ~1e18 samples (#299).
 			invalid = true
-		} else {
-			state.switchAway = node.SwitchAway
+		default:
+			state.successCount, state.failureCount, state.countersAt = node.SuccessCount, node.FailureCount, node.CountersAt
+			// SWITCH-SCORE: the debt is restored with the counters it was
+			// earned against, so a stale debt cannot outlive its evidence.
+			// A negative debt is out of domain (the store never writes one):
+			// the node is flagged invalid and the debt is dropped, not kept.
+			if node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter {
+				invalid = true
+			} else {
+				state.switchAway = node.SwitchAway
+			}
 		}
 	}
 	if fresh(node.MaxRateAt) {
@@ -721,7 +776,8 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 		switch {
 		case node.LatencyMs < 0 || node.LatencyMs > vaneLearningMaximumLatencyMs ||
 			math.IsNaN(node.LatencyMs) || math.IsInf(node.LatencyMs, 0) ||
-			(node.LatencyMs == 0 && node.LatencySamples > 0):
+			(node.LatencyMs == 0 && node.LatencySamples > 0) ||
+			node.LatencySamples > vaneLearningMaximumCounter:
 			invalid = true
 		case node.LatencySamples > 0 && node.LatencyMs > 0:
 			state.latencyMs, state.latencySamples, state.latencyAt = node.LatencyMs, node.LatencySamples, node.LatencyAt
@@ -729,7 +785,7 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 	}
 	if fresh(node.TotalsAt) {
 		switch {
-		case node.TotalDuration < 0:
+		case node.TotalDuration < 0 || node.DurationCount > vaneLearningMaximumCounter:
 			invalid = true
 		default:
 			// AUDIT-2026-11-28: cap the milliseconds before the time.Duration
@@ -755,10 +811,10 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 }
 
 func restoreVaneMetrics(metrics vanePersistedMetrics, now time.Time) (vaneMetrics, bool, bool) {
-	failure, failureValid, failureInvalid := restoreVaneDualMetric(metrics.Failure, now)
-	connect, connectValid, connectInvalid := restoreVaneDualMetric(metrics.Connect, now)
-	response, responseValid, responseInvalid := restoreVaneDualMetric(metrics.Response, now)
-	throughput, throughputValid, throughputInvalid := restoreVaneDualMetric(metrics.Throughput, now)
+	failure, failureValid, failureInvalid := restoreVaneDualMetric(metrics.Failure, now, vaneLearningMaximumFailureAverage)
+	connect, connectValid, connectInvalid := restoreVaneDualMetric(metrics.Connect, now, vaneLearningMaximumConnectAverage)
+	response, responseValid, responseInvalid := restoreVaneDualMetric(metrics.Response, now, vaneLearningMaximumResponseAverage)
+	throughput, throughputValid, throughputInvalid := restoreVaneDualMetric(metrics.Throughput, now, vaneLearningMaximumThroughputAverage)
 	jitter, jitterValid, jitterInvalid := restoreVaneJitter(metrics.Jitter, now)
 	// The profile restores but never decides validity: a node kept alive only by its
 	// profile would resurrect selection state from telemetry.
@@ -767,15 +823,9 @@ func restoreVaneMetrics(metrics vanePersistedMetrics, now time.Time) (vaneMetric
 		failureInvalid || connectInvalid || responseInvalid || throughputInvalid || jitterInvalid
 }
 
-func restoreVaneDualMetric(metric vanePersistedDualMetric, now time.Time) (vaneDualMetric, bool, bool) {
-	fast, fastValid, fastInvalid := restoreVaneDecayLayer(metric.Fast, now)
-	slow, slowValid, slowInvalid := restoreVaneDecayLayer(metric.Slow, now)
-	return vaneDualMetric{fast: fast, slow: slow}, fastValid || slowValid, fastInvalid || slowInvalid
-}
-
-func restoreVaneDualMetricWithCap(metric vanePersistedDualMetric, now time.Time, maxAverage float64) (vaneDualMetric, bool, bool) {
-	fast, fastValid, fastInvalid := restoreVaneDecayLayerWithCap(metric.Fast, now, maxAverage)
-	slow, slowValid, slowInvalid := restoreVaneDecayLayerWithCap(metric.Slow, now, maxAverage)
+func restoreVaneDualMetric(metric vanePersistedDualMetric, now time.Time, maxAverage float64) (vaneDualMetric, bool, bool) {
+	fast, fastValid, fastInvalid := restoreVaneDecayLayer(metric.Fast, now, maxAverage)
+	slow, slowValid, slowInvalid := restoreVaneDecayLayer(metric.Slow, now, maxAverage)
 	return vaneDualMetric{fast: fast, slow: slow}, fastValid || slowValid, fastInvalid || slowInvalid
 }
 
@@ -783,8 +833,8 @@ func restoreVaneJitter(persisted *vanePersistedJitter, now time.Time) (vaneJitte
 	if persisted == nil {
 		return vaneJitterTracker{}, false, false
 	}
-	mean, meanValid, meanInvalid := restoreVaneDualMetricWithCap(persisted.Mean, now, vaneLearningMaximumJitterValue)
-	deviation, deviationValid, deviationInvalid := restoreVaneDualMetricWithCap(persisted.Deviation, now, vaneLearningMaximumJitterValue)
+	mean, meanValid, meanInvalid := restoreVaneDualMetric(persisted.Mean, now, vaneLearningMaximumJitterValue)
+	deviation, deviationValid, deviationInvalid := restoreVaneDualMetric(persisted.Deviation, now, vaneLearningMaximumJitterValue)
 	tracker := vaneJitterTracker{mean: mean, deviation: deviation, samples: persisted.Samples}
 	if persisted.Samples < 0 {
 		return vaneJitterTracker{}, false, true
@@ -803,18 +853,14 @@ func restoreVaneJitter(persisted *vanePersistedJitter, now time.Time) (vaneJitte
 	return tracker, valid, invalid
 }
 
-func restoreVaneDecayLayer(layer vanePersistedDecayLayer, now time.Time) (vaneDecayLayer, bool, bool) {
-	return restoreVaneDecayLayerWithCap(layer, now, vaneLearningMaximumAverage)
-}
-
-func restoreVaneDecayLayerWithCap(layer vanePersistedDecayLayer, now time.Time, maxAverage float64) (vaneDecayLayer, bool, bool) {
+func restoreVaneDecayLayer(layer vanePersistedDecayLayer, now time.Time, maxAverage float64) (vaneDecayLayer, bool, bool) {
 	if !layer.Valid {
 		invalid := layer.Weight != 0 || layer.Sum != 0 || !layer.UpdatedAt.IsZero()
 		return vaneDecayLayer{}, false, invalid
 	}
 	if layer.Weight <= 0 || layer.Weight > vaneLearningMaximumWeight || math.IsNaN(layer.Weight) || math.IsInf(layer.Weight, 0) ||
 		layer.Sum < 0 || math.IsNaN(layer.Sum) || math.IsInf(layer.Sum, 0) || layer.UpdatedAt.IsZero() ||
-		layer.UpdatedAt.After(now.Add(vaneLearningFutureSkew)) || layer.Sum/layer.Weight > maxAverage {
+		layer.UpdatedAt.After(now.Add(vaneLearningFutureSkew)) || layer.Sum/layer.Weight > maxAverage+vaneLearningAverageSlack {
 		return vaneDecayLayer{}, false, true
 	}
 	return vaneDecayLayer{weight: layer.Weight, sum: layer.Sum, updatedAt: layer.UpdatedAt, valid: true}, true, false
@@ -879,17 +925,43 @@ func (s *vaneLearningState) pushTargetLocked(target vanePersistedTarget, now tim
 		return
 	}
 	s.targets[vaneLearningTargetKey(transport, target.TargetScope, target.Port, target.Candidate, target.Identity)] = target
-	for len(s.targets) > vaneLearningTargetLimit {
-		oldestKey, oldestAt := "", time.Time{}
-		for key, candidate := range s.targets {
-			if oldestKey == "" || candidate.LastObservedAt.Before(oldestAt) ||
-				(candidate.LastObservedAt.Equal(oldestAt) && key < oldestKey) {
-				oldestKey, oldestAt = key, candidate.LastObservedAt
-			}
-		}
-		delete(s.targets, oldestKey)
+	if over := len(s.targets) - vaneLearningTargetLimit; over > 0 {
+		s.trimTargetsLocked(over)
 	}
 	s.markDirtyLocked(now.UTC())
+}
+
+// trimTargetsLocked deletes the oldest count target records in ONE pass:
+// collect every key, sort once (lastObservedAt ascending, key text breaking
+// ties) and delete the first count. The previous loop rescanned the whole map
+// once per evicted record, which is O(n²): the first push over a 7k-record
+// restore held both a.mu and learning.mu for seconds (#299).
+//
+// The comparator invocation count is returned only so tests can pin that the
+// trim stays a single sort instead of degrading back to the rescan loop.
+func (s *vaneLearningState) trimTargetsLocked(count int) int {
+	if count <= 0 {
+		return 0
+	}
+	if count > len(s.targets) {
+		count = len(s.targets)
+	}
+	candidates := make([]vaneTruncateCandidate, 0, len(s.targets))
+	for key, target := range s.targets {
+		candidates = append(candidates, vaneTruncateCandidate{key: key, at: target.LastObservedAt})
+	}
+	comparisons := 0
+	sort.Slice(candidates, func(i, j int) bool {
+		comparisons++
+		if !candidates[i].at.Equal(candidates[j].at) {
+			return candidates[i].at.Before(candidates[j].at)
+		}
+		return candidates[i].key < candidates[j].key
+	})
+	for index := 0; index < count && index < len(candidates); index++ {
+		delete(s.targets, candidates[index].key)
+	}
+	return comparisons
 }
 
 // seedTarget returns the persisted telemetry for one pair so a live record
@@ -951,36 +1023,96 @@ func (s *vaneLearningState) queuePersistenceLocked(now time.Time, force bool) {
 	}
 }
 
-func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
-	type persistedCandidate struct {
-		key   string
-		state *vaneNodeState
-	}
-	candidates := make([]persistedCandidate, 0, len(s.nodes))
-	for key, state := range s.nodes {
-		if state != nil && vaneIdentityIsPersistent(state.identity) {
-			candidates = append(candidates, persistedCandidate{key: key, state: state})
-		}
+// vaneTruncateCandidate is one durable entry's ordering key: newest
+// lastObservedAt first, key text breaking ties, so both the snapshot and the
+// restore keep exactly the same survivors.
+type vaneTruncateCandidate struct {
+	key string
+	at  time.Time
+}
+
+// truncateLocked keeps the newest limit candidates and returns the retained
+// prefix. Callers hold s.mu, or own the state exclusively during construction
+// (restore). A negative limit (which construction rejects, but a direct
+// learning state can still carry) retains nothing, matching max-states 0.
+func truncateLocked(candidates []vaneTruncateCandidate, limit int) []vaneTruncateCandidate {
+	if limit < 0 {
+		limit = 0
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].state.lastObservedAt.Equal(candidates[j].state.lastObservedAt) {
-			return candidates[i].state.lastObservedAt.After(candidates[j].state.lastObservedAt)
+		if !candidates[i].at.Equal(candidates[j].at) {
+			return candidates[i].at.After(candidates[j].at)
 		}
 		return candidates[i].key < candidates[j].key
 	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	return candidates
+}
+
+// truncateRestoredLocked applies the restore caps to what restore just
+// adopted (#299). The payload is editor controlled and had no bound of its
+// own, so a 2 MB row could park thousands of extra entries in memory until the
+// first persist trimmed them.
+//
+// Targets are cut to vaneLearningTargetLimit outright: nothing about them is
+// membership dependent. Nodes keep the deferred deterministic bound
+// (TestVaneLearningRestoreDefersDeterministicBoundUntilMembershipIsKnown):
+// pruneLocked applies maxStates only once providers expose which nodes are
+// current members. Restore still enforces a hard ceiling of at least the
+// default max-states so a hostile row cannot park tens of thousands of node
+// structs.
+func (s *vaneLearningState) truncateRestoredLocked() {
 	nodeLimit := s.maxStates
-	// max-states 0 means "retain nothing": the snapshot keeps no nodes.
-	// Only a negative limit (which construction rejects, but a direct
-	// learning state can still carry) is clamped to 0.
-	if nodeLimit < 0 {
-		nodeLimit = 0
+	if nodeLimit < vaneDefaultMaxStates {
+		nodeLimit = vaneDefaultMaxStates
 	}
-	if len(candidates) > nodeLimit {
-		candidates = candidates[:nodeLimit]
+	nodes := make([]vaneTruncateCandidate, 0, len(s.nodes))
+	for key, state := range s.nodes {
+		at := time.Time{}
+		if state != nil {
+			at = state.lastObservedAt
+		}
+		nodes = append(nodes, vaneTruncateCandidate{key: key, at: at})
 	}
+	keptNodes := make(map[string]struct{}, len(nodes))
+	for _, candidate := range truncateLocked(nodes, nodeLimit) {
+		keptNodes[candidate.key] = struct{}{}
+	}
+	for key := range s.nodes {
+		if _, ok := keptNodes[key]; !ok {
+			delete(s.nodes, key)
+			delete(s.nodeEpochs, key)
+		}
+	}
+	targets := make([]vaneTruncateCandidate, 0, len(s.targets))
+	for key, target := range s.targets {
+		targets = append(targets, vaneTruncateCandidate{key: key, at: target.LastObservedAt})
+	}
+	keptTargets := make(map[string]struct{}, len(targets))
+	for _, candidate := range truncateLocked(targets, vaneLearningTargetLimit) {
+		keptTargets[candidate.key] = struct{}{}
+	}
+	for key := range s.targets {
+		if _, ok := keptTargets[key]; !ok {
+			delete(s.targets, key)
+		}
+	}
+	s.restoredNodes = len(s.nodes)
+}
+
+func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
+	candidates := make([]vaneTruncateCandidate, 0, len(s.nodes))
+	for key, state := range s.nodes {
+		if state != nil && vaneIdentityIsPersistent(state.identity) {
+			candidates = append(candidates, vaneTruncateCandidate{key: key, at: state.lastObservedAt})
+		}
+	}
+	candidates = truncateLocked(candidates, s.maxStates)
 	nodes := make([]vanePersistedNode, 0, len(candidates))
 	for _, candidate := range candidates {
-		state := candidate.state
+		state := s.nodes[candidate.key]
 		nodes = append(nodes, vanePersistedNode{
 			Name:            state.name,
 			Identity:        state.identity,
@@ -1005,28 +1137,14 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 			CumulObservedAt: state.cumulAt,
 		})
 	}
-	targetPairs := make([]struct {
-		key    string
-		target vanePersistedTarget
-	}, 0, len(s.targets))
+	targetPairs := make([]vaneTruncateCandidate, 0, len(s.targets))
 	for key, target := range s.targets {
-		targetPairs = append(targetPairs, struct {
-			key    string
-			target vanePersistedTarget
-		}{key: key, target: target})
+		targetPairs = append(targetPairs, vaneTruncateCandidate{key: key, at: target.LastObservedAt})
 	}
-	sort.Slice(targetPairs, func(i, j int) bool {
-		if !targetPairs[i].target.LastObservedAt.Equal(targetPairs[j].target.LastObservedAt) {
-			return targetPairs[i].target.LastObservedAt.After(targetPairs[j].target.LastObservedAt)
-		}
-		return targetPairs[i].key < targetPairs[j].key
-	})
-	if len(targetPairs) > vaneLearningTargetLimit {
-		targetPairs = targetPairs[:vaneLearningTargetLimit]
-	}
+	targetPairs = truncateLocked(targetPairs, vaneLearningTargetLimit)
 	targets := make([]vanePersistedTarget, 0, len(targetPairs))
 	for _, pair := range targetPairs {
-		targets = append(targets, pair.target)
+		targets = append(targets, s.targets[pair.key])
 	}
 	return vaneLearningSnapshot{
 		SchemaVersion: VaneLearningSchemaVersion,
