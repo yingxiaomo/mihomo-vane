@@ -84,7 +84,7 @@ const (
 	// reset the valve streak, and (because trickle refreshes last-read) kept
 	// the flow out of long-stall as well. Judging by rate makes one delivery
 	// mean the same thing in a 5 s window and a 60 s window.
-	vaneValveMinWindowBPS = float64(vaneValveMinWindowBytes) * 8 / float64(vaneThroughputWindow/time.Second)
+	vaneValveMinWindowBPS = float64(vaneValveMinWindowBytes) * 8 / (float64(vaneThroughputWindow) / float64(time.Second))
 	// P1 (background mis-close): the observed rate is the delivery rate
 	// (min(node, client)), so a client that throttles briefly (background
 	// tab) looks like a slow node. A low sample within this window of the

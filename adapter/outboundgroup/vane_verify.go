@@ -21,16 +21,19 @@ const (
 	// vaneLivenessTimeout bounds the handshake that answers "is the path from
 	// this node to the flow's own target still up".
 	vaneLivenessTimeout = 5 * time.Second
-	// vaneLivenessTrust is how long an "alive" verdict excuses silent flows on
-	// the node. It doubles with every consecutive success up to the cap below,
-	// so an idle player costs about one handshake every two minutes, and
-	// resets on a failure.
+	// vaneLivenessTrust is how long an "alive" verdict excuses silent flows to
+	// the target that was verified (node + identity + host:port; see
+	// vaneLivenessKey), not every flow on the node. It doubles with every
+	// consecutive success up to the cap below, so an idle player costs about
+	// one handshake every two minutes, and resets on a failure.
 	vaneLivenessTrustMin = 30 * time.Second
 	// The trust cap bounds how long a dead node can hide behind a stale
 	// "alive" verdict while a resumed player buffers. Buffering does not
 	// wait ten minutes, so the cap is two.
 	vaneLivenessTrustMax = 2 * time.Minute
-	// vaneLivenessStateLimit bounds the per-node verdict table.
+	// vaneLivenessStateLimit bounds the per-target verdict table: one entry per
+	// (node, identity, target host, target port), so the budget is shared
+	// across every target a node is checked against.
 	vaneLivenessStateLimit = 64
 	// vaneLivenessPerTick bounds how many handshakes one watchdog tick may run.
 	vaneLivenessPerTick = 2
