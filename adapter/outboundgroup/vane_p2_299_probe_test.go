@@ -102,9 +102,17 @@ func TestVanePreflightAbandonsWhenOutcomesAreReady(t *testing.T) {
 		return vanePreflightResult{ok: true, reason: "range", bytes: limit}
 	}
 
+	candidates := newVanePreflightTestCandidates(alpha, beta)
+	for i := range candidates {
+		candidates[i].member = vaneMemberLease{
+			name:     candidates[i].proxy.Name(),
+			identity: vaneProxyPersistentIdentity(candidates[i].proxy),
+			epoch:    1,
+		}
+	}
 	passed, lease := group.preflightRaceCandidatesWithCursor(
 		vaneOutcomesWinContext{Context: t.Context()},
-		newVanePreflightTestCandidates(alpha, beta),
+		candidates,
 	)
 	require.Empty(t, passed, "a cancelled round must not hand candidates to the full probe")
 	require.Equal(t, vaneMemberLease{}, lease, "an abandoned round funds no member")
