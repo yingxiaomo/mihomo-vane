@@ -167,11 +167,13 @@ func TestVaneP2EmptyWindowRateNormalized(t *testing.T) {
 	})
 
 	t.Run("1KiB over 5s clears the streak", func(t *testing.T) {
-		_, flow := newValveFlow(t)
+		group, flow := newValveFlow(t)
 		flow.noteEmptyWindow(0, vaneThroughputWindow)
 		flow.noteEmptyWindow(vaneValveMinWindowBytes, vaneThroughputWindow)
 		require.Equal(t, 0, vaneP2ValveStreak(flow),
 			"the nominal 1KiB/5s window sits exactly on the rate floor and still counts as delivery")
+		require.Zero(t, valveEventCount(t, group),
+			"the exact-boundary window must not trip the valve: a threshold a hair above it must fail here")
 	})
 }
 
