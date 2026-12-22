@@ -57,12 +57,28 @@ func TestVaneP2LongStallResetsAfterNoWinner(t *testing.T) {
 	rig := newVaneLongStallRaceRig(t, vaneProbeResult{valid: false, reason: "no-rate"})
 	rig.clock.Advance(vaneLongStallSilence)
 	rig.idle.observeSyntheticStall(rig.clock.Now())
-	require.True(t, vaneFlowLongStallEscalated(rig.idle),
-		"a scheduled long-stall race consumes the shot while it runs")
+	require.True(t, vaneFlowLongStallPending(rig.idle),
+		"the scheduled race holds the long-stall claim while it runs")
+	require.False(t, vaneFlowLongStallEscalated(rig.idle),
+		"a scheduled race is not a spent shot before it commits")
 	waitVaneRaceIdle(t, rig.group)
-	require.Eventually(t, func() bool { return !vaneFlowLongStallEscalated(rig.idle) },
-		2*time.Second, time.Millisecond,
+	require.Eventually(t, func() bool {
+		return !vaneFlowLongStallPending(rig.idle) && !vaneFlowLongStallEscalated(rig.idle)
+	}, 2*time.Second, time.Millisecond,
 		"a no-winner race must release the long-stall one shot so a later tick can retry")
+	require.Equal(t, 1, countVaneEvents(rig.group, "long-stall-escalated", ""))
+
+	// Once the no-winner cooldown lapses, the next synthetic window escalates
+	// again and schedules a second race instead of staying blocked forever.
+	rig.clock.Advance(vaneLongStallSilence)
+	rig.idle.observeSyntheticStall(rig.clock.Now())
+	require.Eventually(t, func() bool {
+		return countVaneEvents(rig.group, "long-stall-escalated", "") == 2
+	}, 2*time.Second, time.Millisecond, "the shot is retried after the cooldown")
+	waitVaneRaceIdle(t, rig.group)
+	require.Eventually(t, func() bool {
+		return !vaneFlowLongStallPending(rig.idle) && !vaneFlowLongStallEscalated(rig.idle)
+	}, 2*time.Second, time.Millisecond, "the retried race also releases its claim")
 }
 
 // P2-3 (#306) commit-rejected path: a plan that runs but whose commit is
@@ -74,12 +90,15 @@ func TestVaneP2LongStallResetsAfterCommitRejected(t *testing.T) {
 	flow.mu.Lock()
 	flow.lowWindows = 3
 	flow.longStallEscalated = true
+	flow.longStallPending = 7
 	flow.mu.Unlock()
 
 	action := flow.policyActionForPlan(plan, syncRecheckSample(), 3, true)
 	require.False(t, action(), "an unhealthy challenger rejects the commit")
 	require.False(t, vaneFlowLongStallEscalated(flow),
 		"a rejected commit must release the long-stall one shot")
+	require.False(t, vaneFlowLongStallPending(flow),
+		"a rejected commit must release any in-flight long-stall claim too")
 	require.Equal(t, uint64(1), group.VaneDiagnostics().Rejections["challenger-unhealthy"])
 }
 
