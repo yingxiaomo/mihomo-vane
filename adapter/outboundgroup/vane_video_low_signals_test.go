@@ -285,6 +285,11 @@ func TestVanePacedVerdictCancelsInflightRace(t *testing.T) {
 	require.Nil(t, flow.observe(fast))
 	clock.Advance(5 * time.Second)
 	require.Nil(t, flow.observe(fast))
+	// P2-2 (#306): a recently-fast window no longer arms a capacity probe, so
+	// let the fast sample age past vaneFastGrace before the slow windows — the
+	// collapse is then an ordinary low window that arms the probe (the point of
+	// this test), not a graced one.
+	clock.Advance(vaneFastGrace + 5*time.Second)
 	for i := 0; i < vaneDefaultLowWindows; i++ {
 		clock.Advance(5 * time.Second)
 		require.Nil(t, flow.observe(slow))

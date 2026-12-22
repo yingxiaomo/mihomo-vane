@@ -41,7 +41,7 @@ func newVaneIdleSocketRig(t *testing.T, siblingNode string) *vaneIdleSocketRig {
 		rig.submitted = append(rig.submitted, immediate)
 		rig.actions = append(rig.actions, action)
 	})
-	rig.sibling = newVaneFlow(group, siblingNode, &C.Metadata{Host: "rr-live.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+	rig.sibling = newVaneFlow(group, siblingNode, &C.Metadata{Host: "rr-idle.googlevideo.com", DstPort: 443, NetWork: C.TCP})
 	rig.sibling.identity, rig.sibling.nodeEpoch = decision.identity, decision.nodeEpoch
 	t.Cleanup(rig.idle.releaseActiveFlowCount)
 	t.Cleanup(rig.sibling.releaseActiveFlowCount)
@@ -94,6 +94,23 @@ func TestVaneSilentFlowExcusedByDeliveringSibling(t *testing.T) {
 			rig.idle.observeSyntheticStall(rig.clock.Now())
 		}
 		require.Len(t, rig.submitted, 1, "a flow stalled on its own node is still rescued")
+	})
+
+	t.Run("same node other host excuses nothing", func(t *testing.T) {
+		// P2-4 (#306): liveness is per host:port target, not per family bucket.
+		// A sibling on the same node but a different host in the bucket must not
+		// excuse the stall — the old bucket-level match did.
+		rig := newVaneIdleSocketRig(t, "alpha")
+		rig.sibling.mu.Lock()
+		rig.sibling.target = "rr-other.googlevideo.com"
+		rig.sibling.mu.Unlock()
+		rig.deliver(rig.idle, 40_000_000)
+		for i := 0; i < 20 && len(rig.submitted) == 0; i++ {
+			rig.clock.Advance(vaneSiblingLiveness / 2)
+			rig.deliver(rig.sibling, 40_000_000)
+			rig.idle.observeSyntheticStall(rig.clock.Now())
+		}
+		require.Len(t, rig.submitted, 1, "a different host in the bucket does not excuse the stall")
 	})
 }
 

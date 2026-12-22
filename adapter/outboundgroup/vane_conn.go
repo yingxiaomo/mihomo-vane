@@ -663,7 +663,13 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 		} else if now.Sub(c.segmentStart) > vaneSegmentMaxAge {
 			// A segment that still cannot qualify after a minute is a
 			// paused flow's residue; reset it rather than let an ancient
-			// start dilute the resumed flow's first sample.
+			// start dilute the resumed flow's first sample. P2-7 (#306):
+			// publish the stale segment's empty window first (zero bytes,
+			// true duration) so the §E valve and noteEmptyWindow keep
+			// counting the trickle the reset would otherwise drop.
+			emptyWindow = true
+			emptyWindowBytes = 0
+			emptyWindowAge = now.Sub(c.segmentStart)
 			c.segmentStart = now
 			c.segmentLastRead = now
 			c.segmentBytes = count

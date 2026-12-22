@@ -503,6 +503,15 @@ func (f *vaneFlow) releaseActiveFlowCount() {
 }
 
 func newVaneFlow(group *Vane, candidate string, metadata *C.Metadata, handoff ...*vaneHandoffToken) *vaneFlow {
+	return newVaneFlowWithIdentity(group, candidate, metadata, "", 0, handoff...)
+}
+
+// newVaneFlowWithIdentity is newVaneFlow with the dial identity and node epoch
+// set before the flow is published to the stall watchdog. P2-5 (#306): the
+// identity used to be written lock-free onto the flow after trackFlow had
+// already registered it, racing observe/sibling/nodePathDead readers; taking
+// them as construction parameters closes that window.
+func newVaneFlowWithIdentity(group *Vane, candidate string, metadata *C.Metadata, identity string, nodeEpoch uint64, handoff ...*vaneHandoffToken) *vaneFlow {
 	if group == nil || !group.flow.enabled {
 		return nil
 	}
@@ -520,7 +529,7 @@ func newVaneFlow(group *Vane, candidate string, metadata *C.Metadata, handoff ..
 		targetKey = vaneFlowKey{target: target, port: port}
 	}
 	targetStateKey := group.flowStateKeyForTarget(target, port)
-	flow := &vaneFlow{group: group, candidate: candidate, target: target, port: port, targetKey: targetKey, targetStateKey: targetStateKey, targetScoped: targetScoped, createdAt: group.clock.Now()}
+	flow := &vaneFlow{group: group, candidate: candidate, target: target, port: port, targetKey: targetKey, targetStateKey: targetStateKey, targetScoped: targetScoped, createdAt: group.clock.Now(), identity: identity, nodeEpoch: nodeEpoch}
 	// Copy the request: the flow outlives the dial call and the hash-pin
 	// re-check at commit must see exactly the values pick matched on
 	// (PIN-METADATA). Metadata holds no locks, so a shallow copy is enough;
@@ -909,11 +918,12 @@ const vaneSiblingLiveness = vaneFastGrace
 // with no reads. What it can tell is whether the node still serves the
 // bucket: a stalled node stops every flow it carries, so a sibling that
 // delivered a healthy window just now rules the node out, and the silent
-// flow is left alone. The match is by node as well as bucket on purpose: a
-// switch splits the bucket across two nodes, and a flow stalled on the old
-// one must not be excused by the new one serving it.
+// flow is left alone. P2-4 (#306): the match is by exact host:port target as
+// well as node, not by family bucket — a switch splits a bucket across nodes
+// and hosts, and a flow stalled on one host must not be excused by a
+// different host in the same bucket that happens to still be busy.
 func (a *Vane) siblingDelivering(exclude *vaneFlow, now time.Time) bool {
-	for _, sibling := range a.siblingFlows(exclude.targetKey, exclude.candidate, exclude.identity, exclude) {
+	for _, sibling := range a.siblingFlowsOnTarget(exclude.target, exclude.port, exclude.candidate, exclude.identity, exclude) {
 		sibling.mu.Lock()
 		at, done := sibling.lastNonLowAt, sibling.closed || sibling.aborted
 		sibling.mu.Unlock()
@@ -1359,7 +1369,15 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	// it is really the limit. Throughput lows ask against the window rate;
 	// pending (loss/latency/steady-slow) lows ask against the flow's own
 	// steady rate, which is the rate the node must comfortably beat.
-	if !sample.synthetic && low {
+	//
+	// P2-2 (#306): a client-graced window (backlog or recently-fast) says
+	// nothing about the node, so it must not arm a capacity probe — probing it
+	// wrote a paced verdict from the flow's throttled rate and overwrote the
+	// steady rate, polluting a healthy steady flow's evidence. A pending-
+	// verification window still arms its probe (that is its purpose), and a
+	// verified-paced window is already vouched (verifyFlowCapacity early-returns).
+	clientGraced := graceReason == "client-backlog" || graceReason == "recently-fast"
+	if !sample.synthetic && low && !clientGraced {
 		f.group.verifyFlowCapacity(f, sample, now, verifyRefBPS, pendingLow)
 	}
 	// Family rules still control per-sample diagnostics. Host-scoped rescue
@@ -1513,8 +1531,10 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	// not freeze a flow that is already starving past the credit guard; the
 	// switch budget (vaneSwitchBudgetMax per vaneSwitchBudgetWindow) still
 	// bounds thrash and is never exempt. Same exemption rides the plan, so the
-	// commit gates honor it too; it also skips the queued-action recovery
-	// recheck, which only guards against a burst that arrives before the close.
+	// commit gates honor it too. It no longer skips the queued-action recovery
+	// or backlog recheck (#306 P2-6): a flow that recovered or that the client
+	// left buffering while the close was queued must not commit — only the
+	// throttle/cooldown is exempt for a starving plan, not the evidence.
 	starving := lowWindows >= config.maxLowWindows && creditBits < guardBits
 	plan, reason := f.group.prepareReconnectForNodeDetailedSkipCooldown(f.targetKey, f.target, f.port, f.candidate, f.identity, f.nodeEpoch, sample.BitsPerSecond, starving, f.metadata)
 	mode := f.group.switchMode
@@ -1727,7 +1747,12 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 		return
 	}
 	request := f.raceRequest(sample, lowWindows)
+	// hadWinner distinguishes a race that produced a champion (the callback
+	// below runs) from one that ended with no winner. Only a winner can spend
+	// the long-stall one shot; a no-winner race must leave it retryable.
+	hadWinner := false
 	scheduled, reason := f.group.scheduleReconnectRace(request, func(result vaneRaceResult) {
+		hadWinner = true
 		// The race is asynchronous: the flow may have recovered, closed, or
 		// started a new low-window round between the trigger and this callback.
 		// Only the round that scheduled this race may act on its result.
@@ -1775,6 +1800,13 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 		f.submitPolicyAction(f.policyActionForPlan(plan, sample, lowWindows, true), vaneActionIsImmediate(sample))
 	}, func() {
 		f.clearRaceToken(token)
+		if !hadWinner {
+			// P2-3 (#306): scheduled is not spent. A race that ended with no
+			// winner never committed, so release the one shot — a later
+			// synthetic window may escalate again once cooldown and budget
+			// allow, instead of leaving the flow permanently blocked.
+			f.resetLongStallEscalated()
+		}
 	})
 	if !scheduled {
 		f.clearRaceToken(token)
@@ -1829,8 +1861,19 @@ func (f *vaneFlow) raceReconnectPlan(result vaneRaceResult, sample vaneThroughpu
 
 func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroughputObservation, lowWindows int, targetCommit bool) vanePolicyAction {
 	return func() bool {
+		committed := false
+		defer func() {
+			if !committed {
+				// P2-3 (#306): a plan that did not commit did not spend the
+				// long-stall one shot. Release it so a later synthetic window
+				// can retry once cooldown/budget recover, rather than leaving
+				// the flow permanently blocked after one rejected attempt.
+				f.resetLongStallEscalated()
+			}
+		}()
 		f.mu.Lock()
 		aborted, closed := f.aborted, f.closed
+		backloggedAt := f.backloggedAt
 		// SYNC-RECHECK: the queued action can sit in pendingAction while the
 		// flow keeps reading. If a fast window ran observe() in between, the
 		// low-window streak was reset — the recovery already happened and the
@@ -1845,7 +1888,8 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		// stale — the #218 cut happened exactly here, 0.5s after the paced
 		// verdict. Read under the same lock as the streak, so the verdict
 		// and the streak cannot disagree.
-		capacityPaced := f.pacedVerifiedLocked(f.group.clock.Now())
+		now := f.group.clock.Now()
+		capacityPaced := f.pacedVerifiedLocked(now)
 		f.mu.Unlock()
 		if closed {
 			// The connection already won the close race. Do not turn a
@@ -1861,23 +1905,46 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 			})
 			return false
 		}
-		if !plan.skipReconnectCooldown && lowWindowsNow < f.group.flow.lowWindows {
+		// BACKLOG-RECHECK: the queued action can run after the client went
+		// back to buffering (a hidden tab while the close sat in pendingAction).
+		// A low window then says nothing about the node, so the close must not
+		// fire — the same backlog guard the sibling close already applies. This
+		// supersedes the old starving-plan exemption: only the throttle and
+		// cooldown are exempt for a starving plan, not the evidence recheck.
+		if backlogGraceActive(backloggedAt, now) {
 			f.group.diagnostics.record(vaneDiagnosticRecord{
-				kind: "reconnect-rejected", reason: "recovered", handoffID: plan.raceID,
+				kind: "reconnect-rejected", reason: "backlog", handoffID: plan.raceID,
 				leaseID: vaneRaceLeaseID(plan.generation, plan.raceID), target: f.target,
 				bucket: f.targetKey.target, port: f.port, from: f.candidate, to: plan.challenger,
 				bps: sample.BitsPerSecond,
 			})
 			return false
 		}
-		// CAPACITY-PACED: unlike the streak recheck above, this veto also
-		// applies to starving plans — a paced verdict proves the node is
-		// not the limit, so no queued close may fire on its watch. Valve
-		// plans skip it: they close a landing that produced no samples, not
-		// a low-window episode, so a paced verdict says nothing about them.
+		// CAPACITY-PACED: a paced verdict proves the node is not the limit, so
+		// no queued close may fire on its watch. It is checked before the
+		// streak recheck because a paced verdict has already dropped the streak
+		// to zero — checking the streak first would mislabel the veto as
+		// "recovered". It also applies to starving plans (which only skip the
+		// throttle/cooldown). Valve plans skip it: they close a landing that
+		// produced no samples, so a paced verdict says nothing about them.
 		if targetCommit && capacityPaced {
 			f.group.diagnostics.record(vaneDiagnosticRecord{
 				kind: "reconnect-rejected", reason: "capacity-paced", handoffID: plan.raceID,
+				leaseID: vaneRaceLeaseID(plan.generation, plan.raceID), target: f.target,
+				bucket: f.targetKey.target, port: f.port, from: f.candidate, to: plan.challenger,
+				bps: sample.BitsPerSecond,
+			})
+			return false
+		}
+		// P2-6 (#306): skip only a valve plan, not every skipReconnectCooldown
+		// plan. A starving plan also carries the skip flag, but its streak
+		// recheck must still run — a starving flow has lowWindows >=
+		// maxLowWindows, so this fires only if observe() actually reset it (a
+		// real recovery). A valve plan has no samples at all, so lowWindows==0
+		// there is "no data", not "recovered".
+		if !plan.valvePlan && lowWindowsNow < f.group.flow.lowWindows {
+			f.group.diagnostics.record(vaneDiagnosticRecord{
+				kind: "reconnect-rejected", reason: "recovered", handoffID: plan.raceID,
 				leaseID: vaneRaceLeaseID(plan.generation, plan.raceID), target: f.target,
 				bucket: f.targetKey.target, port: f.port, from: f.candidate, to: plan.challenger,
 				bps: sample.BitsPerSecond,
@@ -1909,8 +1976,23 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		for _, sibling := range f.group.siblingFlows(plan.targetKey, f.candidate, f.identity, f) {
 			sibling.submitPolicyAction(sibling.siblingCloseAction(plan, sample), true)
 		}
+		committed = true
 		return true
 	}
+}
+
+// resetLongStallEscalated releases the flow's long-stall one shot so a race
+// that never committed (no winner, or a commit the gates rejected) does not
+// permanently block the rescue. Cooldown and the race engine's budget still
+// bound a retry; this only stops a single failed attempt from being final.
+// P2-3 (#306).
+func (f *vaneFlow) resetLongStallEscalated() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.longStallEscalated = false
+	f.mu.Unlock()
 }
 
 // siblingFlows snapshots the other active flows for the same target that
@@ -1927,6 +2009,30 @@ func (a *Vane) siblingFlows(targetKey vaneFlowKey, candidate, identity string, e
 			continue
 		}
 		if flow.targetKey != targetKey || flow.candidate != candidate || flow.identity != identity {
+			continue
+		}
+		siblings = append(siblings, flow)
+	}
+	return siblings
+}
+
+// siblingFlowsOnTarget snapshots the other active flows delivering to the same
+// host:port on the same node. P2-4 (#306): liveness is per-target, not per
+// family bucket — a switch can split one bucket across nodes or hosts, and a
+// flow stalled on one host must not be excused by a sibling delivering to a
+// different host that merely shares the bucket.
+func (a *Vane) siblingFlowsOnTarget(target string, port uint16, candidate, identity string, exclude *vaneFlow) []*vaneFlow {
+	if a == nil {
+		return nil
+	}
+	a.flowsMu.Lock()
+	defer a.flowsMu.Unlock()
+	var siblings []*vaneFlow
+	for flow := range a.flowSet {
+		if flow == exclude || flow == nil {
+			continue
+		}
+		if flow.target != target || flow.port != port || flow.candidate != candidate || flow.identity != identity {
 			continue
 		}
 		siblings = append(siblings, flow)
@@ -2130,6 +2236,7 @@ func (f *vaneFlow) reconnectValve(stalled bool) bool {
 	// Recovery commits recheck this owner under the commit lock, after any
 	// queued action or health check has allowed a landing sample to settle.
 	plan.expectedHandoff = token
+	plan.valvePlan = true
 	sample := vaneThroughputObservation{BitsPerSecond: currentBPS, Age: f.group.clock.Now().Sub(now)}
 	action := f.policyActionForPlan(plan, sample, 0, false)
 	f.submitPolicyAction(func() bool {
@@ -2242,11 +2349,14 @@ type vaneReconnectPlan struct {
 	age                time.Duration
 	lowWindows         int
 	// §E: set on valve-triggered and starving plans. The prepare and commit
-	// ledger gates lift the observation window for it (never the budget), and
-	// the execution-time recovery recheck (SYNC-RECHECK) skips it — a valve
-	// flow has no samples yet, so lowWindows == 0 there means "no data", not
-	// "recovered".
+	// ledger gates lift the observation window for it (never the budget).
 	skipReconnectCooldown bool
+	// valvePlan marks a §E re-evaluation valve plan, whose flow has produced no
+	// samples yet. The execution-time recovery recheck (SYNC-RECHECK) skips it
+	// because lowWindows == 0 there means "no data", not "recovered". It is
+	// distinct from skipReconnectCooldown, which starving plans also carry but
+	// whose recovery recheck must still run (#306 P2-6).
+	valvePlan bool
 	// weakTrigger marks a plan that only a synthetic window asked for while no
 	// trusted low real window backs it. Its commit rests the node briefly and
 	// without switch debt; the rest is upgraded when the reconnect claims the

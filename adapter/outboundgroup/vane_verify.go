@@ -399,11 +399,13 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 	}
 	f.verifying = false
 	if !outcome.measured {
-		// Unmeasured: fail open — the pending windows count as the old line
-		// would have counted them.
-		pending := f.pendingSignalLows
+		// UNMEASURED-FAIL-OPEN: P2-2 (#307). A probe that could not measure
+		// must fail open without promoting the pending windows. Advancing the
+		// streak here made an unmeasured check equivalent to a limited
+		// verdict (pendingSignalLows -> lowWindows): the pending windows were
+		// never verified, so they must not switch the flow to a low state.
+		// Clear the marker only; the next real window is judged fresh.
 		f.pendingSignalLows = 0
-		f.lowWindows += pending
 		f.mu.Unlock()
 		return true
 	}
@@ -429,7 +431,6 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 	f.pendingSignalLows = 0
 	f.raceToken = 0
 	if outcome.windowBPS > 0 {
-		f.steadyBPS = outcome.windowBPS
 		f.pacedBPS = outcome.windowBPS
 	}
 	f.mu.Unlock()
