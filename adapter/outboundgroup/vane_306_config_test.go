@@ -152,3 +152,62 @@ func TestVaneShadowExplorationNeverSwitches(t *testing.T) {
 	}
 	require.True(t, switched, "live exploration must be able to switch the pick")
 }
+
+// P2-14 (UDP): ListenPacketContext must apply the same stale-generation fence
+// as DialContext. A group superseded by a reload (not yet closed) must return
+// errVaneStaleGroup and must not open a packet conn through the direct
+// fallback (COMPATIBLE) or any member.
+func TestVaneStaleGenerationListenPacketRefusesDirectFallback(t *testing.T) {
+	clock := newVaneConnTestClock()
+	alpha := newVaneTestProxy("alpha", true, true)
+	alpha.packetConn = &vanePacketConnTestFake{}
+
+	owner := newVaneLearningState("vane-test", clock, nil, time.Hour, 16)
+	oldGroup, _ := newVaneGroupForTest(clock, 16, time.Hour, alpha)
+	oldGroup.attachLearningState(owner, activateVaneLearningState(owner, time.Hour, 16))
+	t.Cleanup(func() {
+		_ = oldGroup.Close()
+		dropVaneRecordedEvents(oldGroup)
+	})
+
+	// A successor attaches the shared owner and advances the generation,
+	// leaving oldGroup superseded but still open.
+	newGroup, _ := newVaneGroupForTest(clock, 16, time.Hour, alpha)
+	newGroup.attachLearningState(owner, activateVaneLearningState(owner, time.Hour, 16))
+	t.Cleanup(func() {
+		_ = newGroup.Close()
+		dropVaneRecordedEvents(newGroup)
+	})
+	newGroup.pick(nil, vaneTransportTCP, false, true)
+
+	require.False(t, oldGroup.isClosed(), "old group is superseded, not closed")
+	require.True(t, oldGroup.staleGeneration(), "old group generation must be behind the shared owner")
+
+	fallback := oldGroup.EmptyFallback().(*vaneTestProxy)
+	fallback.alive = true
+	fallback.packetConn = &vanePacketConnTestFake{}
+	var fallbackDialed, memberDialed atomic.Int32
+	fallback.packetHook = func() { fallbackDialed.Add(1) }
+	alpha.packetHook = func() { memberDialed.Add(1) }
+
+	metadata := &C.Metadata{Host: "stale-udp.example", DstPort: 443, NetWork: C.UDP}
+
+	// The committing UDP pick decision is flagged stale and points at the
+	// fallback — which is exactly why the listen path must refuse it.
+	decision := oldGroup.pickDecision(context.Background(), metadata, vaneTransportUDP, false, false)
+	require.True(t, decision.stale, "a superseded generation must mark its decision stale")
+	require.Equal(t, fallback.Name(), decision.proxy.Name())
+
+	_, err := oldGroup.ListenPacketContext(context.Background(), metadata)
+	require.ErrorIs(t, err, errVaneStaleGroup, "a stale group must refuse the packet conn")
+	require.Zero(t, fallbackDialed.Load(), "no direct fallback packet conn may escape a stale group")
+	require.Zero(t, memberDialed.Load(), "no member packet conn may be opened by a stale group")
+
+	// A live generation still opens a packet conn normally (control).
+	packetConn, err := newGroup.ListenPacketContext(context.Background(), metadata)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), memberDialed.Load())
+	if packetConn != nil {
+		_ = packetConn.Close()
+	}
+}
