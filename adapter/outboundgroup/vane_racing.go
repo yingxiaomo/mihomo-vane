@@ -361,7 +361,12 @@ type vaneRacingRuntime struct {
 	reprobeDone         chan struct{}
 	reprobeBatchTimeout time.Duration
 	reprobeLastAttempt  map[vaneMemberLease]time.Time
-	reprobeInFlight     map[vaneMemberLease]struct{}
+	// reprobeInFlight maps a member to the attempt token of the batch that owns
+	// it. A batch that times out clears its own tokens; a late probe compares
+	// its token and must neither delete a newer batch's mark nor overwrite its
+	// capability evidence.
+	reprobeInFlight   map[vaneMemberLease]uint64
+	reprobeAttemptSeq uint64
 }
 
 func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
@@ -404,7 +409,7 @@ func newVaneRacingRuntime() vaneRacingRuntime {
 		reservations:        make(map[uint64]vaneBudgetReservation),
 		livenessPending:     make(map[vaneLivenessKey]struct{}),
 		reprobeLastAttempt:  make(map[vaneMemberLease]time.Time),
-		reprobeInFlight:     make(map[vaneMemberLease]struct{}),
+		reprobeInFlight:     make(map[vaneMemberLease]uint64),
 		reprobeBatchTimeout: vaneReprobeBatchTimeout,
 	}
 }
@@ -1516,6 +1521,16 @@ func (a *Vane) abandonReservations(tickets []vaneBudgetTicket) {
 // directly. A ticket whose ledger entry is gone (already abandoned or reaped)
 // must NOT deduct reserved again - that would steal from other live
 // reservations - but the bytes really were transferred, so used still grows.
+//
+// HARD-CAP: that late charge must not breach the hourly pool. After abandon or
+// reap the freed bytes can already be reserved again by another probe, so
+// booking the old probe's full actual on top of them would let used exceed
+// budgetBytesHour (and the sub-quota slice). The charge is therefore clamped
+// to the headroom left after the release: budgetBytesHour - used - reserved,
+// and the matching sub-quota headroom. For a live reservation the headroom is
+// always at least its own reservation, so this is a no-op on the normal path;
+// for an abandoned ticket it means a late probe can only spend what nobody
+// else holds, and the invariant used+reserved <= limit holds on every path.
 func (a *Vane) settleBudgetLocked(ticket vaneBudgetTicket, actual int64, kind vaneBudgetKind) {
 	reserved := ticket.bytes
 	if actual < 0 {
@@ -1545,6 +1560,7 @@ func (a *Vane) settleBudgetLocked(ticket vaneBudgetTicket, actual int64, kind va
 		}
 		delete(a.racingRuntime.reservations, ticket.id)
 	}
+	actual = a.clampSettlementToHeadroomLocked(actual, kind, reserved)
 	budget.used += actual
 	switch kind {
 	case vaneBudgetKindCapacity:
@@ -1553,6 +1569,56 @@ func (a *Vane) settleBudgetLocked(ticket vaneBudgetTicket, actual int64, kind va
 		budget.reprobeUsed += actual
 	}
 	a.racingRuntime.mu.Unlock()
+}
+
+// clampSettlementToHeadroomLocked bounds one settlement charge by the bytes
+// still unreserved in the hourly pool and, for auxiliary probes, in their
+// sub-quota slice. Caller holds racingRuntime.mu.
+func (a *Vane) clampSettlementToHeadroomLocked(actual int64, kind vaneBudgetKind, reserved int64) int64 {
+	if actual <= 0 {
+		return 0
+	}
+	limit := a.racing.budgetBytesHour
+	if limit <= 0 {
+		return actual
+	}
+	budget := &a.racingRuntime.budget
+	headroom := limit - budget.used - budget.reserved
+	switch kind {
+	case vaneBudgetKindCapacity:
+		if auxiliary := auxiliaryHeadroomLocked(limit, vaneRacingCapacityBudgetDivisor, reserved, budget.capacityUsed, budget.capacityReserved); auxiliary < headroom {
+			headroom = auxiliary
+		}
+	case vaneBudgetKindReprobe:
+		if auxiliary := auxiliaryHeadroomLocked(limit, vaneReprobeBudgetDivisor, reserved, budget.reprobeUsed, budget.reprobeReserved); auxiliary < headroom {
+			headroom = auxiliary
+		}
+	}
+	if headroom < 0 {
+		headroom = 0
+	}
+	if actual > headroom {
+		actual = headroom
+	}
+	return actual
+}
+
+// auxiliaryHeadroomLocked mirrors reserveAuxiliaryBudgetBytesLocked's slice
+// sizing (including its tiny-pool floor of one full probe window) and returns
+// how many bytes remain unreserved in that slice. Caller holds racingRuntime.mu.
+func auxiliaryHeadroomLocked(limit, divisor, reserved, used, outstanding int64) int64 {
+	if divisor <= 0 {
+		return 0
+	}
+	quota := limit / divisor
+	if quota < reserved {
+		quota = reserved
+	}
+	headroom := quota - used - outstanding
+	if headroom < 0 {
+		return 0
+	}
+	return headroom
 }
 
 func (a *Vane) pruneCapabilitiesLocked(now time.Time) {

@@ -181,6 +181,7 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 		type funded struct {
 			candidate vaneReprobeCandidate
 			ticket    vaneBudgetTicket
+			attempt   uint64
 		}
 		var batch []funded
 		denied := false
@@ -201,11 +202,12 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 				denied = true
 				break
 			}
-			if !a.markReprobeAttempt(candidate.member, a.clock.Now()) {
+			attempt, ok := a.markReprobeAttempt(candidate.member, a.clock.Now())
+			if !ok {
 				a.settleReprobeBudget(limits[0], 0)
 				continue
 			}
-			batch = append(batch, funded{candidate: candidate, ticket: limits[0]})
+			batch = append(batch, funded{candidate: candidate, ticket: limits[0], attempt: attempt})
 		}
 		// ABANDON-ON-CANCEL: a probe that ignores cancellation (stuck in
 		// DialContext or a blocking Read) must not pin the batch — and through
@@ -220,7 +222,7 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 		for _, item := range batch {
 			go func(item funded) {
 				defer func() { probeDone <- struct{}{} }()
-				a.probeReprobeCandidate(batchCtx, generation, item.candidate, item.ticket)
+				a.probeReprobeCandidate(batchCtx, generation, item.candidate, item.ticket, item.attempt)
 			}(item)
 		}
 		for waiting := len(batch); waiting > 0; {
@@ -235,7 +237,12 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 				a.abandonReservations(tickets)
 				a.racingRuntime.mu.Lock()
 				for _, item := range batch {
-					delete(a.racingRuntime.reprobeInFlight, item.candidate.member)
+					// Only clear the mark this batch still owns: a probe that
+					// already finished removed its own entry, and a newer
+					// attempt (if any) must keep its token.
+					if token, ok := a.racingRuntime.reprobeInFlight[item.candidate.member]; ok && token == item.attempt {
+						delete(a.racingRuntime.reprobeInFlight, item.candidate.member)
+					}
 				}
 				a.racingRuntime.mu.Unlock()
 				return
@@ -249,29 +256,38 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 	}
 }
 
-func (a *Vane) markReprobeAttempt(member vaneMemberLease, now time.Time) bool {
+// markReprobeAttempt reserves the member's in-flight slot and returns the
+// attempt token that owns it. The token is the proof of ownership a probe must
+// present when it finishes: a batch that timed out clears the mark, so a probe
+// that ignored cancellation returns to find a missing or newer token and drops
+// its result instead of deleting the next batch's mark or publishing stale
+// capability evidence.
+func (a *Vane) markReprobeAttempt(member vaneMemberLease, now time.Time) (uint64, bool) {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
 	if a.racingRuntime.closed {
-		return false
+		return 0, false
 	}
 	if _, ok := a.racingRuntime.reprobeInFlight[member]; ok {
-		return false
+		return 0, false
 	}
-	a.racingRuntime.reprobeInFlight[member] = struct{}{}
+	a.racingRuntime.reprobeAttemptSeq++
+	token := a.racingRuntime.reprobeAttemptSeq
+	a.racingRuntime.reprobeInFlight[member] = token
 	a.racingRuntime.reprobeLastAttempt[member] = now
-	return true
+	return token, true
 }
 
-func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, candidate vaneReprobeCandidate, ticket vaneBudgetTicket) {
+func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, candidate vaneReprobeCandidate, ticket vaneBudgetTicket, attempt uint64) {
 	// No extra timeout wrapper: probeVaneCapability already bounds itself
 	// with vaneRacingProbeTimeout, and ctx carries group Close.
 	result := a.racing.probe(ctx, candidate.proxy, a.racing.url, ticket.bytes)
 	a.settleReprobeBudget(ticket, result.bytes)
 
 	a.racingRuntime.mu.Lock()
-	delete(a.racingRuntime.reprobeInFlight, candidate.member)
+	token, stillOwned := a.racingRuntime.reprobeInFlight[candidate.member]
 	a.racingRuntime.mu.Unlock()
+	owned := stillOwned && token == attempt
 
 	// Diagnostics count the settled (clamped) bytes, the same number the
 	// budget ledger charges, for success, invalid and canceled alike; the
@@ -291,6 +307,20 @@ func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, can
 		age:        result.duration,
 	}
 	valid := result.valid && result.lowerBoundBPS > 0 && !math.IsNaN(result.lowerBoundBPS) && !math.IsInf(result.lowerBoundBPS, 0)
+	if !owned {
+		// A timed-out batch abandoned this attempt (and its reservation): the
+		// mark is gone or now belongs to a newer batch. Drop the result - never
+		// touch the newer in-flight mark and never overwrite capability
+		// evidence with an old measurement.
+		record.kind = "reprobe-probe-canceled"
+		if result.reason == "canceled" || ctx.Err() != nil {
+			record.reason = "canceled"
+		} else {
+			record.reason = "superseded"
+		}
+		a.diagnostics.record(record)
+		return
+	}
 	// Validation (a.mu + learning.mu) and the write (racingRuntime.mu) are
 	// deliberately two critical sections: the lock contract forbids taking
 	// racingRuntime.mu while holding a.mu (see snapshotFreshCapabilities).
@@ -301,21 +331,29 @@ func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, can
 	if valid && a.validateReprobeCandidate(generation, candidate.member) {
 		now := a.clock.Now()
 		recorded := false
+		closed := false
 		a.racingRuntime.mu.Lock()
-		if !a.racingRuntime.closed {
-			// The capability record is the existing probe-evidence archive:
-			// pick folds it in as probeHint and race admission reads it.
-			// Deliberately not observeThroughput: a controlled probe is not
-			// passive traffic, and writing both would double-count one
-			// measurement into the learned estimate and the 7-day peak.
-			a.racingRuntime.capabilities[candidate.member] = vaneCapabilityRecord{
-				lowerBoundBPS: result.lowerBoundBPS,
-				bytes:         result.bytes,
-				capHit:        result.capHit,
-				observedAt:    now,
+		// Re-check ownership under the same lock as the write: a batch timeout
+		// could have fired while validation ran (a.mu cannot nest inside
+		// racingRuntime.mu), in which case this result is already stale.
+		if token, ok := a.racingRuntime.reprobeInFlight[candidate.member]; ok && token == attempt {
+			delete(a.racingRuntime.reprobeInFlight, candidate.member)
+			closed = a.racingRuntime.closed
+			if !closed {
+				// The capability record is the existing probe-evidence archive:
+				// pick folds it in as probeHint and race admission reads it.
+				// Deliberately not observeThroughput: a controlled probe is not
+				// passive traffic, and writing both would double-count one
+				// measurement into the learned estimate and the 7-day peak.
+				a.racingRuntime.capabilities[candidate.member] = vaneCapabilityRecord{
+					lowerBoundBPS: result.lowerBoundBPS,
+					bytes:         result.bytes,
+					capHit:        result.capHit,
+					observedAt:    now,
+				}
+				a.pruneCapabilitiesLocked(now)
+				recorded = true
 			}
-			a.pruneCapabilitiesLocked(now)
-			recorded = true
 		}
 		a.racingRuntime.mu.Unlock()
 		if recorded {
@@ -324,10 +362,21 @@ func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, can
 			return
 		}
 		record.kind = "reprobe-probe-canceled"
-		record.reason = "group-closed"
+		if closed {
+			record.reason = "group-closed"
+		} else {
+			record.reason = "superseded"
+		}
 		a.diagnostics.record(record)
 		return
 	}
+	// Valid but superseded generation, or an invalid/canceled probe: release
+	// the mark only if it is still ours (a timed-out batch already cleared it).
+	a.racingRuntime.mu.Lock()
+	if token, ok := a.racingRuntime.reprobeInFlight[candidate.member]; ok && token == attempt {
+		delete(a.racingRuntime.reprobeInFlight, candidate.member)
+	}
+	a.racingRuntime.mu.Unlock()
 	if valid {
 		record.kind = "reprobe-probe-canceled"
 		record.reason = "stale-generation"

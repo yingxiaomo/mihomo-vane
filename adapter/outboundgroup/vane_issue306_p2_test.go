@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,7 +168,14 @@ func TestVaneReprobeBatchDeadlineClearsRunning(t *testing.T) {
 	group.racingRuntime.reprobeBatchTimeout = 80 * time.Millisecond
 	group.racingRuntime.mu.Unlock()
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	t.Cleanup(func() {
+		close(release)
+		// Let the probe goroutine finish its post-probe path (settle, ownership
+		// check, diagnostic) before the rig's Close cleanup runs.
+		require.Eventually(t, func() bool {
+			return countVaneEvents(group, "reprobe-probe-canceled", "canceled") > 0
+		}, 2*time.Second, time.Millisecond, "the released probe must finish before Close")
+	})
 	started := make(chan struct{}, 1)
 	group.racing.probe = func(_ context.Context, _ C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
 		started <- struct{}{}
@@ -197,9 +205,10 @@ func TestVaneReprobeBatchDeadlineClearsRunning(t *testing.T) {
 	runtime.mu.Unlock()
 }
 
-// P2-9(b): the capacity goroutine's deferred collector must clear
-// f.verifying on every exit path, including a probe that exits on context
-// cancellation instead of returning a verdict.
+// P2-9(b): the capacity goroutine's deferred collector is the only owner of
+// clearing f.verifying (applyCapacityVerdict no longer touches it), so this
+// test fails if the defer is removed even though the probe returns an ordinary
+// unmeasured outcome.
 func TestVaneCapacityVerifyingClearedOnContextCancel(t *testing.T) {
 	group, _, flow := newVaneObservationRig(t, vaneSwitchLive)
 	group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour << 20
@@ -228,23 +237,268 @@ func TestVaneCapacityVerifyingClearedOnContextCancel(t *testing.T) {
 
 // P2-9(c): a synchronous 5s liveness handshake must not pin the watchdog tick.
 // The worker waits only vaneLivenessSyncWait; a hanging peer is reported
-// unverified and the tick proceeds without a switch.
+// unverified and the tick proceeds without a switch. The bound is generous
+// (4s for a 1s sync wait) so slow CI does not flake, yet still catches a
+// regression that waits for the full 5s handshake timeout.
 func TestVaneLivenessHandshakeDoesNotPinTick(t *testing.T) {
 	rig := newVaneIdleSocketRig(t, "beta")
 	rig.deliver(rig.idle, 40_000_000)
-	rig.group.racing.liveness = func(ctx context.Context, _ C.Proxy, _ string, _ uint16) bool {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	entered := make(chan struct{}, 1)
+	rig.group.racing.liveness = func(_ context.Context, _ C.Proxy, _ string, _ uint16) bool {
 		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(5 * time.Second):
-			return false
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return false
+	}
+	t.Cleanup(func() {
+		unblock()
+		// The background handshake records its verdict and clears its pending
+		// mark after the stub returns; let it finish before the rig's Close
+		// cleanup runs.
+		require.Eventually(t, func() bool {
+			rig.group.racingRuntime.mu.Lock()
+			defer rig.group.racingRuntime.mu.Unlock()
+			return len(rig.group.racingRuntime.livenessPending) == 0
+		}, 2*time.Second, time.Millisecond, "the released handshake must finish before Close")
+	})
+	rig.clock.Advance(stallToleranceForTest(t, rig.idle) + 10*time.Second)
+	returned := make(chan struct{})
+	go func() {
+		rig.idle.observeSyntheticStall(rig.clock.Now())
+		close(returned)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the watchdog never started its liveness handshake")
+	}
+	select {
+	case <-returned:
+	case <-time.After(4 * time.Second):
+		unblock()
+		t.Fatal("a hanging handshake held the worker for the full liveness timeout")
+	}
+	require.Empty(t, rig.actions, "an unverified handshake must not switch the flow")
+}
+
+// BLOCKER: after abandon/reap the freed reservation can be re-issued, so a
+// probe that returns late must not book its full actual on top of the new
+// reservations. The late charge is clamped to the unreserved headroom of both
+// the hourly pool and the auxiliary sub-quota slice.
+func TestVaneLateSettleAfterAbandonRespectsHardCap(t *testing.T) {
+	const limit = int64(64 << 20)
+	const per = int64(2 << 20)
+
+	t.Run("race pool", func(t *testing.T) {
+		group, clock, _, _, _ := newVaneRacingEvidenceGroup(t)
+		group.racing.budgetBytesHour = limit
+		now := clock.Now()
+		old := group.reserveRaceBudgetBytes(1, 8<<20, now)
+		require.Len(t, old, 1)
+		group.abandonReservations(old)
+		fresh := group.reserveRaceBudgetBytes(8, 8<<20, now)
+		require.Len(t, fresh, 8, "the abandoned reservation is fully reclaimable")
+		rt := &group.racingRuntime
+
+		group.settleRaceBudget(old[0], 8<<20)
+		rt.mu.Lock()
+		require.LessOrEqual(t, rt.budget.used+rt.budget.reserved, limit,
+			"a late settle must not breach the hourly hard cap")
+		require.Zero(t, rt.budget.used, "fresh reservations hold the whole pool")
+		rt.mu.Unlock()
+
+		for _, ticket := range fresh {
+			group.settleRaceBudget(ticket, ticket.bytes)
+		}
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		require.LessOrEqual(t, rt.budget.used, limit)
+		require.Equal(t, limit, rt.budget.used)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		divisor int64
+		reserve func(group *Vane, count int, per int64, now time.Time) []vaneBudgetTicket
+		settle  func(group *Vane, ticket vaneBudgetTicket, actual int64)
+		usedOf  func(budget *vaneRacingBudget) int64
+		resvOf  func(budget *vaneRacingBudget) int64
+	}{
+		{
+			name: "capacity slice", divisor: vaneRacingCapacityBudgetDivisor,
+			reserve: (*Vane).reserveCapacityBudgetBytes, settle: (*Vane).settleCapacityBudget,
+			usedOf: func(b *vaneRacingBudget) int64 { return b.capacityUsed },
+			resvOf: func(b *vaneRacingBudget) int64 { return b.capacityReserved },
+		},
+		{
+			name: "reprobe slice", divisor: vaneReprobeBudgetDivisor,
+			reserve: (*Vane).reserveReprobeBudgetBytes, settle: (*Vane).settleReprobeBudget,
+			usedOf: func(b *vaneRacingBudget) int64 { return b.reprobeUsed },
+			resvOf: func(b *vaneRacingBudget) int64 { return b.reprobeReserved },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group, clock, _, _, _ := newVaneRacingEvidenceGroup(t)
+			group.racing.budgetBytesHour = limit
+			now := clock.Now()
+			quota := limit / tc.divisor
+			count := int(quota / per)
+			old := tc.reserve(group, 1, per, now)
+			require.Len(t, old, 1)
+			group.abandonReservations(old)
+			fresh := tc.reserve(group, count, per, now)
+			require.Len(t, fresh, count, "the abandoned auxiliary reservation is fully reclaimable")
+			rt := &group.racingRuntime
+
+			tc.settle(group, old[0], per)
+			rt.mu.Lock()
+			require.LessOrEqual(t, tc.usedOf(&rt.budget)+tc.resvOf(&rt.budget), quota,
+				"a late settle must not breach the auxiliary sub-quota")
+			require.Zero(t, tc.usedOf(&rt.budget), "fresh reservations hold the whole slice")
+			rt.mu.Unlock()
+
+			for _, ticket := range fresh {
+				tc.settle(group, ticket, ticket.bytes)
+			}
+			rt.mu.Lock()
+			defer rt.mu.Unlock()
+			require.Equal(t, quota, tc.usedOf(&rt.budget))
+			require.LessOrEqual(t, tc.usedOf(&rt.budget), quota)
+			require.LessOrEqual(t, rt.budget.used, limit)
+		})
+	}
+}
+
+// SHOULD-FIX: a probe that outlives its batch deadline must not delete the
+// next batch's in-flight mark, overwrite its capability evidence, or deduct
+// its reservation a second time when it finally returns.
+func TestVaneReprobeTimeoutLateProbeDropsResult(t *testing.T) {
+	alpha := newVaneTestProxy("alpha", true, true)
+	group, clock := newVaneReprobeGroup(t, alpha)
+	rt := &group.racingRuntime
+	rt.mu.Lock()
+	rt.reprobeBatchTimeout = 80 * time.Millisecond
+	rt.mu.Unlock()
+
+	releaseFirst := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	var releaseFirstOnce, releaseSecondOnce sync.Once
+	unblockFirst := func() { releaseFirstOnce.Do(func() { close(releaseFirst) }) }
+	unblockSecond := func() { releaseSecondOnce.Do(func() { close(releaseSecond) }) }
+	started := make(chan int, 2)
+	var calls atomic.Int32
+	group.racing.probe = func(_ context.Context, _ C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
+		call := calls.Add(1)
+		started <- int(call)
+		if call == 1 {
+			<-releaseFirst
+			return vaneProbeResult{valid: true, reason: "cap-hit", bytes: limit, duration: time.Second, lowerBoundBPS: 99_000_000, capHit: true}
+		}
+		<-releaseSecond
+		return vaneProbeResult{valid: true, reason: "cap-hit", bytes: limit, duration: time.Second, lowerBoundBPS: 20_000_000, capHit: true}
+	}
+	t.Cleanup(func() {
+		unblockFirst()
+		unblockSecond()
+		rt.mu.Lock()
+		done := rt.reprobeDone
+		rt.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	})
+	inFlightToken := func() (uint64, bool) {
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		for member, token := range rt.reprobeInFlight {
+			if member.name == "alpha" {
+				return token, true
+			}
+		}
+		return 0, false
+	}
+	waitStarted := func(want int) {
+		t.Helper()
+		select {
+		case call := <-started:
+			require.Equal(t, want, call)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("probe call %d never started", want)
 		}
 	}
-	rig.clock.Advance(stallToleranceForTest(t, rig.idle) + 10*time.Second)
-	start := time.Now()
-	rig.idle.observeSyntheticStall(rig.clock.Now())
-	elapsed := time.Since(start)
-	require.Less(t, elapsed, 2*time.Second,
-		"a hanging handshake must not hold the worker for the full liveness timeout")
-	require.Empty(t, rig.actions, "an unverified handshake must not switch the flow")
+	waitBatchDone := func() {
+		t.Helper()
+		rt.mu.Lock()
+		done := rt.reprobeDone
+		rt.mu.Unlock()
+		require.NotNil(t, done)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch did not finish")
+		}
+	}
+
+	clock.Advance(vaneReprobeInitialDelay)
+	require.True(t, group.maybeScheduleReprobe(clock.Now()))
+	waitStarted(1)
+	waitBatchDone() // the 80ms batch deadline fires while call 1 ignores ctx
+	rt.mu.Lock()
+	require.False(t, rt.reprobeRunning)
+	require.Empty(t, rt.reprobeInFlight)
+	rt.mu.Unlock()
+
+	// Next interval: the timed-out member is due again (attempt cooldown elapsed).
+	rt.mu.Lock()
+	rt.reprobeBatchTimeout = 5 * time.Second
+	rt.mu.Unlock()
+	clock.Advance(vaneReprobeAttemptCooldown + time.Minute)
+	require.True(t, group.maybeScheduleReprobe(clock.Now()))
+	waitStarted(2)
+	newToken, ok := inFlightToken()
+	require.True(t, ok, "the second batch owns a fresh in-flight token")
+	require.NotZero(t, newToken)
+
+	// Let the abandoned probe return its old (fast) measurement.
+	unblockFirst()
+	require.Eventually(t, func() bool {
+		return countVaneEvents(group, "reprobe-probe-canceled", "") > 0 ||
+			countVaneEvents(group, "reprobe-probe-success", "") > 0
+	}, 2*time.Second, time.Millisecond, "the late probe must finish its post-probe path")
+
+	gotToken, stillInFlight := inFlightToken()
+	require.True(t, stillInFlight, "the late probe must not delete the newer batch's in-flight mark")
+	require.Equal(t, newToken, gotToken)
+	_, hasCapability := vaneReprobeCapability(group, "alpha")
+	require.False(t, hasCapability, "the late probe must not publish capability evidence")
+
+	rt.mu.Lock()
+	require.Equal(t, vaneVerifyProbeBytes, rt.budget.reprobeReserved, "the late settle must not deduct the newer reservation")
+	require.Equal(t, vaneVerifyProbeBytes, rt.budget.reserved)
+	require.LessOrEqual(t, rt.budget.reprobeUsed+rt.budget.reprobeReserved, int64(64<<20)/vaneReprobeBudgetDivisor)
+	require.LessOrEqual(t, rt.budget.used, int64(64<<20))
+	rt.mu.Unlock()
+
+	// The newer probe lands normally and publishes its own (slower) evidence.
+	unblockSecond()
+	waitBatchDone()
+	record, hasCapability := vaneReprobeCapability(group, "alpha")
+	require.True(t, hasCapability, "the owning probe publishes its capability")
+	require.Equal(t, 20_000_000.0, record.lowerBoundBPS)
+	_, stillInFlight = inFlightToken()
+	require.False(t, stillInFlight)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	require.False(t, rt.reprobeRunning)
+	require.Zero(t, rt.budget.reprobeReserved)
+	require.Equal(t, int64(4<<20), rt.budget.reprobeUsed, "each probe's read bytes are booked once")
+	require.LessOrEqual(t, rt.budget.reprobeUsed, int64(64<<20)/vaneReprobeBudgetDivisor)
 }

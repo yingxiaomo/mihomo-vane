@@ -341,18 +341,10 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 	f.mu.Unlock()
 
 	proxy := a.proxyForNode(f.candidate, f.identity)
-	// No defer fallback is needed here, unlike the race preflight and the
-	// re-probe batch: this goroutine has no collector to block on and every
-	// wait inside it is bounded (the probe carries vaneRacingProbeTimeout on
-	// its own ctx), and applyCapacityVerdict — currently the only exit —
-	// always clears f.verifying. A defer would only repeat that clear on the
-	// paths this function takes today; it would start to earn its keep with an
-	// early return (or a recovered panic), so add it together with such a
-	// change.
 	go func() {
 		// COLLECT: always clear verifying when this goroutine exits, including a
-		// panic or a future early return. applyCapacityVerdict clears it today,
-		// but the guarantee must not depend on every exit path remembering to.
+		// panic or a future early return. This deferred collector is the sole
+		// owner of clearing verifying; verdict application no longer touches it.
 		defer func() {
 			f.mu.Lock()
 			f.verifying = false
@@ -431,8 +423,10 @@ type vaneCapacityOutcome struct {
 // measured non-paced verdict ends the low episode as node-limited and
 // confirms the pending loss/latency/steady-slow windows the check was
 // arbitrating, writing the degraded evidence they held back. An unmeasured
-// outcome only releases the in-flight flag and fails open the same way:
-// verification that never measured must not silence the signal.
+// outcome fails open the same way: verification that never measured must not
+// silence the signal. Clearing f.verifying is owned solely by the capacity
+// goroutine's deferred collector in verifyFlowCapacity, so every exit path -
+// including a panic or an early return - releases the in-flight flag.
 func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome, epoch uint64) bool {
 	f.mu.Lock()
 	if epoch != f.capacityEpoch {
@@ -440,11 +434,9 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 		// closed, or started a new round. A stale verdict must not write
 		// limitedAt, confirm pending windows the new round owns, or drop a
 		// streak/race the new round already built.
-		f.verifying = false
 		f.mu.Unlock()
 		return false
 	}
-	f.verifying = false
 	if !outcome.measured {
 		// Unmeasured: fail open — the pending windows count as the old line
 		// would have counted them.
