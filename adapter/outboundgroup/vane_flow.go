@@ -897,13 +897,16 @@ func (f *vaneFlow) observeBackloggedStall(silence, age time.Duration, totalBytes
 // volume (smallFlow, or the zero-sample branch): below the line a small
 // keep-alive is still rescued by its score (never a probe), and a flow that
 // delivered a real amount is a plausible idle client — both stay untouched.
-// This only DECIDES to escalate; it does not consume the one shot. The marker
-// is set when the race is actually scheduled (scheduleRaceWithCooldown): a
-// tick the budget, throttle or no-winner cooldown rejected must not burn the
-// flow's only long-stall race before anything was scheduled. The race engine
-// bounds the actual spend (in-flight, no-winner cooldown, hour). The
-// long-stall-escalated diagnostic is emitted there too, so its counter stays
-// equal to the races actually scheduled rather than the decisions retried.
+// This only DECIDES to escalate; it does not consume the one shot. The claim
+// is taken when the race is actually scheduled (scheduleRaceWithCooldown sets
+// longStallPending to the race token): a tick the budget, throttle or
+// no-winner cooldown rejected must not burn the flow's only long-stall race
+// before anything was scheduled. Only a plan that commits turns the claim
+// into the spent shot (settleLongStallRace); every other outcome releases it
+// so a later tick can retry. The race engine bounds the actual spend
+// (in-flight, no-winner cooldown, hour). The long-stall-escalated diagnostic
+// is emitted at scheduling too, so its counter stays equal to the races
+// actually scheduled rather than the decisions retried.
 func (f *vaneFlow) escalateLongStall(lowVolume bool, now time.Time, silence time.Duration) bool {
 	if !lowVolume || silence < vaneLongStallSilence {
 		return false
@@ -919,9 +922,9 @@ func (f *vaneFlow) escalateLongStall(lowVolume bool, now time.Time, silence time
 	return true
 }
 
-// vaneSiblingLiveness is how recently another flow to the same bucket on the
-// same node must have delivered a healthy window for a silent flow to read as
-// an idle client rather than a stalled node.
+// vaneSiblingLiveness is how recently another flow to the same host:port
+// target on the same node must have delivered a healthy window for a silent
+// flow to read as an idle client rather than a stalled node.
 const vaneSiblingLiveness = vaneFastGrace
 
 // IDLE-SOCKET: the watchdog cannot tell a finished transfer that sits in
@@ -1602,7 +1605,8 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 		// instead of scheduling a race, so a plan that cannot commit (already
 		// aborted, switch budget or cooldown) must be free to retry on the next
 		// tick. The aborted flag and the switch budget bound those retries;
-		// only a scheduled race spends the shot (scheduleRaceWithCooldown).
+		// a long-stall race spends the shot only if its plan commits
+		// (settleLongStallRace); scheduling just claims it.
 		f.completeReconnectPlan(&plan, sample, lowWindows)
 		return f.policyActionForPlan(plan, sample, lowWindows, true)
 	}
@@ -1816,6 +1820,9 @@ func (f *vaneFlow) scheduleRaceWithCooldown(sample vaneThroughputObservation, lo
 			return
 		}
 		plan := f.raceReconnectPlan(result, sample, lowWindows, skipReconnectCooldown)
+		if longStallClaim {
+			plan.longStallToken = token
+		}
 		f.group.diagnostics.record(vaneDiagnosticRecord{
 			kind: "handoff-would-commit", reason: result.source, handoffID: result.taskID,
 			leaseID: vaneRaceLeaseID(result.request.generation, result.taskID), target: f.target,
@@ -1909,12 +1916,12 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 	return func() bool {
 		committed := false
 		defer func() {
-			if !committed {
+			if !committed && plan.longStallToken != 0 {
 				// P2-3 (#306): a plan that did not commit did not spend the
-				// long-stall one shot. Release it so a later synthetic window
-				// can retry once cooldown/budget recover, rather than leaving
-				// the flow permanently blocked after one rejected attempt.
-				f.resetLongStallEscalated()
+				// long-stall one shot. Release only the claim this plan owns
+				// (plan.longStallToken): an unrelated action failing while a
+				// long-stall race is in flight must not clear its claim.
+				f.settleLongStallRace(plan.longStallToken, false)
 			}
 		}()
 		f.mu.Lock()
@@ -2025,21 +2032,6 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 		committed = true
 		return true
 	}
-}
-
-// resetLongStallEscalated releases the flow's long-stall one shot and any
-// in-flight claim so a race that never committed (no winner, a dropped
-// callback, or a commit the gates rejected) does not permanently block the
-// rescue. Cooldown and the race engine's budget still bound a retry; this only
-// stops a single failed attempt from being final. P2-3 (#306).
-func (f *vaneFlow) resetLongStallEscalated() {
-	if f == nil {
-		return
-	}
-	f.mu.Lock()
-	f.longStallEscalated = false
-	f.longStallPending = 0
-	f.mu.Unlock()
 }
 
 // settleLongStallRace records the outcome of the long-stall race that holds
@@ -2443,6 +2435,11 @@ type vaneReconnectPlan struct {
 	// commit hash-pin re-check uses the same values so PROCESS / IN-NAME /
 	// SRC rules match the same request pick saw (PIN-METADATA).
 	metadata *C.Metadata
+	// longStallToken is the race token of the long-stall claim this plan owns
+	// (0 = none). Only that claim may be released when the action fails: an
+	// unconditional clear would drop a long-stall race another action is still
+	// running.
+	longStallToken uint64
 }
 
 // SWITCH-LEDGER: one record per target answers every "may we switch again?"

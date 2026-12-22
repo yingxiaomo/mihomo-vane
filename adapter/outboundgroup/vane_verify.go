@@ -362,10 +362,11 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 
 // vaneCapacityOutcome is the result of one capacity check. measured is false
 // when the node was not actually tested (no proxy, no budget, or a probe that
-// returned no valid rate); such an outcome fails open (see
-// applyCapacityVerdict) instead of ending the low episode. windowBPS is the
-// window rate the check arbitrated: on a paced verdict it is the rate the
-// client chose, so it becomes the flow's steady rate.
+// returned no valid rate); such an outcome only clears the pending-window
+// marker (see applyCapacityVerdict) instead of ending the low episode.
+// windowBPS is the window rate the check arbitrated: on a paced verdict it is
+// the rate the client chose, recorded as the pacedBPS vouch rate, not as the
+// flow's steady rate.
 type vaneCapacityOutcome struct {
 	measured  bool
 	paced     bool
@@ -384,8 +385,9 @@ type vaneCapacityOutcome struct {
 // measured non-paced verdict ends the low episode as node-limited and
 // confirms the pending loss/latency/steady-slow windows the check was
 // arbitrating, writing the degraded evidence they held back. An unmeasured
-// outcome only releases the in-flight flag and fails open the same way:
-// verification that never measured must not silence the signal.
+// outcome only releases the in-flight flag and clears pendingSignalLows: it
+// must not promote the pending windows into the streak (pendingSignalLows ->
+// lowWindows) — a probe that never measured is not a limited verdict.
 func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome, epoch uint64) bool {
 	f.mu.Lock()
 	if epoch != f.capacityEpoch {
@@ -422,7 +424,8 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 		return true
 	}
 	// Paced: the client is pacing itself. The window rate it was paced at is
-	// the flow's own demand, so it becomes the steady rate.
+	// the flow's own demand: record it as the paced vouch's rate (pacedBPS),
+	// not as the steadyBPS EMA.
 	f.pacedAt = now
 	if f.pacedChecks < 60 {
 		f.pacedChecks++

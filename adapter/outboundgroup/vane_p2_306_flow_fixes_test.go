@@ -87,6 +87,7 @@ func TestVaneP2LongStallResetsAfterNoWinner(t *testing.T) {
 func TestVaneP2LongStallResetsAfterCommitRejected(t *testing.T) {
 	group, _, flow, plan := newSyncRecheckFlow(t)
 	plan.challenger = "ghost"
+	plan.longStallToken = 7
 	flow.mu.Lock()
 	flow.lowWindows = 3
 	flow.longStallEscalated = true
@@ -99,6 +100,26 @@ func TestVaneP2LongStallResetsAfterCommitRejected(t *testing.T) {
 		"a rejected commit must release the long-stall one shot")
 	require.False(t, vaneFlowLongStallPending(flow),
 		"a rejected commit must release any in-flight long-stall claim too")
+	require.Equal(t, uint64(1), group.VaneDiagnostics().Rejections["challenger-unhealthy"])
+}
+
+// P2-3 (#306) follow-up (#309 review): the failed-commit release is token
+// scoped. An unrelated policy action (no longStallToken) that fails must not
+// clear a long-stall claim another race holds in flight.
+func TestVaneP2PolicyActionFailureKeepsForeignLongStallClaim(t *testing.T) {
+	group, _, flow, plan := newSyncRecheckFlow(t)
+	plan.challenger = "ghost"
+	flow.mu.Lock()
+	flow.lowWindows = 3
+	flow.longStallPending = 7
+	flow.mu.Unlock()
+
+	action := flow.policyActionForPlan(plan, syncRecheckSample(), 3, true)
+	require.False(t, action(), "an unhealthy challenger rejects the commit")
+	flow.mu.Lock()
+	require.Equal(t, uint64(7), flow.longStallPending,
+		"an unrelated failed action must not clear the in-flight long-stall claim")
+	flow.mu.Unlock()
 	require.Equal(t, uint64(1), group.VaneDiagnostics().Rejections["challenger-unhealthy"])
 }
 
@@ -145,8 +166,9 @@ func TestVaneP2StarvingPlanStillRechecksRecovery(t *testing.T) {
 }
 
 // P2-7 (#306): a segment that blows past max-age must publish the stale
-// segment's empty window (zero bytes, its real duration) before it resets, so
-// noteEmptyWindow / the §E valve still count the trickle the reset dropped.
+// segment's empty window (its own byte count, its real duration) before it
+// resets, so noteEmptyWindow / the §E valve still count the trickle the reset
+// dropped.
 func TestVaneP2SegmentMaxAgeResetEmitsEmptyWindow(t *testing.T) {
 	clock := newVaneConnTestClock()
 	controlled := newVaneControlledConn(&vaneConnTestConn{}, clock, nil, nil, nil)
@@ -167,9 +189,39 @@ func TestVaneP2SegmentMaxAgeResetEmitsEmptyWindow(t *testing.T) {
 	observed.observeRead(start.Add(61*time.Second), 1024, true) // >2s gap and >60s age
 
 	require.Len(t, got, 1, "a max-age reset must publish the stale segment's empty window")
-	require.Zero(t, got[0].bytes, "the stale segment delivered nothing in this window")
+	require.EqualValues(t, 1024, got[0].bytes, "the stale window carries the segment's own byte count, not zero")
 	require.GreaterOrEqual(t, got[0].age, 60*time.Second,
 		"the empty window carries the stale segment's real duration")
+}
+
+// P2-7 boundary (#309 review): the stale segment's own bytes still go through
+// noteEmptyWindow's RATE gate. A stale window that carried a real trickle
+// (16 KiB over 61 s, ~2.1 kbps) clears the streak; zeroing the count made
+// every stale window count as empty.
+func TestVaneP2SegmentMaxAgeEmptyWindowKeepsRealTrickle(t *testing.T) {
+	clock := newVaneConnTestClock()
+	controlled := newVaneControlledConn(&vaneConnTestConn{}, clock, nil, nil, nil)
+	observed, ok := controlled.(*vaneObservedConn)
+	require.True(t, ok)
+
+	var gotBytes int64
+	var gotAge time.Duration
+	observed.setOnEmptyWindow(func(bytes int64, age time.Duration) {
+		gotBytes, gotAge = bytes, age
+	})
+
+	start := clock.Now()
+	observed.observeRead(start, 16*1024, true)                  // seeds the stale segment
+	observed.observeRead(start.Add(61*time.Second), 1024, true) // >2s gap and >60s age
+	require.Equal(t, int64(16*1024), gotBytes,
+		"the stale window reports the segment's own byte count")
+
+	_, _, _, _, _, flow, _, _, _, _ := newValveRig(t, 2_000_000)
+	flow.noteEmptyWindow(0, vaneThroughputWindow)
+	require.Equal(t, 1, vaneP2ValveStreak(flow))
+	flow.noteEmptyWindow(gotBytes, gotAge)
+	require.Zero(t, vaneP2ValveStreak(flow),
+		"a real trickle in the stale window must clear the streak, not count as empty")
 }
 
 // #307 P2-2: an unmeasured capacity verdict must only clear the pending marker.
