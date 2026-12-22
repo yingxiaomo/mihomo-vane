@@ -209,15 +209,17 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 			}
 			batch = append(batch, funded{candidate: candidate, ticket: limits[0], attempt: attempt})
 		}
-		// ABANDON-ON-CANCEL: a probe that ignores cancellation (stuck in
+		// ABANDON-ON-DEADLINE: a probe that ignores cancellation (stuck in
 		// DialContext or a blocking Read) must not pin the batch — and through
 		// it reprobeRunning — until it decides to return. The completion
 		// channel is buffered per goroutine, so a late send after this function
 		// has returned never blocks, and no extra waiter goroutine is needed.
-		// ctx here is the group's racing context, so cancellation means Close:
-		// clearing the batch's in-flight marks cannot admit a duplicate attempt
-		// (markReprobeAttempt rejects while closed) and the abandoned probe's
-		// own delete is idempotent.
+		// The select below fires on the batch deadline (batchCtx's own timeout)
+		// or group Close. Either way the marks this batch still owns are
+		// cleared, and a duplicate attempt cannot start while the marks exist
+		// (a closed group also rejects markReprobeAttempt); a probe that returns
+		// later finds its token gone and drops its result instead of deleting a
+		// newer batch's mark.
 		probeDone := make(chan struct{}, len(batch))
 		for _, item := range batch {
 			go func(item funded) {

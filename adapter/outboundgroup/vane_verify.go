@@ -48,6 +48,17 @@ const (
 	// (#230) while staying far below the 5s liveness timeout, so a peer that
 	// never answers cannot hold the tick for the full timeout.
 	vaneLivenessSyncWait = time.Second
+	// vaneLivenessPendingTTL bounds how long a pending handshake mark blocks a
+	// retry for the same key. A background handshake clears its mark when it
+	// returns; one stuck past its own timeout (a peer that ignores the context)
+	// would otherwise dedupe every later tick forever, starving that key. An
+	// entry older than this is treated as abandoned and replaced.
+	vaneLivenessPendingTTL = vaneLivenessTimeout + vaneLivenessSyncWait
+	// vaneCapacityAbandonGrace is how long past its own probe timeout the
+	// capacity collector waits before abandoning a probe that ignored its
+	// cancellation. It only needs to cover the gap between the context
+	// deadline and a well-behaved probe reacting to it.
+	vaneCapacityAbandonGrace = 2 * time.Second
 	// vaneVerifyProbeBytes caps the capacity check behind a low window. It
 	// must exceed the probe warmup (vaneRacingProbeWarmup, 1MiB) by enough
 	// tail to measure steady state: at 1MiB the whole transfer was TCP
@@ -200,18 +211,27 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if cached && !state.at.IsZero() && now.Sub(state.at) < state.trust {
 		return !state.ok, true
 	}
-	if !a.claimLivenessSlot() {
-		return false, false
-	}
-	// DEDUP: if a handshake for this key is already in flight, do not start
-	// another; treat this tick as unverified and let the running one land.
+	// DEDUP-FIRST: if a handshake for this key is already in flight, do not
+	// claim one of the tick's scarce slots for a duplicate — that would let a
+	// handful of duplicate keys starve every other key's check. A pending mark
+	// carries the time it was claimed; one older than vaneLivenessPendingTTL
+	// belongs to a handshake that never returned (a peer ignoring its context)
+	// and is treated as absent and replaced, so one wedged key cannot block its
+	// own retries forever.
 	a.racingRuntime.mu.Lock()
-	if _, pending := a.racingRuntime.livenessPending[cacheKey]; pending {
+	if claimedAt, pending := a.racingRuntime.livenessPending[cacheKey]; pending && now.Sub(claimedAt) < vaneLivenessPendingTTL {
 		a.racingRuntime.mu.Unlock()
 		return false, false
 	}
-	a.racingRuntime.livenessPending[cacheKey] = struct{}{}
+	a.racingRuntime.livenessPending[cacheKey] = now
 	a.racingRuntime.mu.Unlock()
+	if !a.claimLivenessSlot() {
+		// No slot this tick: undo the claim so the next tick can retry at once.
+		a.racingRuntime.mu.Lock()
+		delete(a.racingRuntime.livenessPending, cacheKey)
+		a.racingRuntime.mu.Unlock()
+		return false, false
+	}
 	proxy := a.proxyForNode(f.candidate, f.identity)
 	// ASYNC-HANDSHAKE: run the handshake in the background so a peer that never
 	// answers cannot hold the watchdog worker (and therefore the whole tick)
@@ -350,7 +370,15 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 			f.verifying = false
 			f.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneRacingProbeTimeout)
+		probeTimeout := a.racingRuntime.capacityProbeTimeout
+		if probeTimeout <= 0 {
+			probeTimeout = vaneRacingProbeTimeout
+		}
+		grace := a.racingRuntime.capacityAbandonGrace
+		if grace <= 0 {
+			grace = vaneCapacityAbandonGrace
+		}
+		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, probeTimeout)
 		defer cancel()
 		// Build an explicit outcome. measured=false means the node was never
 		// actually tested (no proxy, no budget, or a probe with no valid rate);
@@ -366,19 +394,37 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				per = limit
 			}
 			if limits := a.reserveCapacityBudgetBytes(1, per, a.clock.Now()); len(limits) > 0 {
-				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0].bytes)
-				a.settleCapacityBudget(limits[0], result.bytes)
-				outcome.bps = result.lowerBoundBPS
-				if result.valid {
-					outcome.measured = true
-					outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*refBPS
-					if outcome.paced {
-						outcome.reason = "paced"
+				ticket := limits[0]
+				// ABANDON-ON-HANG: run the probe in its own goroutine so a probe
+				// that ignores its context (stuck in DialContext or a blocking
+				// Read) cannot keep this collector — and therefore f.verifying —
+				// alive forever. A well-behaved probe returns well inside
+				// probeTimeout; the extra grace only covers reacting to the
+				// deadline. On the bound we abandon the reservation (reclaimable
+				// at once) and report an unmeasured outcome, which fails open.
+				// A later settle from the stuck goroutine cannot double-charge:
+				// settleBudgetLocked sees the ledger entry gone and clamps any
+				// used bytes to the remaining headroom.
+				probeDone := make(chan vaneProbeResult, 1)
+				go func() { probeDone <- a.racing.capacity(ctx, proxy, a.racing.url, ticket.bytes) }()
+				select {
+				case result := <-probeDone:
+					a.settleCapacityBudget(ticket, result.bytes)
+					outcome.bps = result.lowerBoundBPS
+					if result.valid {
+						outcome.measured = true
+						outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*refBPS
+						if outcome.paced {
+							outcome.reason = "paced"
+						} else {
+							outcome.reason = "limited"
+						}
 					} else {
-						outcome.reason = "limited"
+						outcome.reason = "probe-invalid"
 					}
-				} else {
-					outcome.reason = "probe-invalid"
+				case <-time.After(probeTimeout + grace):
+					a.abandonReservations([]vaneBudgetTicket{ticket})
+					outcome.reason = "probe-abandoned"
 				}
 			}
 		}

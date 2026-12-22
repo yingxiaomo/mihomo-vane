@@ -229,9 +229,12 @@ func TestVaneProbeBoundDuration(t *testing.T) {
 // body-read window shrinks to milliseconds, and without the 100ms measurement
 // floor a 4KB body would report an inflated ~32Mbps bound. That bound feeds
 // race verdicts, the capability cache and requiredBPS comparisons, so it must
-// stay conservative (≤1Mbps for 4KB) in both lower-bound branches.
+// stay conservative in both lower-bound branches. On the cap-hit branch the
+// gate is now byte-only (P2-8): a sub-window body is insufficient even when the
+// read took longer than the floor. The read-timeout branch keeps a lower bound
+// only for a body that is at least one identifiable window.
 func TestVaneRacingProbeHeaderSlowBodyFastLowerBound(t *testing.T) {
-	payload := make([]byte, 16*1024)
+	payload := make([]byte, vaneRacingProbeMinEvidenceBytes)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/slow-header-cap":
@@ -243,11 +246,12 @@ func TestVaneRacingProbeHeaderSlowBodyFastLowerBound(t *testing.T) {
 			writer.WriteHeader(http.StatusOK)
 			_, _ = writer.Write(payload[:4096])
 		case "/slow-header-stall":
-			// Same shape, but the probe ends in the read-timeout branch: 4KB
-			// arrive just before the deadline, then the body stalls.
+			// Same shape, but the probe ends in the read-timeout branch. A
+			// full identifiable window arrives, then the body stalls, so the
+			// measured bytes are a genuine (conservative) lower bound.
 			time.Sleep(3900 * time.Millisecond)
 			writer.WriteHeader(http.StatusOK)
-			_, _ = writer.Write(payload[:4096])
+			_, _ = writer.Write(payload)
 			if flusher, ok := writer.(http.Flusher); ok {
 				flusher.Flush()
 			}
@@ -295,23 +299,30 @@ func TestVaneRacingProbeHeaderSlowBodyFastLowerBound(t *testing.T) {
 	require.Zero(t, capResult.lowerBoundBPS)
 
 	timeoutResult := results["/slow-header-stall"]
-	require.True(t, timeoutResult.valid, "bytes read before the deadline still measure the node")
+	require.True(t, timeoutResult.valid, "a full window read before the deadline still measures the node")
 	require.Equal(t, "read-timeout", timeoutResult.reason)
-	require.Equal(t, int64(4096), timeoutResult.bytes)
+	require.Equal(t, vaneRacingProbeMinEvidenceBytes, timeoutResult.bytes)
 	require.GreaterOrEqual(t, timeoutResult.duration, vaneRacingProbeMinDuration, "the measurement floor must hold the duration")
-	require.LessOrEqual(t, timeoutResult.lowerBoundBPS, 1_000_000.0,
-		"4KB over a near-expired budget must clamp instead of inflating the bound")
-	require.InDelta(t, 8*float64(timeoutResult.bytes)/timeoutResult.duration.Seconds(), timeoutResult.lowerBoundBPS, 1,
-		"the lower bound must use the read-timeout formula on the clamped duration")
+	require.LessOrEqual(t, timeoutResult.lowerBoundBPS, 8_000_000.0,
+		"a window over a near-expired budget must stay conservative")
+	require.Positive(t, timeoutResult.lowerBoundBPS)
 }
 
-// PROBE-PARTIAL-001: bytes already read when the probe deadline fires are a
-// proven lower bound, while zero bytes, early-eof and read-error stay invalid.
+// PROBE-PARTIAL-001: a full identifiable window already read when the probe
+// deadline fires is a proven lower bound, while a sub-window partial read,
+// zero bytes, early-eof and read-error stay invalid.
 func TestVaneRacingProbePartialReadIsLowerBound(t *testing.T) {
-	payload := make([]byte, 128*1024)
+	payload := make([]byte, vaneRacingProbeMinEvidenceBytes)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/stall-after-bytes":
+			writer.WriteHeader(http.StatusOK)
+			_, _ = writer.Write(payload)
+			if flusher, ok := writer.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-request.Context().Done()
+		case "/stall-after-small-bytes":
 			writer.WriteHeader(http.StatusOK)
 			_, _ = writer.Write(payload[:64*1024])
 			if flusher, ok := writer.(http.Flusher); ok {
@@ -355,13 +366,22 @@ func TestVaneRacingProbePartialReadIsLowerBound(t *testing.T) {
 	partialCtx, partialCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer partialCancel()
 	result := probeVaneCapabilityWithTLSConfig(partialCtx, proxy, parse("/stall-after-bytes"), 4<<20, &tls.Config{RootCAs: pool})
-	require.True(t, result.valid, "a deadline after bytes arrived must still measure the node")
+	require.True(t, result.valid, "a deadline after a full window arrived must still measure the node")
 	require.Equal(t, "read-timeout", result.reason)
 	require.False(t, result.capHit)
-	require.Equal(t, int64(64*1024), result.bytes)
+	require.Equal(t, vaneRacingProbeMinEvidenceBytes, result.bytes)
 	require.Positive(t, result.lowerBoundBPS)
-	require.InDelta(t, 8*float64(result.bytes)/result.duration.Seconds(), result.lowerBoundBPS, 1,
-		"the lower bound must use the cap-hit formula on the bytes actually read")
+	require.LessOrEqual(t, result.lowerBoundBPS, 8_000_000.0,
+		"a full window over a stalled deadline must stay conservative")
+
+	// P2-8: a sub-window body read before the deadline is not evidence.
+	smallCtx, smallCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer smallCancel()
+	result = probeVaneCapabilityWithTLSConfig(smallCtx, proxy, parse("/stall-after-small-bytes"), 4<<20, &tls.Config{RootCAs: pool})
+	require.False(t, result.valid, "a sub-window partial read must not measure the node")
+	require.Equal(t, "insufficient-window", result.reason)
+	require.Equal(t, int64(64*1024), result.bytes)
+	require.Zero(t, result.lowerBoundBPS)
 
 	zeroCtx, zeroCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer zeroCancel()

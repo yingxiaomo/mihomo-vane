@@ -352,8 +352,11 @@ type vaneRacingRuntime struct {
 	reservations   map[uint64]vaneBudgetReservation
 	reservationSeq uint64
 	// livenessPending dedups in-flight async handshakes: a slow handshake for a
-	// key is not started again by the next tick's workers while it runs.
-	livenessPending map[vaneLivenessKey]struct{}
+	// key is not started again by the next tick's workers while it runs. The
+	// value is the time the handshake was claimed; an entry older than
+	// vaneLivenessPendingTTL belongs to a handshake that never returned, so it
+	// is treated as absent and replaced instead of starving the key forever.
+	livenessPending map[vaneLivenessKey]time.Time
 	// Background re-probe scheduler state. Guarded by mu; the batch itself
 	// runs outside the lock and reports completion through reprobeDone.
 	reprobeNextAt       time.Time
@@ -367,6 +370,13 @@ type vaneRacingRuntime struct {
 	// capability evidence.
 	reprobeInFlight   map[vaneMemberLease]uint64
 	reprobeAttemptSeq uint64
+	// capacityProbeTimeout / capacityAbandonGrace bound one capacity check. The
+	// probe runs in its own goroutine; the collector stops waiting after
+	// timeout+grace, abandons the reservation and lets the deferred collector
+	// clear f.verifying, so a probe that ignores cancellation cannot pin the
+	// flow's verification flag forever. Overridable in tests.
+	capacityProbeTimeout time.Duration
+	capacityAbandonGrace time.Duration
 }
 
 func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
@@ -398,19 +408,21 @@ func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 func newVaneRacingRuntime() vaneRacingRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	return vaneRacingRuntime{
-		ctx:                 ctx,
-		cancel:              cancel,
-		inFlightTargets:     make(map[vaneTargetKey]uint64),
-		activeTasks:         make(map[uint64]context.CancelFunc),
-		capabilities:        make(map[vaneMemberLease]vaneCapabilityRecord),
-		noWinnerUntil:       make(map[vaneTargetKey]time.Time),
-		probeCursors:        make(map[vaneTargetKey]vaneRaceProbeCursor),
-		liveness:            make(map[vaneLivenessKey]vaneLivenessState),
-		reservations:        make(map[uint64]vaneBudgetReservation),
-		livenessPending:     make(map[vaneLivenessKey]struct{}),
-		reprobeLastAttempt:  make(map[vaneMemberLease]time.Time),
-		reprobeInFlight:     make(map[vaneMemberLease]uint64),
-		reprobeBatchTimeout: vaneReprobeBatchTimeout,
+		ctx:                  ctx,
+		cancel:               cancel,
+		inFlightTargets:      make(map[vaneTargetKey]uint64),
+		activeTasks:          make(map[uint64]context.CancelFunc),
+		capabilities:         make(map[vaneMemberLease]vaneCapabilityRecord),
+		noWinnerUntil:        make(map[vaneTargetKey]time.Time),
+		probeCursors:         make(map[vaneTargetKey]vaneRaceProbeCursor),
+		liveness:             make(map[vaneLivenessKey]vaneLivenessState),
+		reservations:         make(map[uint64]vaneBudgetReservation),
+		livenessPending:      make(map[vaneLivenessKey]time.Time),
+		reprobeLastAttempt:   make(map[vaneMemberLease]time.Time),
+		reprobeInFlight:      make(map[vaneMemberLease]uint64),
+		reprobeBatchTimeout:  vaneReprobeBatchTimeout,
+		capacityProbeTimeout: vaneRacingProbeTimeout,
+		capacityAbandonGrace: vaneCapacityAbandonGrace,
 	}
 }
 
@@ -1734,16 +1746,29 @@ func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.D
 	return 8 * float64(total-warmupTotal) / duration.Seconds(), duration
 }
 
-// vaneProbeEvidenceInsufficient reports whether a measured body is too small to
-// be a distinguishable throughput window while also having taken less than the
-// measurement floor's worth of time. In that corner the derived rate is a
-// 100ms-floor artifact rather than a sustained measurement: a truncated
-// reservation, a small ContentLength clamp, or a slow-header-then-body-burst
-// all land here. Such a result must not become a capability or decide a race.
-// A read that took at least vaneRacingProbeMinDuration is a genuine (if
-// conservative) measurement even when it is small, so it stays valid.
+// vaneProbeEvidenceInsufficient reports whether a 2s time-hit window is too
+// small to be a distinguishable throughput window while also having taken less
+// than the measurement floor's worth of time. On the time-hit branch the read
+// necessarily ran the full probe window, so in practice elapsed already exceeds
+// vaneRacingProbeMinDuration and this returns false: a small body there is a
+// slow node and its rate is a conservative lower bound (the formula divides by
+// the whole read), which is safe evidence. The elapsed guard only catches a
+// degenerate early window.
 func vaneProbeEvidenceInsufficient(total int64, elapsed time.Duration) bool {
 	return total < vaneRacingProbeMinEvidenceBytes && elapsed < vaneRacingProbeMinDuration
+}
+
+// vaneProbeCapEvidenceInsufficient reports whether a cap-hit or read-timeout
+// measurement read too few bytes to describe a sustained transfer. Those two
+// branches do NOT get the elapsed exemption above: they end on the byte limit
+// (or a connection deadline) rather than on the 2s window, so a truncated
+// reservation, a small ContentLength clamp, or a slow-header-then-body-burst
+// can finish well past vaneRacingProbeMinDuration while still producing a
+// 100ms-floor rate far above what the node sustains (512KiB over 189ms reads as
+// ~22Mbps). Any body below vaneRacingProbeMinEvidenceBytes is therefore
+// insufficient here — no capability, no instant win, no rate.
+func vaneProbeCapEvidenceInsufficient(total int64) bool {
+	return total < vaneRacingProbeMinEvidenceBytes
 }
 
 func preflightVaneCandidate(ctx context.Context, proxy C.Proxy, endpoint *url.URL, byteLimit int64) vanePreflightResult {
@@ -2154,7 +2179,7 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 		}
 		if total >= byteLimit {
 			elapsed := time.Since(started)
-			if vaneProbeEvidenceInsufficient(total, elapsed) {
+			if vaneProbeCapEvidenceInsufficient(total) {
 				return vaneProbeResult{reason: "insufficient-window", bytes: total, duration: elapsed}
 			}
 			rate, duration := vaneProbeSteadyRate(total, warmupTotal, elapsed, warmupAt.Sub(started))
@@ -2184,7 +2209,7 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 				// header consumed most of the budget the read loop can end almost
 				// immediately, and a tiny duration would inflate the bound.
 				if total > 0 {
-					if vaneProbeEvidenceInsufficient(total, duration) {
+					if vaneProbeCapEvidenceInsufficient(total) {
 						return vaneProbeResult{reason: "insufficient-window", bytes: total, duration: duration}
 					}
 					rate, bound := vaneProbeSteadyRate(total, warmupTotal, duration, warmupAt.Sub(started))

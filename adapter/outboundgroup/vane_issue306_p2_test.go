@@ -502,3 +502,175 @@ func TestVaneReprobeTimeoutLateProbeDropsResult(t *testing.T) {
 	require.Equal(t, int64(4<<20), rt.budget.reprobeUsed, "each probe's read bytes are booked once")
 	require.LessOrEqual(t, rt.budget.reprobeUsed, int64(64<<20)/vaneReprobeBudgetDivisor)
 }
+
+// P2-8 (review #310): the elapsed guard is not a license on the cap-hit branch.
+// A truncated window paced out to 150-200ms takes longer than the 100ms floor,
+// so the old "bytes AND short elapsed" test called it valid and the floor rate
+// (~20Mbps for 512KiB/189ms) became a capability and an instant win. The
+// cap-hit gate is byte-only: any body below the identifiable window is
+// insufficient no matter how long the trickle took.
+func TestVaneProbePacedTruncatedWindowNeverCaps(t *testing.T) {
+	cases := []struct {
+		size   int64
+		chunks int
+		period time.Duration
+	}{
+		{size: 256 << 10, chunks: 8, period: 22 * time.Millisecond},
+		{size: 512 << 10, chunks: 16, period: 11 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(strconv.FormatInt(tc.size, 10), func(t *testing.T) {
+			chunk := tc.size / int64(tc.chunks)
+			server, tlsConfig := newVaneProbeTLSServer(t, func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header().Set("Content-Length", strconv.FormatInt(tc.size, 10))
+				writer.WriteHeader(http.StatusOK)
+				payload := make([]byte, chunk)
+				for index := 0; index < tc.chunks; index++ {
+					if _, err := writer.Write(payload); err != nil {
+						return
+					}
+					if flusher, ok := writer.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					if index+1 < tc.chunks {
+						time.Sleep(tc.period)
+					}
+				}
+			})
+			endpoint, err := url.Parse(server.URL + "/__down?bytes=" + strconv.FormatInt(tc.size, 10))
+			require.NoError(t, err)
+			result := probeVaneCapabilityWithTLSConfig(t.Context(), newVaneNetworkTestProxy("probe"), endpoint, vaneProbeLimitFor(endpoint), tlsConfig)
+			require.False(t, result.valid, "a paced sub-window body must never be a valid capability: %s", result.reason)
+			require.Equal(t, "insufficient-window", result.reason)
+			require.False(t, result.capHit)
+			require.Equal(t, tc.size, result.bytes)
+			require.Zero(t, result.lowerBoundBPS)
+			// Prove this is exactly the case the elapsed exemption used to let
+			// through: the read took at least the measurement floor.
+			require.GreaterOrEqual(t, result.duration, vaneRacingProbeMinDuration)
+			require.False(t, vaneProbeEvidenceInsufficient(tc.size, result.duration),
+				"the old bytes-AND-elapsed gate would have accepted this window")
+			require.True(t, vaneProbeCapEvidenceInsufficient(tc.size))
+		})
+	}
+}
+
+// P2-8 boundary: the byte-only cap gate rejects a sub-window body regardless of
+// elapsed, while the 2s time-hit gate keeps a small slow body as conservative
+// evidence (the rate is divided by the whole read, so it understates).
+func TestVaneProbeEvidenceGateBoundary(t *testing.T) {
+	twoMiB := int64(2 << 20)
+	require.True(t, vaneProbeCapEvidenceInsufficient(vaneRacingProbeMinEvidenceBytes-1))
+	require.False(t, vaneProbeCapEvidenceInsufficient(vaneRacingProbeMinEvidenceBytes))
+	require.True(t, vaneProbeCapEvidenceInsufficient(512<<10),
+		"512KiB is below the identifiable window even after 189ms of pacing")
+	require.False(t, vaneProbeCapEvidenceInsufficient(twoMiB))
+	// A time-hit necessarily runs the probe window, so its small-byte case is
+	// conservative evidence, not a floor artifact.
+	require.False(t, vaneProbeEvidenceInsufficient(twoMiB, vaneRacingProbeDuration))
+	require.True(t, vaneProbeEvidenceInsufficient(1<<20, 10*time.Millisecond),
+		"a degenerate early window still fails the time-hit gate")
+}
+
+// Nit (review #310): a capacity probe that ignores its context entirely must
+// not pin f.verifying forever. The collector gives up after
+// timeout+grace, abandons the reservation so it is reclaimable, and reports an
+// unmeasured outcome; the deferred collector clears the flag.
+func TestVaneCapacityProbeHangClearsVerifying(t *testing.T) {
+	group, _, flow := newVaneObservationRig(t, vaneSwitchLive)
+	group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour << 20
+	endpoint, err := url.Parse("https://speed.example/__down?bytes=33554432")
+	require.NoError(t, err)
+	group.racing.url = endpoint
+	group.racingRuntime.mu.Lock()
+	group.racingRuntime.capacityProbeTimeout = 50 * time.Millisecond
+	group.racingRuntime.capacityAbandonGrace = 50 * time.Millisecond
+	group.racingRuntime.mu.Unlock()
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	started := make(chan struct{}, 1)
+	group.racing.capacity = func(_ context.Context, _ C.Proxy, _ *url.URL, _ int64) vaneProbeResult {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release // ignores ctx entirely
+		return vaneProbeResult{reason: "canceled"}
+	}
+
+	require.Nil(t, flow.observe(vaneThroughputObservation{BitsPerSecond: 2_000_000, TotalBytes: 8 << 20, Age: 20 * time.Second, Delivered: true}))
+	require.Eventually(t, func() bool {
+		flow.mu.Lock()
+		defer flow.mu.Unlock()
+		return flow.verifying
+	}, time.Second, time.Millisecond, "the low window starts a capacity check")
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("capacity probe never started")
+	}
+
+	require.Eventually(t, func() bool {
+		flow.mu.Lock()
+		defer flow.mu.Unlock()
+		return !flow.verifying
+	}, 2*time.Second, time.Millisecond, "a hung capacity probe must not pin verifying")
+	group.racingRuntime.mu.Lock()
+	require.Zero(t, group.racingRuntime.budget.reserved, "the abandon releases the hung probe's reservation")
+	require.Empty(t, group.racingRuntime.reservations)
+	group.racingRuntime.mu.Unlock()
+}
+
+// Nit (review #310): liveness dedupe must run before a tick slot is claimed, and
+// a pending mark must expire, so a wedged key cannot starve later ticks.
+func TestVaneLivenessPendingDedupeBeforeSlotAndExpiry(t *testing.T) {
+	rig := newVaneIdleSocketRig(t, "alpha")
+	flow := vaneP2FlowOnAlpha(t, rig, "a.example", 443)
+	key := vaneLivenessKey{name: "alpha", identity: rig.idle.identity, target: "a.example", port: 443}
+
+	t.Run("fresh_mark_dedupes_before_slot", func(t *testing.T) {
+		var calls atomic.Int32
+		rig.group.racing.liveness = func(_ context.Context, _ C.Proxy, _ string, _ uint16) bool {
+			calls.Add(1)
+			return true
+		}
+		rig.group.racingRuntime.mu.Lock()
+		rig.group.racingRuntime.livenessPending = map[vaneLivenessKey]time.Time{key: rig.clock.Now()}
+		rig.group.racingRuntime.mu.Unlock()
+		rig.group.livenessThisTick.Store(0)
+
+		dead, verified := rig.group.nodePathDead(flow, rig.clock.Now())
+		require.False(t, dead)
+		require.False(t, verified)
+		require.Zero(t, calls.Load(), "a duplicate key must not start a handshake")
+		require.Zero(t, rig.group.livenessThisTick.Load(),
+			"a duplicate key must not consume a tick slot")
+	})
+
+	t.Run("expired_mark_retries", func(t *testing.T) {
+		var calls atomic.Int32
+		rig.group.racing.liveness = func(_ context.Context, _ C.Proxy, _ string, _ uint16) bool {
+			calls.Add(1)
+			return true
+		}
+		rig.group.racingRuntime.mu.Lock()
+		rig.group.racingRuntime.livenessPending = map[vaneLivenessKey]time.Time{
+			key: rig.clock.Now().Add(-(vaneLivenessPendingTTL + time.Second)),
+		}
+		rig.group.racingRuntime.mu.Unlock()
+		rig.group.livenessThisTick.Store(0)
+
+		dead, verified := rig.group.nodePathDead(flow, rig.clock.Now())
+		require.False(t, dead)
+		require.True(t, verified, "a stale pending mark must not block the retry")
+		require.EqualValues(t, 1, calls.Load())
+		require.Eventually(t, func() bool {
+			rig.group.racingRuntime.mu.Lock()
+			defer rig.group.racingRuntime.mu.Unlock()
+			_, pending := rig.group.racingRuntime.livenessPending[key]
+			return !pending
+		}, 2*time.Second, time.Millisecond, "the handshake clears its pending mark")
+	})
+}
