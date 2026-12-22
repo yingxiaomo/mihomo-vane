@@ -422,6 +422,12 @@ type vanePickDecision struct {
 	reportedAliveAtSelection bool
 	handoff                  *vaneHandoffToken
 	exploration              *vaneExplorationToken
+	// stale marks an empty decision produced only because this group's
+	// learning generation was superseded by a reload (or it was closed)
+	// while the group is still reachable. The UI pick keeps reading proxy
+	// (EmptyFallback) from it, but a dial must fail loudly instead of
+	// falling through to the compatible direct fallback (P2-14).
+	stale bool
 }
 
 type Vane struct {
@@ -722,6 +728,15 @@ func vaneDurationOption(name string, seconds *int, fallback time.Duration) (time
 // a stale reference cannot open a fresh connection through a dead group (#256).
 var errVaneClosed = errors.New("vane group is closed")
 
+// errVaneStaleGroup is returned when a dial reaches a group whose learning
+// generation a reload already superseded, while the group itself is not yet
+// closed (P2-14). Pick on such a group returns an empty decision whose proxy
+// is the COMPATIBLE/compatible direct fallback; dialing it would leak a live
+// connection straight out through the fallback and bypass the successor's
+// routing. The dial paths therefore fence on the same generation predicate the
+// pick/commit/settlement writers use and refuse with this error.
+var errVaneStaleGroup = errors.New("vane group generation superseded")
+
 // isClosed reports whether Close has run. a.mu is the only guard for a.closed.
 // Both dial paths re-check it after the underlying dial returns: a Close that
 // lands mid-dial must not hand out a live connection through a dead group
@@ -733,11 +748,29 @@ func (a *Vane) isClosed() bool {
 	return a.closed
 }
 
+// staleGeneration reports whether a reload superseded this group's learning
+// generation without closing the group. The predicate is the shared-state
+// fence (see sharedStateWritableLocked): a.mu then a.learning.mu, the order
+// every writer uses, because learning.generation lives under the learning lock.
+func (a *Vane) staleGeneration() bool {
+	a.mu.Lock()
+	a.learning.mu.Lock()
+	defer a.learning.mu.Unlock()
+	defer a.mu.Unlock()
+	return a.learningGeneration != a.learning.generation
+}
+
 func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	if a.isClosed() {
 		return nil, errVaneClosed
 	}
+	if a.staleGeneration() {
+		return nil, errVaneStaleGroup
+	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportTCP, true, true)
+	if decision.stale {
+		return nil, errVaneStaleGroup
+	}
 	proxy, handoff, exploration := decision.proxy, decision.handoff, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
@@ -916,7 +949,13 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	if a.isClosed() {
 		return nil, errVaneClosed
 	}
+	if a.staleGeneration() {
+		return nil, errVaneStaleGroup
+	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportUDP, true, true)
+	if decision.stale {
+		return nil, errVaneStaleGroup
+	}
 	proxy, exploration := decision.proxy, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
@@ -1384,7 +1423,11 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	if !a.sharedStateWritableLocked() {
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		// STALE-DECISION: distinguish "no usable member" (an empty decision a
+		// UI pick may keep) from "generation superseded" (a dial must not fall
+		// through to the direct fallback). The dial paths read this flag and
+		// return errVaneStaleGroup instead of dialing EmptyFallback (P2-14).
+		return vanePickDecision{proxy: a.EmptyFallback(), stale: true}
 	}
 	// WEAK-HANDOFF-DEBT: a weak commit's old-node rest was recorded by an
 	// a.mu-only discard (cancel, close-settle, supersede) and is only
@@ -1768,13 +1811,21 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	var explorationSelection *vaneExplorationSelection
 	// Exploring would pick another node on purpose, which is exactly what the
 	// pin exists to prevent; unmatched traffic still explores normally.
+	//
+	// EXPLORATION-LIVE-GATE: an exploration switch is a deliberate routing
+	// change. In observe (shadow) mode the group only judges ("只判断不切换"),
+	// so the returned proxy must stay the anchor. The cadence/counters still
+	// advance (observe recording), but never override chosen and never create a
+	// live exploration token — only a live generation commits the switch
+	// (P2-14 shadow exploration).
 	if commit && pinned == nil {
-		explorationSelection = a.maybeSelectExplorationLocked(
+		selection := a.maybeSelectExplorationLocked(
 			metadata, transport, now, target, port, ranked, baseline, anchor, anchorCoolingAnywhere, hasAlive,
 		)
-		if explorationSelection != nil {
+		if selection != nil && a.switchMode == vaneSwitchLive {
+			explorationSelection = selection
 			for _, candidate := range ranked {
-				if candidate.name == explorationSelection.toCandidate {
+				if candidate.name == selection.toCandidate {
 					chosen = candidate
 					break
 				}
