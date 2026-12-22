@@ -731,13 +731,23 @@ func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time
 	nodeLimit := s.restoredNodeLimit()
 	// Work a little above the final cap so an incremental trim runs rarely; the
 	// retained set never exceeds 2*nodeLimit, keeping a hostile array bounded.
-	workingCap := nodeLimit * 2
+	// SATURATE: a 32-bit build with a maxStates near MaxInt would overflow the
+	// doubled cap negative and trim on every element.
+	workingCap := nodeLimit
+	if nodeLimit <= math.MaxInt/2 {
+		workingCap = nodeLimit * 2
+	}
+	// Reuse the scratch element and its raw buffer across iterations so a
+	// hostile array of empty objects does not allocate one struct + buffer per
+	// element: memory stays bounded by the payload plus the retained cap.
+	var raw json.RawMessage
+	var node vanePersistedNode
 	for dec.More() {
-		var raw json.RawMessage
+		raw = raw[:0]
 		if err := dec.Decode(&raw); err != nil {
 			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 		}
-		var node vanePersistedNode
+		node = vanePersistedNode{}
 		if err := json.Unmarshal(raw, &node); err != nil {
 			// A single undecodable element is corrupt evidence, not a corrupt
 			// snapshot: count and skip it, like an out-of-domain field.
@@ -791,12 +801,14 @@ func (s *vaneLearningState) restoreTargetsStreamLocked(dec *json.Decoder, now ti
 		return fmt.Errorf("%w: decode node state: targets is not an array", errVaneStateUnusable)
 	}
 	workingCap := vaneLearningTargetLimit * 2
+	var raw json.RawMessage
+	var target vanePersistedTarget
 	for dec.More() {
-		var raw json.RawMessage
+		raw = raw[:0]
 		if err := dec.Decode(&raw); err != nil {
 			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 		}
-		var target vanePersistedTarget
+		target = vanePersistedTarget{}
 		if err := json.Unmarshal(raw, &target); err != nil {
 			*invalid++
 			continue
@@ -895,15 +907,23 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 	// fresh LastSeen. Keep that reputation across a restart instead of dropping
 	// the row — otherwise the cooldown verdict a live cool wrote to the learning
 	// store is forgotten on the next start.
-	if node.SwitchAway != 0 && vaneFreshness(node.LastSeen, now) {
+	//
+	// P2-13: once a counters sample exists (CountersAt non-zero) the debt is
+	// evidence earned against those counters and ages out with them. A fresh
+	// LastSeen from cooling must not revive a debt whose CountersAt is older
+	// than the 7-day window; restoreVaneProfile already owns restoring the debt
+	// when CountersAt itself is fresh.
+	if node.CountersAt.IsZero() && node.SwitchAway != 0 && vaneFreshness(node.LastSeen, now) {
 		switch {
 		case node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter:
-			return nil, false, true
+			// Field-level invalid: do not discard a row that still carries other
+			// valid profile metrics.
+			profileInvalid = true
 		case state.switchAway == 0:
 			state.switchAway = vaneCounterToInt(node.SwitchAway)
 		}
 	}
-	debtValid := state.switchAway > 0 && vaneFreshness(node.LastSeen, now)
+	debtValid := node.CountersAt.IsZero() && state.switchAway > 0 && vaneFreshness(node.LastSeen, now)
 	// A node whose only surviving reputation is the cumulative TCP loss pair
 	// (cumulSent/cumulRetrans) is still a node we know something about. The
 	// struct comment promises "a restart must not erase a node's reputation",

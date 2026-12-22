@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"runtime"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,49 +33,28 @@ func TestVane306RestoreStreamsNodesWithBoundedMemory(t *testing.T) {
 	payload.WriteString(`]}`)
 	require.Less(t, payload.Len(), vaneLearningPayloadLimit, "stay inside the 2 MB row a real persist can write")
 
-	// Measure PEAK live heap while restore runs. A streaming decode keeps one
-	// element live at a time; the old full-array decode held all `elements`
-	// structs live for the whole adopt loop (~90 MB here). Sampling catches
-	// that window; measuring after the call would miss it.
+	// Deterministic allocation check: TotalAlloc is cumulative and independent
+	// of GC timing, so this cannot flake the way a heap sampler did. The
+	// streaming decoder reuses one scratch element and its raw buffer, so the
+	// restore allocates only the decoder buffer (~the payload) plus the bounded
+	// retained set. The old full-array decode allocated a []vanePersistedNode
+	// holding all `elements` structs (hundreds of MB).
 	runtime.GC()
-	var baseline runtime.MemStats
-	runtime.ReadMemStats(&baseline)
-	base := baseline.HeapAlloc
-
-	var peak atomic.Uint64
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		var stats runtime.MemStats
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			runtime.ReadMemStats(&stats)
-			if stats.HeapAlloc > peak.Load() {
-				peak.Store(stats.HeapAlloc)
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	state := newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
 	err := state.restore(payload.Bytes())
-	close(stop)
-	<-done
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
 
 	// Every "{}" is an invalid node (no name/identity), which is expected; the
 	// point is that they were never materialised as a retained slice.
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid entries")
 
-	const ceiling = 48 << 20
-	growth := int64(peak.Load()) - int64(base)
-	require.Less(t, growth, int64(ceiling),
-		"streaming restore must not hold %d decoded structs live; peak heap grew %d bytes", elements, growth)
+	t.Logf("allocated %d bytes", allocated)
+	require.Less(t, allocated, uint64(vane306RestoreAllocCeiling),
+		"streaming restore must not materialise %d structs; allocated %d bytes", elements, allocated)
 	require.Empty(t, state.nodes, "no node survived, and none was parked in a giant slice")
 }
 
@@ -144,35 +122,218 @@ func TestVane306CoolNodeKeepsLearningRow(t *testing.T) {
 	group, clock, _, _, _ := newTargetGroupForTest(t)
 	now := clock.Now().UTC()
 	name, identity := "cool-node", "test:cool-node"
+	store := newVaneLearningTestStore()
+	owner := newVaneLearningState("vane-test", clock, store, time.Hour, vaneDefaultMaxStates)
+	owner.persistInterval = time.Hour
+	attachVaneLearningForTest(group, owner, owner.generation)
 
 	group.mu.Lock()
 	group.learning.mu.Lock()
 	group.nodeIdentities[name] = identity
+	before := group.learning.revision
 	group.coolNodeLocked(name, now.Add(time.Minute), true)
+	after := group.learning.revision
 	// Identify the learning row by identity, independent of the internal key.
 	found := false
 	for _, state := range group.learning.nodes {
 		if state != nil && state.identity == identity {
 			found = true
 			require.Equal(t, 1, state.switchAway, "the switch-away debt lands on the shared row")
+			require.Same(t, state, group.nodes[name], "a.nodes must point at the same learning row, not a copy")
 		}
 	}
-	snapshot := group.learning.snapshotLocked(now)
 	group.learning.mu.Unlock()
 	group.mu.Unlock()
 
 	require.True(t, found, "cooling must create/update the learning node, not an a.nodes-only orphan")
-	require.Len(t, snapshot.Nodes, 1)
-	require.Equal(t, identity, snapshot.Nodes[0].Identity)
-	require.Equal(t, int64(1), snapshot.Nodes[0].SwitchAway)
+	require.Greater(t, after, before, "cooling a persisted learning row must mark the state dirty")
+	require.NoError(t, owner.flush(), "the dirty revision must drain to the store")
+	persisted := store.payload(owner.storageKey)
+	require.NotEmpty(t, persisted, "cooling must reach the durable store, not just an in-memory snapshot")
 
-	// Restart round-trip: the cooled node's verdict must come back.
+	// Restart round-trip from the bytes that were actually persisted.
 	restored := newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
-	require.NoError(t, restored.restore(mustMarshalVane(snapshot, t)))
+	require.NoError(t, restored.restore(persisted))
 	require.Len(t, restored.nodes, 1)
 	for _, state := range restored.nodes {
 		require.Equal(t, identity, state.identity)
 		require.Equal(t, 1, state.switchAway, "the debt survives the restart")
+	}
+
+	// Cooling an already-bound row does not pass through ensure, so this is the
+	// path where coolNodeLocked itself must mark the state dirty and persist.
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	before = group.learning.revision
+	group.coolNodeLocked(name, now.Add(2*time.Minute), true)
+	after = group.learning.revision
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+	require.Greater(t, after, before, "cooling an existing learning row must mark the state dirty")
+	require.NoError(t, owner.flush(), "the second cooling must drain to the store")
+	restored = newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
+	require.NoError(t, restored.restore(store.payload(owner.storageKey)))
+	require.Len(t, restored.nodes, 1)
+	for _, state := range restored.nodes {
+		require.Equal(t, 2, state.switchAway, "the second cooling's debt must reach the durable store")
+	}
+}
+
+// #306 P2-12 review: cooling a name that has no current identity must not mint
+// an empty-identity durable row (restore rejects those and no proxy can match
+// them). The live cooldown stays on a memory-only row; an existing durable row
+// for the same name is updated in place instead.
+func TestVane306CoolNodeWithoutIdentityDoesNotCreateDurableOrphan(t *testing.T) {
+	group, clock, _, _, _ := newTargetGroupForTest(t)
+	now := clock.Now().UTC()
+	store := newVaneLearningTestStore()
+	owner := newVaneLearningState("vane-test", clock, store, time.Hour, vaneDefaultMaxStates)
+	owner.persistInterval = time.Hour
+	attachVaneLearningForTest(group, owner, owner.generation)
+
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	delete(group.nodeIdentities, "ghost")
+	group.coolNodeLocked("ghost", now.Add(time.Minute), true)
+	live := group.nodes["ghost"]
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+
+	require.NotNil(t, live, "the live pool must still honor the cooldown")
+	require.True(t, live.cooldown.After(now), "the in-memory rest is recorded")
+	require.Empty(t, group.learning.nodes, "no empty-identity learning row may be created")
+	require.NoError(t, owner.flush())
+	var persisted vaneLearningSnapshot
+	require.NoError(t, json.Unmarshal(store.payload(owner.storageKey), &persisted))
+	for _, node := range persisted.Nodes {
+		require.False(t, node.Identity == "" || node.Name == "ghost", "no durable orphan for an unidentified name")
+	}
+
+	// An existing durable row recorded under the same name is reused instead of
+	// duplicating the name into an empty-identity orphan.
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	orphanKey := vaneLearningTestNodeKey("orphan")
+	existing := &vaneNodeState{name: "orphan", identity: "test:orphan", epoch: 1, lastObservedAt: now.Add(-time.Minute)}
+	group.learning.nodes[orphanKey] = existing
+	group.learning.nodeEpochs[orphanKey] = 1
+	delete(group.nodeIdentities, "orphan")
+	group.coolNodeLocked("orphan", now.Add(time.Minute), true)
+	row := group.learning.nodes[orphanKey]
+	bound := group.nodes["orphan"]
+	rowCount := len(group.learning.nodes)
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+	require.Equal(t, 1, rowCount, "no second learning row for the same name")
+	require.Same(t, existing, row)
+	require.Same(t, existing, bound, "a.nodes binds the existing learning row")
+	require.Equal(t, 1, row.switchAway)
+}
+
+// #306 P2-12 review: creating a durable learning row through the unified
+// ensure path must mark the state dirty, so the node reaches the next save even
+// when no other writer bumps the revision.
+func TestVane306EnsureNodeMarksDirtyForNewLearningRow(t *testing.T) {
+	group, clock, _, _, _ := newTargetGroupForTest(t)
+	now := clock.Now().UTC()
+	store := newVaneLearningTestStore()
+	owner := newVaneLearningState("vane-test", clock, store, time.Hour, vaneDefaultMaxStates)
+	owner.persistInterval = time.Hour
+	attachVaneLearningForTest(group, owner, owner.generation)
+
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	group.nodeIdentities["fresh"] = "test:fresh"
+	before := group.learning.revision
+	state := group.ensureNodeIdentityEpochLocked("fresh", "test:fresh", 0, now)
+	after := group.learning.revision
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+	require.NotNil(t, state)
+	require.Equal(t, before+1, after, "creating a durable learning row must mark the state dirty")
+	require.NoError(t, owner.flush())
+	var persisted vaneLearningSnapshot
+	require.NoError(t, json.Unmarshal(store.payload(owner.storageKey), &persisted))
+	require.Len(t, persisted.Nodes, 1)
+	require.Equal(t, "fresh", persisted.Nodes[0].Name)
+	require.Equal(t, "test:fresh", persisted.Nodes[0].Identity)
+}
+
+// #306 P2-13 / review BLOCKER: a debt earned against stale counters must not be
+// revived just because cooling refreshed LastSeen. Only a pure-cooling row
+// (CountersAt zero) takes its debt from LastSeen. And an out-of-domain debt on
+// a fresh counters row is field-level invalid, not a reason to drop the row.
+func TestVane306RestoreDoesNotReviveDebtAgainstStaleCounters(t *testing.T) {
+	now := newVaneConnTestClock().Now().UTC()
+	stale := now.Add(-8 * 24 * time.Hour)
+	freshTCP := vanePersistedMetrics{Connect: vanePersistedDualMetric{Fast: vanePersistedDecayLayer{
+		Weight: 1, Sum: 0.1, UpdatedAt: now, Valid: true,
+	}}}
+
+	// Stale counters + fresh LastSeen + debt: the debt ages out with the
+	// counters it was earned against.
+	staleCounters := vanePersistedNode{
+		Name: "alpha", Identity: "test:alpha",
+		LastSeen:     now.Add(-time.Hour),
+		TCP:          freshTCP,
+		SuccessCount: 9, FailureCount: 1, CountersAt: stale,
+		SwitchAway: 5,
+	}
+	state, ok, invalid := restoreVaneNode(staleCounters, now)
+	require.True(t, ok, "the fresh TCP evidence keeps the node")
+	require.False(t, invalid)
+	require.Zero(t, state.switchAway, "a fresh LastSeen must not revive debt earned against 8-day-old counters")
+	require.Zero(t, state.successCount+state.failureCount, "stale counters are dropped too")
+
+	// Fresh counters + out-of-domain debt: field-level invalid, the rest of
+	// the profile survives instead of the whole row being discarded.
+	badDebt := vanePersistedNode{
+		Name: "beta", Identity: "test:beta",
+		LastSeen:     now.Add(-time.Hour),
+		SuccessCount: 7, FailureCount: 2, CountersAt: now.Add(-time.Hour),
+		SwitchAway: -3,
+	}
+	state, ok, invalid = restoreVaneNode(badDebt, now)
+	require.True(t, ok, "an invalid debt field must not drop the whole row")
+	require.True(t, invalid)
+	require.Equal(t, uint64(7), state.successCount)
+	require.Equal(t, uint64(2), state.failureCount)
+	require.Equal(t, now.Add(-time.Hour), state.countersAt)
+	require.Zero(t, state.switchAway)
+
+	// Pure-cooling row with an out-of-domain debt: still field-level invalid,
+	// other fresh evidence on the row survives.
+	badCooledDebt := vanePersistedNode{
+		Name: "delta", Identity: "test:delta",
+		LastSeen: now.Add(-time.Hour), TCP: freshTCP, SwitchAway: -4,
+	}
+	state, ok, invalid = restoreVaneNode(badCooledDebt, now)
+	require.True(t, ok, "an invalid debt on a pure-cooled row must not drop its other fresh metrics")
+	require.True(t, invalid)
+	require.Zero(t, state.switchAway)
+
+	// A pure-cooling row (CountersAt zero) still carries its debt via LastSeen.
+	cooledOnly := vanePersistedNode{
+		Name: "gamma", Identity: "test:gamma",
+		LastSeen: now.Add(-time.Hour), SwitchAway: 2,
+	}
+	state, ok, invalid = restoreVaneNode(cooledOnly, now)
+	require.True(t, ok, "a pure-cooled node keeps its verdict")
+	require.False(t, invalid)
+	require.Equal(t, 2, state.switchAway)
+
+	// The full streaming restore path applies the same rule.
+	payload := mustMarshalVane(vaneLearningSnapshot{
+		SchemaVersion: VaneLearningSchemaVersion,
+		Group:         "vane-test",
+		UpdatedAt:     now,
+		Nodes:         []vanePersistedNode{staleCounters},
+	}, t)
+	restored := newVaneLearningState("vane-test", newVaneConnTestClock(), nil, time.Hour, vaneDefaultMaxStates)
+	require.NoError(t, restored.restore(payload))
+	require.Len(t, restored.nodes, 1)
+	for _, node := range restored.nodes {
+		require.Zero(t, node.switchAway)
 	}
 }
 
@@ -256,6 +417,30 @@ func TestVane306ClockRollbackKeepsArchive(t *testing.T) {
 		require.Equal(t, uint64(7), node.successCount, "the 7-day profile survives the rollback")
 		require.Equal(t, 2, node.switchAway)
 	}
+}
+
+// #307 P2-4 boundary: an extreme future header is still a clock problem, not
+// corruption. Restore must not fail or block writes; per-field freshness is
+// simply judged against the (clamped-up) header clock, so evidence stamped
+// before that clock ages out normally.
+func TestVane306ClockRollbackExtremeHeaderIsNotCorruption(t *testing.T) {
+	clock := newVaneConnTestClock()
+	now := clock.Now().UTC()
+	header := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	payload := mustMarshalVane(vaneLearningSnapshot{
+		SchemaVersion: VaneLearningSchemaVersion,
+		Group:         "vane-test",
+		UpdatedAt:     header,
+		Nodes: []vanePersistedNode{{
+			Name: "alpha", Identity: "test:alpha",
+			LastSeen:     now.Add(-time.Hour),
+			SuccessCount: 7, FailureCount: 1, CountersAt: now.Add(-time.Hour),
+		}},
+	}, t)
+	state := newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
+	require.NoError(t, state.restore(payload), "an extreme future header must not be rejected as corrupt")
+	require.False(t, state.writeBlocked, "a clock rollback must not freeze the archive read-only")
+	require.Empty(t, state.nodes, "per-field freshness is judged against the clamped header clock")
 }
 
 func mustMarshalVane(snapshot vaneLearningSnapshot, t *testing.T) []byte {

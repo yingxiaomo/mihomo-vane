@@ -2618,6 +2618,14 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		}
 		state.lastObservedAt = now
 	}
+	// PERSIST (#306 P2-12 review): creating a durable learning row, advancing
+	// its LastSeen or rebinding it to a.nodes must schedule a save. Otherwise a
+	// node that only ever went through this path (a cooled node, a fresh
+	// challenger) stayed out of the next snapshot until some unrelated writer
+	// bumped the revision. Callers already hold a.mu and a.learning.mu.
+	if a.learning.store != nil {
+		a.learning.markDirtyLocked(now)
+	}
 	// A late callback for an identity that has already been replaced may append
 	// durable evidence to its old record, but it must not rebind or recreate the
 	// current generation's control state.

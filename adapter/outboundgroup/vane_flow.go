@@ -2455,6 +2455,7 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 	if name == "" {
 		return
 	}
+	now := a.clock.Now()
 	state := a.nodes[name]
 	if state == nil {
 		// NODE-COOL (#306 P2-12): a node that has not served traffic yet has no
@@ -2464,9 +2465,34 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 		// the durable cache. Take the same unified path every other writer uses:
 		// it creates the learning node (and its epoch) and binds a.nodes for the
 		// current identity.
-		state = a.ensureNodeIdentityEpochLocked(name, a.nodeIdentities[name], 0, a.clock.Now())
-		if state == nil {
-			return
+		identity := a.nodeIdentities[name]
+		if identity == "" {
+			// The current provider set may not be known yet (or the node was
+			// removed). Reuse an existing durable identity recorded under this
+			// name if there is one, rather than minting an empty-identity row
+			// that restore would reject and no proxy could ever match.
+			identity = a.learningNodeIdentityByNameLocked(name)
+		}
+		if identity == "" {
+			// IDENTITY-LESS: keep the live cooldown on a memory-only row for this
+			// generation. Writing it to the learning store would create a
+			// durable orphan that cannot be restored or bound.
+			state = &vaneNodeState{name: name, lastObservedAt: now}
+			a.nodes[name] = state
+			a.ensureNodeControlLocked(name, now)
+		} else {
+			state = a.ensureNodeIdentityEpochLocked(name, identity, 0, now)
+			if state == nil {
+				return
+			}
+			if a.nodes[name] == nil {
+				// The identity is not the current one for this generation, so the
+				// unified path deliberately did not bind a.nodes. Bind it here to
+				// the same learning row so the live cooldown check sees the rest
+				// without creating a second row.
+				a.nodes[name] = state
+				a.ensureNodeControlLocked(name, now)
+			}
 		}
 	}
 	// SWITCH-SCORE: only a real switch away extends the next rest, so a
@@ -2480,19 +2506,42 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 		// (#304).
 		state.switchAway = vaneSaturatingAddInt(state.switchAway, 1)
 	}
-	base := until.Sub(a.clock.Now())
+	base := until.Sub(now)
 	if base > 0 && switched {
 		extra := state.switchAway / 2
 		if extra > 3 {
 			extra = 3
 		}
-		if extended := a.clock.Now().Add(base + time.Duration(extra)*base); extended.After(until) {
+		if extended := now.Add(base + time.Duration(extra)*base); extended.After(until) {
 			until = extended
 		}
 	}
 	if until.After(state.cooldown) {
 		state.cooldown = until
 	}
+	// PERSIST (#306 P2-12 review): the debt and the learning row's LastSeen
+	// changed; schedule a save so a restart sees the cooled verdict. Caller
+	// holds a.mu and a.learning.mu.
+	a.learning.markDirtyLocked(now)
+}
+
+// learningNodeIdentityByNameLocked returns the most recently observed durable
+// identity recorded under a display name, preferring the lexicographically
+// smaller identity on equal timestamps so the choice is deterministic. Callers
+// hold a.mu and a.learning.mu.
+func (a *Vane) learningNodeIdentityByNameLocked(name string) string {
+	identity := ""
+	var newest time.Time
+	for _, candidate := range a.learning.nodes {
+		if candidate == nil || candidate.name != name || candidate.identity == "" {
+			continue
+		}
+		if identity == "" || candidate.lastObservedAt.After(newest) ||
+			(candidate.lastObservedAt.Equal(newest) && candidate.identity < identity) {
+			identity, newest = candidate.identity, candidate.lastObservedAt
+		}
+	}
+	return identity
 }
 
 // penalizeSlowLanding cools down a node we just switched onto but which is

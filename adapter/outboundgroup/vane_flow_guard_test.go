@@ -18,7 +18,11 @@ var (
 
 func seedVaneTargetGuardForTest(t *testing.T, group *Vane, key vaneTargetKey, name, identity string, state vaneTargetFailureState) {
 	t.Helper()
-	require.True(t, state.stallFrequent(time.Now()) || state.lossDegraded(time.Now()), "seed must trip a guard")
+	now := group.clock.Now()
+	if state.lastObservedAt.IsZero() {
+		state.lastObservedAt = now
+	}
+	require.True(t, state.stallFrequent(now) || state.lossDegraded(now), "seed must trip a guard")
 	group.mu.Lock()
 	defer group.mu.Unlock()
 	member := group.memberLeaseLocked(name, identity)
