@@ -2457,10 +2457,17 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 	}
 	state := a.nodes[name]
 	if state == nil {
-		// NODE-COOL: a node that has not served traffic yet has no state row, but
-		// the switch that just left it still needs its cooling recorded.
-		state = &vaneNodeState{name: name, identity: a.nodeIdentities[name]}
-		a.nodes[name] = state
+		// NODE-COOL (#306 P2-12): a node that has not served traffic yet has no
+		// state row, but the switch that just left it still needs its cooling
+		// recorded — and that verdict must live in the learning state too, or a
+		// restart forgets the debt while an a.nodes-only row split-brains against
+		// the durable cache. Take the same unified path every other writer uses:
+		// it creates the learning node (and its epoch) and binds a.nodes for the
+		// current identity.
+		state = a.ensureNodeIdentityEpochLocked(name, a.nodeIdentities[name], 0, a.clock.Now())
+		if state == nil {
+			return
+		}
 	}
 	// SWITCH-SCORE: only a real switch away extends the next rest, so a
 	// chronic offender spends longer out of the pool than a node that failed
@@ -2751,7 +2758,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		// only parked and the all-cooling fallback can still pick it — and the
 		// small-flow rescue, which ranks this same plan, cannot pick it either.
 		if guard, ok := a.targetFailures[vaneTargetFailureKey{target: stateKey, member: member}]; ok {
-			if guard.stallFrequent() {
+			if guard.stallFrequent(now) {
 				sawEvidenceFiltered = true
 				continue
 			}
@@ -2759,7 +2766,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 			// real traffic for this target: that traffic already cleared the
 			// bar under the measured loss. Node-level throughput and
 			// capability probes say nothing about this path's retransmits.
-			if guard.lossDegraded() && !targetFresh {
+			if guard.lossDegraded(now) && !targetFresh {
 				sawEvidenceFiltered = true
 				continue
 			}
