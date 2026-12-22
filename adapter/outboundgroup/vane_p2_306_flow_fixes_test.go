@@ -182,7 +182,7 @@ func TestVaneP2UnmeasuredVerdictDoesNotPromotePending(t *testing.T) {
 	flow.mu.Lock()
 	flow.pendingSignalLows = 2
 	flow.lowWindows = 0
-	flow.verifying = true
+	flow.verifying = false
 	epoch := flow.capacityEpoch
 	flow.mu.Unlock()
 
@@ -193,7 +193,9 @@ func TestVaneP2UnmeasuredVerdictDoesNotPromotePending(t *testing.T) {
 	defer flow.mu.Unlock()
 	require.Zero(t, flow.pendingSignalLows, "an unmeasured verdict only clears the pending marker")
 	require.Zero(t, flow.lowWindows, "an unmeasured verdict must not promote pending windows into the streak")
-	require.False(t, flow.verifying)
+	// verifying is cleared by the capacity goroutine's deferred collector, not by
+	// applyCapacityVerdict (see #306 P2-9); this test only owns the pending/streak
+	// promotion, so it must not assert the cleanup ownership here.
 }
 
 // P2-5 (#306): identity/nodeEpoch are construction parameters, so a flow is
