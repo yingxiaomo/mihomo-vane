@@ -553,7 +553,7 @@ func (a *Vane) targetEvidenceLocked(key vaneTargetKey, member vaneMemberLease, n
 // into selection once shadow data justifies it.
 func (a *Vane) targetCapabilityLocked(key vaneTargetKey, member vaneMemberLease, now time.Time) (float64, bool) {
 	record, ok := a.targetFailures[vaneTargetFailureKey{target: key, member: member}]
-	if !ok || record.capSamples == 0 || record.capAt.IsZero() || now.Sub(record.capAt) > vaneTargetEvidenceTTL || !a.memberLeaseCurrentLocked(member) {
+	if !ok || record.capSamples == 0 || !vaneEvidenceFresh(record.capAt, now, vaneTargetEvidenceTTL) || !a.memberLeaseCurrentLocked(member) {
 		return 0, false
 	}
 	return record.capBPS, true

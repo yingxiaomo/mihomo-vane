@@ -1,0 +1,186 @@
+package outboundgroup
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// scoreCapPoolForTest censuses pick's pool the same way pick does, so a test can
+// compare prepare/race against the real predicate instead of a hand-rolled one.
+func scoreCapPoolForTest(group *Vane, transport vaneTransport) vaneCapPool {
+	proxies := group.GetProxies(false)
+	now := group.clock.Now()
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	pool := group.vaneCapPoolForLocked(proxies, transport, now)
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+	return pool
+}
+
+// SCORE-P2-1-A (#306 P2-1): the divergence case. Every ADMITTED challenger is
+// capped, but the current node is uncapped (no latency evidence), so pick's
+// pool is NOT all-capped. prepare must report the same capFallback pick would
+// (false) and must not commit a challenger pick would refuse. The old subset
+// read called this pool "all capped" and returned a challenger.
+func TestVanePrepareCapFallbackMatchesPickPool(t *testing.T) {
+	group, clock, cur, alpha, beta, metadata := newVaneHardCapGroup(t)
+	seedVaneHardCapLatency(t, group, alpha, 600, 10)
+	seedVaneHardCapLatency(t, group, beta, 700, 10)
+	// cur carries no latency evidence, so it is a healthy uncapped candidate.
+	seedVaneHardCapScores(group, clock, alpha, beta, 50_000_000, 5_000_000)
+
+	pool := scoreCapPoolForTest(group, vaneTransportTCP)
+	require.False(t, pool.fallback(), "an uncapped current must keep pick's pool off the all-capped fallback")
+
+	key := group.targetScopeKey(metadata.Host, metadata.DstPort)
+	plan, reason := group.prepareReconnectForNodeDetailed(key, metadata.Host, metadata.DstPort, cur.Name(), "", 0, 2_000_000)
+	require.Equal(t, pool.fallback(), plan.capFallback,
+		"prepare's capFallback must equal pick's verdict over pick's pool")
+	require.NotEmpty(t, reason, "every admitted challenger is capped and the pool is not all-capped: prepare must decline")
+	require.Empty(t, plan.challenger)
+}
+
+// SCORE-P2-1-B (#306 P2-1): the positive case. Every healthy candidate,
+// current included, is capped, so pick WOULD fail open. prepare must agree
+// (capFallback true), commit must succeed, and pick must then honour the exact
+// hint prepare committed — not reject it.
+func TestVanePrepareCapFallbackAllCappedCommitAndPickAgree(t *testing.T) {
+	group, clock, cur, alpha, beta, metadata := newVaneHardCapGroup(t)
+	seedVaneHardCapLatency(t, group, cur, 600, 10)
+	seedVaneHardCapLatency(t, group, alpha, 600, 10)
+	seedVaneHardCapLatency(t, group, beta, 700, 10)
+	seedVaneHardCapScores(group, clock, alpha, beta, 50_000_000, 5_000_000)
+
+	pool := scoreCapPoolForTest(group, vaneTransportTCP)
+	require.True(t, pool.fallback(), "every candidate capped is pick's fail-open pool")
+
+	key := group.targetScopeKey(metadata.Host, metadata.DstPort)
+	plan, reason := group.prepareReconnectForNodeDetailed(key, metadata.Host, metadata.DstPort, cur.Name(), "", 0, 2_000_000)
+	require.Empty(t, reason)
+	require.True(t, plan.capFallback)
+	require.NotEmpty(t, plan.challenger)
+	require.Empty(t, group.commitReconnectDetailed(plan))
+
+	decision := group.pickDecision(context.Background(), metadata, vaneTransportTCP, false, true)
+	require.Equal(t, plan.challenger, decision.proxy.Name(),
+		"pick must honour the cap-fallback hint prepare committed")
+}
+
+// SCORE-P2-6 (#307 P2-6): a fresh targetCap recorded from real traffic
+// (300 kbps at T0) must keep pricing the node even when a probe measured one
+// minute LATER claims 50 Mbps. Under the old capAt-vs-observedAt rule the newer
+// probe suppressed the cap and the throttled node won on its inflated score.
+func TestVaneTargetCapOutranksNewerProbe(t *testing.T) {
+	group, clock, alpha, beta, metadata := newLatencyCapGroup(t)
+	now := clock.Now()
+	// alpha would win on learned throughput and an even faster fresh probe,
+	// so only the real-traffic cap can keep it out of the top slot.
+	seedVaneHardCapScores(group, clock, alpha, beta, 20_000_000, 5_000_000)
+	seedVaneCapability(group, clock, alpha, 50_000_000) // probe at T0+1min
+
+	key, ok := group.targetScopeForKey(metadata.Host, metadata.DstPort)
+	require.True(t, ok)
+	group.mu.Lock()
+	lease := group.memberLeaseLocked(alpha.Name(), alpha.identity)
+	zero := vaneMemberLease{name: lease.name, identity: lease.identity, epoch: 0}
+	rec := group.targetFailures[vaneTargetFailureKey{target: key, member: lease}]
+	rec.capBPS = 300_000
+	rec.capSamples = 1
+	rec.capAt = now.Add(-1 * time.Minute) // recorded at T0, probe is newer
+	group.targetFailures[vaneTargetFailureKey{target: key, member: lease}] = rec
+	// Also under the zero-epoch lease pick falls back to when an incarnation
+	// mismatch occurs, so the test does not depend on the node's adoption state.
+	group.targetFailures[vaneTargetFailureKey{target: key, member: zero}] = rec
+	group.mu.Unlock()
+
+	decision := group.pickDecision(context.Background(), metadata, vaneTransportTCP, false, true)
+	require.Equal(t, beta.Name(), decision.proxy.Name(),
+		"a fresh targetCap must outrank a newer probe; the throttled node must not win")
+
+	// And the read side sees it as fresh despite the newer probe.
+	group.mu.Lock()
+	_, fresh := group.targetCapabilityLocked(key, lease, now)
+	group.mu.Unlock()
+	require.True(t, fresh)
+}
+
+// SCORE-P2-7-A (#307 P2-7): a capAt in the future beyond the clock-skew
+// tolerance is not fresh — it must not live forever.
+func TestVaneTargetCapabilityRejectsFutureStamp(t *testing.T) {
+	group, clock, alpha, _, metadata := newLatencyCapGroup(t)
+	now := clock.Now()
+	key, ok := group.targetScopeForKey(metadata.Host, metadata.DstPort)
+	require.True(t, ok)
+	group.mu.Lock()
+	lease := group.memberLeaseLocked(alpha.Name(), alpha.identity)
+	group.mu.Unlock()
+
+	setCap := func(capAt time.Time) {
+		group.mu.Lock()
+		capKey := vaneTargetFailureKey{target: key, member: lease}
+		rec := group.targetFailures[capKey]
+		rec.capBPS, rec.capSamples, rec.capAt = 300_000, 1, capAt
+		group.targetFailures[capKey] = rec
+		group.mu.Unlock()
+	}
+	freshAt := func(at time.Time) bool {
+		group.mu.Lock()
+		defer group.mu.Unlock()
+		_, fresh := group.targetCapabilityLocked(key, lease, now)
+		return fresh
+	}
+
+	setCap(now.Add(10 * time.Minute))
+	require.False(t, freshAt(now), "a capAt ten minutes in the future is forged/rolled-back, not fresh")
+	setCap(now.Add(time.Minute))
+	require.True(t, freshAt(now), "a stamp within the skew tolerance is still fresh")
+	setCap(now.Add(-time.Minute))
+	require.True(t, freshAt(now), "a recent past capAt is fresh")
+	setCap(now.Add(-vaneTargetEvidenceTTL - time.Minute))
+	require.False(t, freshAt(now), "an expired capAt stays expired")
+}
+
+// SCORE-P2-7-B (#307 P2-7): the latency staleness predicate must not treat a
+// future latencyAt as forever fresh.
+func TestVaneLatencyFutureStampIsStale(t *testing.T) {
+	clock := newVaneConnTestClock()
+	alpha := newVaneTestProxy("alpha", true, true)
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha)
+	t.Cleanup(func() { _ = group.Close() })
+	now := clock.Now()
+
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	state := group.ensureProxyNodeLocked(alpha, now)
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+
+	state.latencyMs, state.latencySamples = 600, 10
+	state.latencyAt = now.Add(10 * time.Minute)
+	require.True(t, state.snapshot(vaneTransportTCP, now).latencyStale,
+		"a latencyAt ten minutes in the future is stale, not eternally fresh")
+
+	state.latencyAt = now.Add(time.Minute)
+	require.False(t, state.snapshot(vaneTransportTCP, now).latencyStale,
+		"a stamp within the skew tolerance is not stale")
+
+	state.latencyAt = now.Add(-vaneEvidenceMaxAge - time.Minute)
+	require.True(t, state.snapshot(vaneTransportTCP, now).latencyStale,
+		"an old stamp is stale")
+}
+
+// SCORE-P2-7-C: the shared helper itself — the unit contract the two callers
+// rely on.
+func TestVaneEvidenceFreshHelper(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	require.False(t, vaneEvidenceFresh(time.Time{}, now, time.Hour))
+	require.False(t, vaneEvidenceFresh(now.Add(10*time.Minute), now, time.Hour), "far future")
+	require.True(t, vaneEvidenceFresh(now.Add(time.Minute), now, time.Hour), "slight skew is fine")
+	require.True(t, vaneEvidenceFresh(now.Add(-time.Minute), now, time.Hour))
+	require.True(t, vaneEvidenceFresh(now.Add(-vaneEvidenceMaxAge), now, vaneEvidenceMaxAge), "exactly at TTL is fresh")
+	require.False(t, vaneEvidenceFresh(now.Add(-2*time.Hour), now, time.Hour), "older than TTL")
+}

@@ -2674,6 +2674,10 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	candidates := make([]vaneChallenger, 0, len(health))
 	scoring := vaneScoringForLow(a.flow.lowThroughputBPS)
 	sawEvidenceFiltered := false
+	// CENSUS: capFallback must be pick's verdict over pick's whole pool, not
+	// over the evidence-admitted subset built below (#306 P2-1). vaneCapPoolFor
+	// shares pick's exact health/transport rule, so the two cannot disagree.
+	capPool := a.vaneCapPoolForLocked(proxies, vaneTransportTCP, now)
 	for _, item := range health {
 		proxy := item.proxy
 		if proxy.Name() == current || !item.alive {
@@ -2797,18 +2801,19 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	// LATENCY-CAP: pick refuses a node whose RTT EMA exceeds the hard cap,
 	// but prepare never checked it — a capped challenger could be selected and
 	// committed (cool the current node, spend budget, arm a hint) only for the
-	// next pick to reject the hint. Filter capped candidates out of the pool;
-	// fail open when every candidate is capped (the same shape as pick's
-	// capFallback). capFallback rides the plan so commit does not re-reject
-	// the challenger this filter waived.
-	uncapped := candidates[:0]
-	for _, candidate := range candidates {
-		if !candidate.hardCapped {
-			uncapped = append(uncapped, candidate)
-		}
-	}
-	capFallback := len(uncapped) == 0
+	// next pick to reject the hint. Filter capped candidates out of the pool.
+	// capFallback is pick's verdict over pick's pool (census above): the old
+	// "no uncapped challenger left after evidence admission" read disagreed
+	// with pick and committed a hint pick then refused (#306 P2-1). It rides
+	// the plan so commit does not re-reject a challenger the fallback waived.
+	capFallback := capPool.fallback()
 	if !capFallback {
+		uncapped := candidates[:0]
+		for _, candidate := range candidates {
+			if !candidate.hardCapped {
+				uncapped = append(uncapped, candidate)
+			}
+		}
 		candidates = uncapped
 	}
 	if len(candidates) == 0 {
