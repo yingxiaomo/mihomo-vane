@@ -352,11 +352,14 @@ type vaneRacingRuntime struct {
 	reservations   map[uint64]vaneBudgetReservation
 	reservationSeq uint64
 	// livenessPending dedups in-flight async handshakes: a slow handshake for a
-	// key is not started again by the next tick's workers while it runs. The
-	// value is the time the handshake was claimed; an entry older than
-	// vaneLivenessPendingTTL belongs to a handshake that never returned, so it
-	// is treated as absent and replaced instead of starving the key forever.
-	livenessPending map[vaneLivenessKey]time.Time
+	// key is not started again by the next tick's workers while it runs. Each
+	// mark carries a token proving which handshake owns it, so a handshake
+	// whose mark expired and was replaced cannot record its late verdict or
+	// delete the new owner's mark. An entry older than vaneLivenessPendingTTL
+	// belongs to a handshake that never returned, so it is treated as absent
+	// and replaced instead of starving the key forever.
+	livenessPending    map[vaneLivenessKey]vaneLivenessClaim
+	livenessPendingSeq uint64
 	// Background re-probe scheduler state. Guarded by mu; the batch itself
 	// runs outside the lock and reports completion through reprobeDone.
 	reprobeNextAt       time.Time
@@ -417,7 +420,7 @@ func newVaneRacingRuntime() vaneRacingRuntime {
 		probeCursors:         make(map[vaneTargetKey]vaneRaceProbeCursor),
 		liveness:             make(map[vaneLivenessKey]vaneLivenessState),
 		reservations:         make(map[uint64]vaneBudgetReservation),
-		livenessPending:      make(map[vaneLivenessKey]time.Time),
+		livenessPending:      make(map[vaneLivenessKey]vaneLivenessClaim),
 		reprobeLastAttempt:   make(map[vaneMemberLease]time.Time),
 		reprobeInFlight:      make(map[vaneMemberLease]uint64),
 		reprobeBatchTimeout:  vaneReprobeBatchTimeout,

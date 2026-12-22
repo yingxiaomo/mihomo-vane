@@ -637,7 +637,9 @@ func TestVaneLivenessPendingDedupeBeforeSlotAndExpiry(t *testing.T) {
 			return true
 		}
 		rig.group.racingRuntime.mu.Lock()
-		rig.group.racingRuntime.livenessPending = map[vaneLivenessKey]time.Time{key: rig.clock.Now()}
+		rig.group.racingRuntime.livenessPending = map[vaneLivenessKey]vaneLivenessClaim{
+			key: {token: 1, claimedAt: rig.clock.Now()},
+		}
 		rig.group.racingRuntime.mu.Unlock()
 		rig.group.livenessThisTick.Store(0)
 
@@ -656,8 +658,8 @@ func TestVaneLivenessPendingDedupeBeforeSlotAndExpiry(t *testing.T) {
 			return true
 		}
 		rig.group.racingRuntime.mu.Lock()
-		rig.group.racingRuntime.livenessPending = map[vaneLivenessKey]time.Time{
-			key: rig.clock.Now().Add(-(vaneLivenessPendingTTL + time.Second)),
+		rig.group.racingRuntime.livenessPending = map[vaneLivenessKey]vaneLivenessClaim{
+			key: {token: 1, claimedAt: rig.clock.Now().Add(-(vaneLivenessPendingTTL + time.Second))},
 		}
 		rig.group.racingRuntime.mu.Unlock()
 		rig.group.livenessThisTick.Store(0)
