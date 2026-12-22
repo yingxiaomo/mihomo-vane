@@ -5,11 +5,16 @@ import (
 	"testing"
 	"time"
 
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/stretchr/testify/require"
 )
 
 // scoreCapPoolForTest censuses pick's pool the same way pick does, so a test can
-// compare prepare/race against the real predicate instead of a hand-rolled one.
+// express which pool shape it built without hand-rolling a predicate. It is a
+// shape/diagnostic cross-check only: the load-bearing assertions in the
+// P2-1 tests are the real outputs — plan.capFallback and the returned reason
+// for prepare, the returned reason/candidates and pick's actual winner for the
+// race — not this helper agreeing with itself.
 func scoreCapPoolForTest(group *Vane, transport vaneTransport) vaneCapPool {
 	proxies := group.GetProxies(false)
 	now := group.clock.Now()
@@ -251,4 +256,94 @@ func TestVaneTargetCapFromRealSettleOutranksNewerProbe(t *testing.T) {
 	require.NotNil(t, picked.proxy)
 	require.Equal(t, alpha.Name(), picked.proxy.Name(),
 		"a real-settle targetCap must outrank a newer probe; the throttled node must not be restored")
+}
+
+// SCORE-P2-1-C (#306 P2-1, race side): the race's exact divergence shape — every
+// CHALLENGER is capped but the current node carries no latency evidence, so
+// pick's full pool is not all-capped. The race must refuse to offer the capped
+// challengers ("challengers-capped") instead of handing commit a hint pick
+// would reject. The load-bearing checks are the returned reason/candidates
+// (the race's real output) and pick's actual winner; scoreCapPoolForTest only
+// documents which pool we built.
+func TestVaneRaceChallengersCappedRefused(t *testing.T) {
+	group, clock, cur, alpha, beta, metadata := newVaneHardCapGroup(t)
+	seedVaneHardCapLatency(t, group, alpha, 600, 10)
+	seedVaneHardCapLatency(t, group, beta, 700, 10)
+	// cur carries no latency evidence, so it is a healthy uncapped candidate.
+	seedVaneHardCapScores(group, clock, alpha, beta, 50_000_000, 5_000_000)
+
+	require.False(t, scoreCapPoolForTest(group, vaneTransportTCP).fallback(),
+		"an uncapped current keeps pick's pool off the all-capped fallback")
+
+	key, ok := group.targetScopeForKey(metadata.Host, metadata.DstPort)
+	require.True(t, ok)
+	request := vaneRaceRequest{
+		targetKey:   key,
+		target:      metadata.Host,
+		port:        metadata.DstPort,
+		current:     vaneMemberLease{name: cur.Name(), identity: cur.identity},
+		currentBPS:  1_000_000,
+		requiredBPS: 2_000_000,
+		totalBytes:  4 * 1024 * 1024,
+		age:         20 * time.Second,
+		lowWindows:  3,
+		generation:  group.learningGeneration,
+		requestedAt: clock.Now(),
+	}
+
+	candidates, reason := group.snapshotRaceCandidates(request)
+	require.Empty(t, candidates, "capped challengers must not be offered around an uncapped current")
+	require.Equal(t, "challengers-capped", reason)
+
+	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.Equal(t, cur.Name(), decision.proxy.Name(),
+		"pick refuses capped nodes when the pool is not all-capped; the race must agree")
+}
+
+// SCORE-P2-1-D (#306 P2-1, race side): the pool-shape partner. Same capped
+// challengers, but a third node with NO latency evidence is also uncapped, so
+// the race must NOT refuse — it drops only the capped challengers and offers
+// the uncapped one. Pinning both shapes stops a future "fix" that merely always
+// refuses whenever a challenger is capped.
+func TestVaneRaceUncappedThirdChallengerKeepsRaceAlive(t *testing.T) {
+	clock := newVaneConnTestClock()
+	cur := newVaneTestProxy("cur", true, true)
+	alpha := newVaneTestProxy("alpha", true, true)
+	beta := newVaneTestProxy("beta", true, true)
+	gamma := newVaneTestProxy("gamma", true, true)
+	group, _ := newVaneGroupForTest(clock, 10, time.Hour, cur, alpha, beta, gamma)
+	configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
+	metadata := &C.Metadata{Host: "rr-third.googlevideo.com", DstPort: 443, NetWork: C.TCP}
+	t.Cleanup(func() { dropVaneRecordedEvents(group) })
+
+	seedVaneHardCapLatency(t, group, alpha, 600, 10)
+	seedVaneHardCapLatency(t, group, beta, 700, 10)
+	// cur and gamma carry no latency evidence: both are uncapped. gamma is a
+	// challenger, so its uncapped state is what keeps the race alive.
+	seedVaneHardCapScores(group, clock, alpha, beta, 50_000_000, 5_000_000)
+
+	require.False(t, scoreCapPoolForTest(group, vaneTransportTCP).fallback(),
+		"the no-evidence nodes keep pick's pool off the all-capped fallback")
+
+	key, ok := group.targetScopeForKey(metadata.Host, metadata.DstPort)
+	require.True(t, ok)
+	request := vaneRaceRequest{
+		targetKey:   key,
+		target:      metadata.Host,
+		port:        metadata.DstPort,
+		current:     vaneMemberLease{name: cur.Name(), identity: cur.identity},
+		currentBPS:  1_000_000,
+		requiredBPS: 2_000_000,
+		totalBytes:  4 * 1024 * 1024,
+		age:         20 * time.Second,
+		lowWindows:  3,
+		generation:  group.learningGeneration,
+		requestedAt: clock.Now(),
+	}
+
+	candidates, reason := group.snapshotRaceCandidates(request)
+	require.Empty(t, reason, "an uncapped challenger keeps the race alive")
+	require.Len(t, candidates, 1, "only the uncapped challenger may be offered")
+	require.Equal(t, gamma.Name(), candidates[0].member.name)
+	require.False(t, candidates[0].hardCapped)
 }
