@@ -278,7 +278,7 @@ func TestVaneReprobeBudgetYieldsToRace(t *testing.T) {
 		"a budget-denied candidate keeps its old attempt stamp and stays at the front of the rotation")
 	limits := group.reserveRaceBudget(1, now)
 	require.Len(t, limits, 1, "a real reconnect race is still funded after re-probe exhausts its slice")
-	require.Equal(t, vaneRacingProbeByteCap, limits[0])
+	require.Equal(t, vaneRacingProbeByteCap, limits[0].bytes)
 	group.settleRaceBudget(limits[0], 0)
 	require.LessOrEqual(t, group.racingRuntime.budget.used+group.racingRuntime.budget.reserved, group.racing.budgetBytesHour)
 }
@@ -292,8 +292,8 @@ func TestVaneReprobeBudgetTotalCapAndCrossHourSettlement(t *testing.T) {
 		"a shared hourly pool tail shorter than the window funds nothing")
 	group.racingRuntime.budget = vaneRacingBudget{startedAt: now, used: group.racing.budgetBytesHour - vaneVerifyProbeBytes}
 	limits := group.reserveReprobeBudgetBytes(1, vaneVerifyProbeBytes, now)
-	require.Equal(t, []int64{vaneVerifyProbeBytes}, limits, "the shared hourly pool caps the reservation")
-	group.settleReprobeBudget(limits[0], limits[0]*2)
+	require.Equal(t, []int64{vaneVerifyProbeBytes}, vaneTicketBytes(limits), "the shared hourly pool caps the reservation")
+	group.settleReprobeBudget(limits[0], limits[0].bytes*2)
 	require.Equal(t, group.racing.budgetBytesHour, group.racingRuntime.budget.used, "settlement clamps to the reservation")
 	require.Zero(t, group.racingRuntime.budget.reserved)
 	require.Zero(t, group.racingRuntime.budget.reprobeReserved)
@@ -304,10 +304,10 @@ func TestVaneReprobeBudgetTotalCapAndCrossHourSettlement(t *testing.T) {
 	limits = group.reserveReprobeBudgetBytes(1, vaneVerifyProbeBytes, now)
 	require.Len(t, limits, 1)
 	clock.Advance(time.Hour)
-	group.settleReprobeBudget(limits[0], limits[0])
+	group.settleReprobeBudget(limits[0], limits[0].bytes)
 	budget := group.racingRuntime.budget
-	require.Equal(t, limits[0], budget.used)
-	require.Equal(t, limits[0], budget.reprobeUsed)
+	require.Equal(t, limits[0].bytes, budget.used)
+	require.Equal(t, limits[0].bytes, budget.reprobeUsed)
 	require.Zero(t, budget.reserved)
 	require.Zero(t, budget.reprobeReserved)
 	require.EqualValues(t, 1, group.racingRuntime.budgetResets)

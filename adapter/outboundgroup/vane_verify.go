@@ -37,6 +37,17 @@ const (
 	vaneLivenessStateLimit = 64
 	// vaneLivenessPerTick bounds how many handshakes one watchdog tick may run.
 	vaneLivenessPerTick = 2
+	// vaneLivenessSyncWait bounds how long nodePathDead blocks a watchdog worker
+	// waiting for a verdict. The handshake keeps running in the background and
+	// records its verdict for a later tick; a worker that exceeds this returns
+	// "unverified" and moves on, so one stuck handshake can no longer pin the
+	// whole watchdog tick (stall detection, re-probe scheduling and handoff
+	// expiry all ride that tick).
+	// Bounded wait for an in-flight handshake verdict. It must comfortably
+	// cover the concurrent 400ms handshakes the watchdog overlap test pins
+	// (#230) while staying far below the 5s liveness timeout, so a peer that
+	// never answers cannot hold the tick for the full timeout.
+	vaneLivenessSyncWait = time.Second
 	// vaneVerifyProbeBytes caps the capacity check behind a low window. It
 	// must exceed the probe warmup (vaneRacingProbeWarmup, 1MiB) by enough
 	// tail to measure steady state: at 1MiB the whole transfer was TCP
@@ -192,12 +203,40 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if !a.claimLivenessSlot() {
 		return false, false
 	}
+	// DEDUP: if a handshake for this key is already in flight, do not start
+	// another; treat this tick as unverified and let the running one land.
+	a.racingRuntime.mu.Lock()
+	if _, pending := a.racingRuntime.livenessPending[cacheKey]; pending {
+		a.racingRuntime.mu.Unlock()
+		return false, false
+	}
+	a.racingRuntime.livenessPending[cacheKey] = struct{}{}
+	a.racingRuntime.mu.Unlock()
 	proxy := a.proxyForNode(f.candidate, f.identity)
-	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
-	defer cancel()
-	alive := proxy != nil && a.racing.liveness(ctx, proxy, f.target, f.port)
-	a.recordLiveness(f.candidate, f.identity, f.target, f.port, alive)
-	return !alive, true
+	// ASYNC-HANDSHAKE: run the handshake in the background so a peer that never
+	// answers cannot hold the watchdog worker (and therefore the whole tick)
+	// for the full vaneLivenessTimeout. The worker waits only vaneLivenessSyncWait
+	// for a verdict; past that it reports unverified and returns, and the
+	// handshake's verdict is cached for the next tick.
+	done := make(chan bool, 1)
+	go func() {
+		hctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
+		defer cancel()
+		alive := proxy != nil && a.racing.liveness(hctx, proxy, f.target, f.port)
+		a.recordLiveness(f.candidate, f.identity, f.target, f.port, alive)
+		a.racingRuntime.mu.Lock()
+		delete(a.racingRuntime.livenessPending, cacheKey)
+		a.racingRuntime.mu.Unlock()
+		done <- alive
+	}()
+	select {
+	case alive := <-done:
+		return !alive, true
+	case <-time.After(vaneLivenessSyncWait):
+		return false, false
+	case <-a.racingRuntime.ctx.Done():
+		return false, false
+	}
 }
 
 // recordLiveness stores one verdict for the (node, identity, target) it was
@@ -311,6 +350,14 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 	// early return (or a recovered panic), so add it together with such a
 	// change.
 	go func() {
+		// COLLECT: always clear verifying when this goroutine exits, including a
+		// panic or a future early return. applyCapacityVerdict clears it today,
+		// but the guarantee must not depend on every exit path remembering to.
+		defer func() {
+			f.mu.Lock()
+			f.verifying = false
+			f.mu.Unlock()
+		}()
 		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneRacingProbeTimeout)
 		defer cancel()
 		// Build an explicit outcome. measured=false means the node was never
@@ -327,7 +374,7 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				per = limit
 			}
 			if limits := a.reserveCapacityBudgetBytes(1, per, a.clock.Now()); len(limits) > 0 {
-				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0])
+				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0].bytes)
 				a.settleCapacityBudget(limits[0], result.bytes)
 				outcome.bps = result.lowerBoundBPS
 				if result.valid {

@@ -43,6 +43,12 @@ const (
 	vaneReprobeBudgetDivisor    = int64(4)
 	vaneReprobeAttemptRetention = 24 * time.Hour
 	vaneReprobeCloseWait        = 2 * time.Second
+	// vaneReprobeBatchTimeout bounds one whole batch. The batch otherwise only
+	// stops on group Close, so a single probe that ignores its context would
+	// leave reprobeRunning true forever and re-probe would never run again.
+	// Every probe is itself bounded by vaneRacingProbeTimeout, so this is a
+	// backstop that covers a stuck probe, not the normal path.
+	vaneReprobeBatchTimeout = 3 * vaneRacingProbeTimeout
 )
 
 type vaneReprobeCandidate struct {
@@ -140,6 +146,18 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 		a.racingRuntime.mu.Unlock()
 		close(done)
 	}()
+	// Bound the whole batch. ctx is the group's racing context and only fires on
+	// Close; without this a probe that ignores cancellation would keep the wait
+	// loop - and therefore reprobeRunning - alive forever. batchCtx also fires
+	// on ctx.Done, so a Close still stops the batch immediately.
+	a.racingRuntime.mu.Lock()
+	batchTimeout := a.racingRuntime.reprobeBatchTimeout
+	a.racingRuntime.mu.Unlock()
+	if batchTimeout <= 0 {
+		batchTimeout = vaneReprobeBatchTimeout
+	}
+	batchCtx, batchCancel := context.WithTimeout(ctx, batchTimeout)
+	defer batchCancel()
 	candidates, generation := a.snapshotReprobeCandidates(a.clock.Now())
 	if len(candidates) == 0 {
 		return
@@ -162,12 +180,12 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 		}
 		type funded struct {
 			candidate vaneReprobeCandidate
-			limit     int64
+			ticket    vaneBudgetTicket
 		}
 		var batch []funded
 		denied := false
 		for _, candidate := range candidates[start:end] {
-			if ctx.Err() != nil {
+			if batchCtx.Err() != nil {
 				break
 			}
 			limits := a.reserveReprobeBudgetBytes(1, per, a.clock.Now())
@@ -187,7 +205,7 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 				a.settleReprobeBudget(limits[0], 0)
 				continue
 			}
-			batch = append(batch, funded{candidate: candidate, limit: limits[0]})
+			batch = append(batch, funded{candidate: candidate, ticket: limits[0]})
 		}
 		// ABANDON-ON-CANCEL: a probe that ignores cancellation (stuck in
 		// DialContext or a blocking Read) must not pin the batch — and through
@@ -202,12 +220,19 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 		for _, item := range batch {
 			go func(item funded) {
 				defer func() { probeDone <- struct{}{} }()
-				a.probeReprobeCandidate(ctx, generation, item.candidate, item.limit)
+				a.probeReprobeCandidate(batchCtx, generation, item.candidate, item.ticket)
 			}(item)
 		}
 		for waiting := len(batch); waiting > 0; {
 			select {
-			case <-ctx.Done():
+			case <-batchCtx.Done():
+				// Release the whole batch's reservations: a probe that ignores
+				// cancellation would otherwise pin them until it returns.
+				tickets := make([]vaneBudgetTicket, 0, len(batch))
+				for _, item := range batch {
+					tickets = append(tickets, item.ticket)
+				}
+				a.abandonReservations(tickets)
 				a.racingRuntime.mu.Lock()
 				for _, item := range batch {
 					delete(a.racingRuntime.reprobeInFlight, item.candidate.member)
@@ -218,7 +243,7 @@ func (a *Vane) runReprobeBatch(ctx context.Context, done chan struct{}) {
 				waiting--
 			}
 		}
-		if denied || ctx.Err() != nil {
+		if denied || batchCtx.Err() != nil {
 			return
 		}
 	}
@@ -238,11 +263,11 @@ func (a *Vane) markReprobeAttempt(member vaneMemberLease, now time.Time) bool {
 	return true
 }
 
-func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, candidate vaneReprobeCandidate, limit int64) {
+func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, candidate vaneReprobeCandidate, ticket vaneBudgetTicket) {
 	// No extra timeout wrapper: probeVaneCapability already bounds itself
 	// with vaneRacingProbeTimeout, and ctx carries group Close.
-	result := a.racing.probe(ctx, candidate.proxy, a.racing.url, limit)
-	a.settleReprobeBudget(limit, result.bytes)
+	result := a.racing.probe(ctx, candidate.proxy, a.racing.url, ticket.bytes)
+	a.settleReprobeBudget(ticket, result.bytes)
 
 	a.racingRuntime.mu.Lock()
 	delete(a.racingRuntime.reprobeInFlight, candidate.member)
@@ -255,8 +280,8 @@ func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, can
 	if settledBytes < 0 {
 		settledBytes = 0
 	}
-	if settledBytes > limit {
-		settledBytes = limit
+	if settledBytes > ticket.bytes {
+		settledBytes = ticket.bytes
 	}
 	record := vaneDiagnosticRecord{
 		reason:     result.reason,

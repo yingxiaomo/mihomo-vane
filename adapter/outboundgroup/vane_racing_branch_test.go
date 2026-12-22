@@ -761,11 +761,11 @@ func TestVaneRaceBudgetReservationGuards(t *testing.T) {
 	limits := group.reserveRaceBudget(4, group.clock.Now())
 	require.NotEmpty(t, limits)
 	for _, limit := range limits {
-		require.GreaterOrEqual(t, limit, vaneRacingMinimumReservation)
+		require.GreaterOrEqual(t, limit.bytes, vaneRacingMinimumReservation)
 	}
 	total := int64(0)
 	for _, limit := range limits {
-		total += limit
+		total += limit.bytes
 	}
 	require.LessOrEqual(t, total, 2*vaneRacingMinimumReservation)
 }

@@ -121,7 +121,7 @@ func TestVaneCapacityBudgetCarriesReservationAcrossHour(t *testing.T) {
 	group.racingRuntime.budget = vaneRacingBudget{startedAt: clock.Now()}
 
 	old := group.reserveCapacityBudgetBytes(2, 8*mib, clock.Now())
-	require.Equal(t, []int64{8 * mib, 8 * mib}, old, "the sub-quota funds two 8 MiB checks")
+	require.Equal(t, []int64{8 * mib, 8 * mib}, vaneTicketBytes(old), "the sub-quota funds two 8 MiB checks")
 
 	clock.Advance(time.Hour)
 	require.Empty(t, group.reserveCapacityBudgetBytes(1, 8*mib, clock.Now()),
@@ -140,6 +140,6 @@ func TestVaneCapacityBudgetCarriesReservationAcrossHour(t *testing.T) {
 
 	group.settleCapacityBudget(old[1], 8*mib)
 	clock.Advance(time.Hour)
-	require.Equal(t, []int64{8 * mib}, group.reserveCapacityBudgetBytes(1, 8*mib, clock.Now()),
+	require.Equal(t, []int64{8 * mib}, vaneTicketBytes(group.reserveCapacityBudgetBytes(1, 8*mib, clock.Now())),
 		"a clean hour funds capacity checks again")
 }

@@ -67,7 +67,10 @@ func TestVaneAuditProbeDoesNotDrainBody(t *testing.T) {
 			proxy := &vaneAuditCountingProxy{vaneTestProxy: newVaneTestProxy("counted", true, true), addr: server.Listener.Addr().String()}
 			result := probeVaneCapabilityWithTLSConfig(t.Context(), proxy, endpoint, 64*1024, tlsConfig)
 			if status == http.StatusOK {
-				require.True(t, result.capHit)
+				// P2-8: a 64KiB window is below the identifiable tier, so it
+				// no longer resolves to a capability even at success status.
+				require.Equal(t, "insufficient-window", result.reason)
+				require.False(t, result.capHit)
 				require.EqualValues(t, 64*1024, result.bytes)
 			}
 			// TLS/header/record read-ahead is allowed, but cleanup must not read the 2 MiB response.
@@ -131,11 +134,11 @@ func TestVaneAuditBudgetRolloverPreservesOutstandingReservations(t *testing.T) {
 	fresh := group.reserveRaceBudget(8, clock.Now())
 	require.Len(t, fresh, 6, "the two outstanding probes still reserve 16 MiB")
 	for _, limit := range old {
-		group.settleRaceBudget(limit, limit)
+		group.settleRaceBudget(limit, limit.bytes)
 	}
 	require.Empty(t, group.reserveRaceBudget(1, clock.Now()))
 	for _, limit := range fresh {
-		group.settleRaceBudget(limit, limit)
+		group.settleRaceBudget(limit, limit.bytes)
 	}
 	require.EqualValues(t, 64*mib, group.racingRuntime.budget.used)
 	require.Zero(t, group.racingRuntime.budget.reserved)
@@ -151,7 +154,7 @@ func TestVaneAuditBudgetCarriesInFlightAcrossHour(t *testing.T) {
 	start := clock.Now()
 	group.racingRuntime.budget = vaneRacingBudget{startedAt: start, used: 48 * mib}
 	limits := group.reserveRaceBudget(2, start)
-	require.Equal(t, []int64{8 * mib, 8 * mib}, limits)
+	require.Equal(t, []int64{8 * mib, 8 * mib}, vaneTicketBytes(limits))
 	clock.Advance(time.Hour)
 	group.settleRaceBudget(limits[0], 8*mib)
 	// A second old reservation is still live. New reservations must retain it.
@@ -164,7 +167,7 @@ func TestVaneAuditBudgetCarriesInFlightAcrossHour(t *testing.T) {
 	remaining := group.reserveRaceBudget(8, clock.Now())
 	var sum int64
 	for _, limit := range remaining {
-		sum += limit
+		sum += limit.bytes
 	}
 	require.EqualValues(t, 48*mib, sum, "carry-in must consume this hour's allowance")
 	require.EqualValues(t, 1, group.racingRuntime.budgetResets)

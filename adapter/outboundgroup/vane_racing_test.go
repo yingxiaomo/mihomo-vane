@@ -135,10 +135,13 @@ func TestVaneRacingProbe(t *testing.T) {
 	}
 
 	result := probeVaneCapabilityWithTLSConfig(t.Context(), proxy, parse("/cap"), 64*1024, tlsConfig)
-	require.True(t, result.valid)
-	require.True(t, result.capHit)
+	// P2-8: a 64KiB window is below vaneRacingProbeMinEvidenceBytes and is read
+	// in milliseconds, so it is a floor artifact, not a distinguishable window.
+	require.False(t, result.valid)
+	require.Equal(t, "insufficient-window", result.reason)
+	require.False(t, result.capHit)
 	require.Equal(t, int64(64*1024), result.bytes)
-	require.Positive(t, result.lowerBoundBPS)
+	require.Zero(t, result.lowerBoundBPS)
 
 	result = probeVaneCapabilityWithTLSConfig(t.Context(), proxy, parse("/early"), 64*1024, tlsConfig)
 	require.False(t, result.valid)
@@ -191,7 +194,7 @@ func TestVaneRacingProbeLimitFollowsEndpointSize(t *testing.T) {
 	t.Cleanup(func() { _ = group.Close() })
 	group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour << 20
 	group.racing.url = parse("https://speed.example/__down?bytes=1048576")
-	require.Equal(t, []int64{1 << 20, 1 << 20}, group.reserveRaceBudget(2, clock.Now()))
+	require.Equal(t, []int64{1 << 20, 1 << 20}, vaneTicketBytes(group.reserveRaceBudget(2, clock.Now())))
 
 	// And a real probe of a short body now ends in a valid cap-hit.
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
@@ -204,8 +207,11 @@ func TestVaneRacingProbeLimitFollowsEndpointSize(t *testing.T) {
 	pool.AddCert(server.Certificate())
 	endpoint := parse(server.URL + "/__down?bytes=32768")
 	result := probeVaneCapabilityWithTLSConfig(t.Context(), newVaneNetworkTestProxy("probe"), endpoint, vaneProbeLimitFor(endpoint), &tls.Config{RootCAs: pool})
-	require.True(t, result.valid, result.reason)
-	require.True(t, result.capHit)
+	// P2-8: a 32KiB window cannot be told apart from the 100ms floor, so it must
+	// not produce a capability even though the reservation was honoured.
+	require.False(t, result.valid, result.reason)
+	require.Equal(t, "insufficient-window", result.reason)
+	require.False(t, result.capHit)
 	require.Equal(t, int64(32*1024), result.bytes)
 }
 
@@ -280,14 +286,13 @@ func TestVaneRacingProbeHeaderSlowBodyFastLowerBound(t *testing.T) {
 	require.Equal(t, int32(2), proxy.dials.Load(), "each probe must dial the selected challenger directly")
 
 	capResult := results["/slow-header-cap"]
-	require.True(t, capResult.valid)
-	require.True(t, capResult.capHit)
+	// P2-8: a slow header followed by an instant 4KB body burst only spans a
+	// floor window, so it must not resolve to a capability (or decide a race).
+	require.False(t, capResult.valid)
+	require.Equal(t, "insufficient-window", capResult.reason)
+	require.False(t, capResult.capHit)
 	require.Equal(t, int64(4096), capResult.bytes)
-	require.GreaterOrEqual(t, capResult.duration, vaneRacingProbeMinDuration, "the measurement floor must hold the duration")
-	require.LessOrEqual(t, capResult.lowerBoundBPS, 1_000_000.0,
-		"4KB over a millisecond body window must clamp to ~0.33Mbps, not inflate to 32Mbps")
-	require.InDelta(t, 8*float64(capResult.bytes)/capResult.duration.Seconds(), capResult.lowerBoundBPS, 1,
-		"the lower bound must use the cap-hit formula on the clamped duration")
+	require.Zero(t, capResult.lowerBoundBPS)
 
 	timeoutResult := results["/slow-header-stall"]
 	require.True(t, timeoutResult.valid, "bytes read before the deadline still measure the node")
@@ -926,7 +931,7 @@ func TestVaneRacingBudgetSettle(t *testing.T) {
 		group.racingRuntime.budget.reserved = 1000
 		group.racingRuntime.budget.used = 0
 		group.racingRuntime.mu.Unlock()
-		group.settleRaceBudget(1000, 600)
+		group.settleRaceBudget(vaneBudgetTicket{bytes: 1000}, 600)
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
 		require.Equal(t, int64(0), group.racingRuntime.budget.reserved)
@@ -938,7 +943,7 @@ func TestVaneRacingBudgetSettle(t *testing.T) {
 		group.racingRuntime.budget.reserved = 500
 		group.racingRuntime.budget.used = 100
 		group.racingRuntime.mu.Unlock()
-		group.settleRaceBudget(500, -50)
+		group.settleRaceBudget(vaneBudgetTicket{bytes: 500}, -50)
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
 		require.Equal(t, int64(0), group.racingRuntime.budget.reserved)
@@ -950,7 +955,7 @@ func TestVaneRacingBudgetSettle(t *testing.T) {
 		group.racingRuntime.budget.reserved = 400
 		group.racingRuntime.budget.used = 0
 		group.racingRuntime.mu.Unlock()
-		group.settleRaceBudget(400, 900)
+		group.settleRaceBudget(vaneBudgetTicket{bytes: 400}, 900)
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
 		require.Equal(t, int64(0), group.racingRuntime.budget.reserved)
@@ -962,7 +967,7 @@ func TestVaneRacingBudgetSettle(t *testing.T) {
 		group.racingRuntime.budget.reserved = 100
 		group.racingRuntime.budget.used = 0
 		group.racingRuntime.mu.Unlock()
-		group.settleRaceBudget(500, 500)
+		group.settleRaceBudget(vaneBudgetTicket{bytes: 500}, 500)
 		group.racingRuntime.mu.Lock()
 		defer group.racingRuntime.mu.Unlock()
 		require.Equal(t, int64(0), group.racingRuntime.budget.reserved)
