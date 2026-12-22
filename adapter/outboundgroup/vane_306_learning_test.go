@@ -3,6 +3,8 @@ package outboundgroup
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"runtime"
 	"testing"
 	"time"
@@ -89,6 +91,37 @@ func TestVane306PeekSchemaBeforeDecode(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid entries")
 	require.Len(t, state.nodes, 1, "one bad element must not drop its neighbour")
+}
+
+// #311 review blocker: element-level decode errors are not only
+// *json.UnmarshalTypeError. time.Time.UnmarshalJSON rejects a bad string with a
+// plain *time.ParseError; that is corrupt evidence for THIS element (count
+// invalid, neighbour lives), not a whole-snapshot failure. Only stream-level
+// errors (*json.SyntaxError / io.EOF / io.ErrUnexpectedEOF) are fatal.
+func TestVane306ElementPlainDecodeErrorCountsInvalid(t *testing.T) {
+	clock := newVaneConnTestClock()
+	now := clock.Now().UTC()
+	stamp := now.Format(time.RFC3339Nano)
+
+	payload := []byte(`{"schemaVersion":3,"group":"vane-test","updatedAt":"` + stamp +
+		`","nodes":[{"name":"bad","identity":"y","lastSeen":"not-a-time"},` +
+		`{"name":"good","identity":"z","lastSeen":"` + stamp + `","successCount":1,"failureCount":0,"countersAt":"` + stamp + `"}]}`)
+	state := newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
+	err := state.restore(payload)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid entries", "a plain element error must count invalid, not fail the whole snapshot")
+	require.Len(t, state.nodes, 1, "one bad element must not drop its neighbour")
+	for _, node := range state.nodes {
+		require.Equal(t, "good", node.name)
+	}
+
+	require.True(t, vaneLearningDecodeStreamError(io.ErrUnexpectedEOF))
+	require.True(t, vaneLearningDecodeStreamError(io.EOF))
+	var syntaxErr *json.SyntaxError
+	require.ErrorAs(t, json.Unmarshal([]byte("{"), &struct{}{}), &syntaxErr)
+	require.True(t, vaneLearningDecodeStreamError(syntaxErr))
+	require.False(t, vaneLearningDecodeStreamError(&json.UnmarshalTypeError{Value: "number"}))
+	require.False(t, vaneLearningDecodeStreamError(errors.New("Time.UnmarshalJSON: input is not a JSON string")))
 }
 
 // #306 P2-11 review: the schema peek must not bind group/updatedAt to this
@@ -296,6 +329,39 @@ func TestVane306CoolAdoptsMemoryOrphanIntoDurable(t *testing.T) {
 	}
 }
 
+// #311 review blocker: adopting a memory-only cooled orphan into a durable row
+// whose lastObservedAt is 8 days old must not resurrect the durable row's
+// expired debt. Age the durable row first (7-day window), then merge the
+// orphan (1) and add this cooling (+1) => 2, not 5+1.
+func TestVane306AdoptCooledOrphanAgesStaleDurableDebt(t *testing.T) {
+	group, clock, _, _, _ := newTargetGroupForTest(t)
+	now := clock.Now().UTC()
+	name, identity := "stale-adopt", "test:stale-adopt"
+	store := newVaneLearningTestStore()
+	owner := newVaneLearningState("vane-test", clock, store, time.Hour, vaneDefaultMaxStates)
+	owner.persistInterval = time.Hour
+	attachVaneLearningForTest(group, owner, owner.generation)
+
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	key := vaneLearningTestNodeKey(name)
+	group.learning.nodes[key] = &vaneNodeState{
+		name: name, identity: identity, epoch: 1,
+		switchAway: 5, lastObservedAt: now.Add(-8 * 24 * time.Hour),
+	}
+	group.learning.nodeEpochs[key] = 1
+	group.nodeIdentities[name] = identity
+	group.nodes[name] = &vaneNodeState{name: name, switchAway: 1, lastObservedAt: now}
+	group.coolNodeLocked(name, now.Add(time.Minute), true)
+	row := group.learning.nodes[key]
+	require.NotNil(t, row)
+	require.Equal(t, 2, row.switchAway, "the 8-day-old durable debt ages out before the orphan (1) merges and this cooling adds one")
+	require.True(t, row.lastObservedAt.Equal(now), "cooling must refresh lastObservedAt")
+	require.Same(t, row, group.nodes[name], "a.nodes must point at the adopted durable row")
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+}
+
 // #306 P2-13 review: cooling an existing durable row whose evidence is older
 // than the 7-day window must discard the stale debt before incrementing, and
 // refresh lastObservedAt. Otherwise the debt is persisted but reads back as 0
@@ -333,6 +399,51 @@ func TestVane306CoolAgesStaleDebtBeforeExtending(t *testing.T) {
 	for _, state := range restored.nodes {
 		require.Equal(t, 1, state.switchAway, "the fresh debt must read back, not zero")
 	}
+}
+
+// #311 review blocker: ensureNodeIdentityEpochLocked restamps lastObservedAt on
+// both of its paths (a bound a.nodes row, a durable learning row). It must age
+// a stale switch-away debt by the same 7-day window first, or the restamp makes
+// an expired strike look fresh again.
+func TestVane306EnsureRestampAgesStaleDebt(t *testing.T) {
+	group, clock, _, _, _ := newTargetGroupForTest(t)
+	now := clock.Now().UTC()
+	stale := now.Add(-8 * 24 * time.Hour)
+
+	group.mu.Lock()
+	group.learning.mu.Lock()
+
+	// Path 1: a.nodes[name] is already bound to the same identity.
+	bound := &vaneNodeState{name: "bound-stale", identity: "test:bound-stale", epoch: 1, switchAway: 5, lastObservedAt: stale}
+	group.nodes["bound-stale"] = bound
+	group.learning.nodes[vaneLearningTestNodeKey("bound-stale")] = bound
+	group.learning.nodeEpochs[vaneLearningTestNodeKey("bound-stale")] = 1
+	group.nodeIdentities["bound-stale"] = "test:bound-stale"
+	got := group.ensureNodeIdentityEpochLocked("bound-stale", "test:bound-stale", 0, now)
+	require.Same(t, bound, got)
+	require.Zero(t, got.switchAway, "the bound-row restamp must age the stale debt first")
+	require.True(t, got.lastObservedAt.Equal(now))
+
+	// Path 2: only the durable learning row exists (a.nodes has no binding).
+	key := vaneLearningTestNodeKey("durable-stale")
+	durable := &vaneNodeState{name: "durable-stale", identity: "test:durable-stale", epoch: 1, switchAway: 5, lastObservedAt: stale}
+	group.learning.nodes[key] = durable
+	group.learning.nodeEpochs[key] = 1
+	group.nodeIdentities["durable-stale"] = "test:durable-stale"
+	delete(group.nodes, "durable-stale")
+	got = group.ensureNodeIdentityEpochLocked("durable-stale", "test:durable-stale", 0, now)
+	require.Same(t, durable, got)
+	require.Zero(t, got.switchAway, "the durable-row restamp must age the stale debt first")
+	require.True(t, got.lastObservedAt.Equal(now))
+
+	// A fresh debt is left alone: only evidence outside the window is aged.
+	bound.switchAway = 2
+	bound.lastObservedAt = now.Add(-time.Hour)
+	got = group.ensureNodeIdentityEpochLocked("bound-stale", "test:bound-stale", 0, now)
+	require.Same(t, bound, got)
+	require.Equal(t, 2, got.switchAway, "a fresh debt must survive the restamp")
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
 }
 
 // #306 P2-12 review: creating a durable learning row through the unified

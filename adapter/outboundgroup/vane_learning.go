@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"sort"
 	"strings"
@@ -628,7 +629,7 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		s.schemaRewrite = true
 		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 	}
-	schemaVersion := 0
+	var schemaVersion int64
 	if len(peek.SchemaVersion) > 0 && string(peek.SchemaVersion) != "null" {
 		if err := json.Unmarshal(peek.SchemaVersion, &schemaVersion); err != nil {
 			s.schemaRewrite = true
@@ -648,7 +649,7 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		// streaming decode populates every field this build reads. Adopt the row
 		// and let the owner rewrite it at the current schema instead of freezing
 		// it read-only forever (#273).
-		s.schemaMigratedFrom = schemaVersion
+		s.schemaMigratedFrom = int(schemaVersion)
 		s.schemaRewrite = true
 	}
 	// The schema decision is final; only now may group/updatedAt be bound to
@@ -757,6 +758,20 @@ func (s *vaneLearningState) restoreStreamingLocked(payload []byte, now time.Time
 	return invalidNodes, invalidTargets, nil
 }
 
+// vaneLearningDecodeStreamError reports whether a json.Decoder error is
+// stream-level — the payload's syntax or its end — rather than evidence
+// confined to the element just decoded. Only these errors make the whole
+// snapshot unusable: after them the element boundary cannot be trusted. Any
+// other Decode error (a field type mismatch, a time.Time UnmarshalJSON
+// rejection such as *time.ParseError, ...) leaves the decoder at the element
+// boundary, so it counts as invalid evidence and the walk continues.
+// (#311 review blocker: the old *json.UnmarshalTypeError-only test escalated
+// such an element error to a whole-snapshot failure.)
+func vaneLearningDecodeStreamError(err error) bool {
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &syntaxErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time.Time, invalid *int) error {
 	token, err := dec.Token()
 	if err != nil {
@@ -783,22 +798,22 @@ func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time
 	// ~45 MB on a 300k-element array. A single Decode keeps memory at the
 	// payload plus one scratch struct plus the bounded retained set.
 	//
-	// Error semantics: a json.UnmarshalTypeError means THIS element's field
-	// types are corrupt evidence — count it and keep walking, exactly like the
-	// old per-element Unmarshal failure. Any other decode error (syntax,
-	// truncated payload) means the stream is no longer trustworthy, so the
-	// whole snapshot is unusable; the element boundary can no longer be relied
-	// on to recover.
+	// Error semantics (#311 review blocker): classify by stream-level error.
+	// Only *json.SyntaxError / io.EOF / io.ErrUnexpectedEOF mean the stream is
+	// no longer trustworthy and the whole snapshot is unusable. Any other
+	// decode error is confined to THIS element (a field type mismatch, a
+	// time.Time UnmarshalJSON rejection returning a plain error, ...): count
+	// it invalid and keep walking — the decoder is already at the element
+	// boundary.
 	var node vanePersistedNode
 	for dec.More() {
 		node = vanePersistedNode{}
 		if err := dec.Decode(&node); err != nil {
-			var typeErr *json.UnmarshalTypeError
-			if errors.As(err, &typeErr) {
-				*invalid++
-				continue
+			if vaneLearningDecodeStreamError(err) {
+				return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 			}
-			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+			*invalid++
+			continue
 		}
 		s.adoptRestoredNodeLocked(node, now, invalid)
 		if len(s.nodes) > workingCap {
@@ -847,18 +862,18 @@ func (s *vaneLearningState) restoreTargetsStreamLocked(dec *json.Decoder, now ti
 		return fmt.Errorf("%w: decode node state: targets is not an array", errVaneStateUnusable)
 	}
 	workingCap := vaneLearningTargetLimit * 2
-	// One-pass decode for the same reason as the nodes array; per-element type
-	// errors are skipped, stream-level corruption is fatal.
+	// One-pass decode for the same reason as the nodes array; per-element
+	// errors are skipped, stream-level corruption is fatal (same classification
+	// as restoreNodesStreamLocked).
 	var target vanePersistedTarget
 	for dec.More() {
 		target = vanePersistedTarget{}
 		if err := dec.Decode(&target); err != nil {
-			var typeErr *json.UnmarshalTypeError
-			if errors.As(err, &typeErr) {
-				*invalid++
-				continue
+			if vaneLearningDecodeStreamError(err) {
+				return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 			}
-			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+			*invalid++
+			continue
 		}
 		s.adoptRestoredTargetLocked(target, now, invalid)
 		if len(s.targets) > workingCap {

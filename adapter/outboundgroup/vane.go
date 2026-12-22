@@ -2598,6 +2598,11 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
 		}
+		// AGE (#311 review blocker): restamping lastObservedAt must not revive
+		// debt whose evidence is already outside the 7-day window.
+		if !vaneFreshness(state.lastObservedAt, now) {
+			state.switchAway = 0
+		}
 		state.lastObservedAt = now
 		a.ensureNodeControlLocked(name, now)
 		return state
@@ -2618,6 +2623,10 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 	} else {
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
+		}
+		// AGE (#311 review blocker): same window as the bound-row branch above.
+		if !vaneFreshness(state.lastObservedAt, now) {
+			state.switchAway = 0
 		}
 		state.lastObservedAt = now
 	}

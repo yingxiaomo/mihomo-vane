@@ -2552,7 +2552,9 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 // learning row for a now-known identity (#306 P2-12 review). The live row's
 // debt and cooldown are what cooling itself earned, so they migrate; the decay
 // metric layers are re-learned from live traffic and are left to the durable
-// row. Callers hold a.mu and a.learning.mu.
+// row. maxRate, totals and the other latency/total fields are deliberately not
+// migrated either: they are the durable row's own evidence and the orphan
+// never carried them. Callers hold a.mu and a.learning.mu.
 func (a *Vane) adoptCooledOrphanLocked(name, identity string, orphan *vaneNodeState, now time.Time) *vaneNodeState {
 	if orphan == nil {
 		return nil
@@ -2567,6 +2569,12 @@ func (a *Vane) adoptCooledOrphanLocked(name, identity string, orphan *vaneNodeSt
 		}
 		durable = &vaneNodeState{name: name, identity: identity, epoch: epoch}
 		a.learning.nodes[key] = durable
+	}
+	// AGE (#311 review blocker): the durable target row may be an old row whose
+	// debt already expired by the 7-day window. Age it before merging the fresh
+	// orphan's debt, or the old strikes are resurrected and stack on top of it.
+	if !vaneFreshness(durable.lastObservedAt, now) {
+		durable.switchAway = 0
 	}
 	if orphan.switchAway > durable.switchAway {
 		durable.switchAway = orphan.switchAway
