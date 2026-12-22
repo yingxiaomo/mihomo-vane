@@ -2457,6 +2457,28 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 	}
 	now := a.clock.Now()
 	state := a.nodes[name]
+	identity := a.nodeIdentities[name]
+	if identity == "" {
+		// The current provider set may not be known yet (or the node was
+		// removed). Reuse an existing durable identity recorded under this
+		// name if there is one, rather than minting an empty-identity row
+		// that restore would reject and no proxy could ever match.
+		identity = a.learningNodeIdentityByNameLocked(name)
+	}
+	// AGE BEFORE REFRESH (#306 P2-13 review): the path below advances
+	// lastObservedAt, and a stale debt read back after that refresh would look
+	// fresh. Discard it first so a >7-day-old strike neither lengthens this rest
+	// nor survives into the persisted row.
+	if state != nil && !vaneFreshness(state.lastObservedAt, now) {
+		state.switchAway = 0
+	}
+	if state == nil && identity != "" {
+		// A durable row can exist without a live a.nodes binding; age it before
+		// ensureNodeIdentityEpochLocked restamps its lastObservedAt.
+		if prior := a.learning.nodes[vaneLearningNodeKey(name, identity)]; prior != nil && !vaneFreshness(prior.lastObservedAt, now) {
+			prior.switchAway = 0
+		}
+	}
 	if state == nil {
 		// NODE-COOL (#306 P2-12): a node that has not served traffic yet has no
 		// state row, but the switch that just left it still needs its cooling
@@ -2465,14 +2487,6 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 		// the durable cache. Take the same unified path every other writer uses:
 		// it creates the learning node (and its epoch) and binds a.nodes for the
 		// current identity.
-		identity := a.nodeIdentities[name]
-		if identity == "" {
-			// The current provider set may not be known yet (or the node was
-			// removed). Reuse an existing durable identity recorded under this
-			// name if there is one, rather than minting an empty-identity row
-			// that restore would reject and no proxy could ever match.
-			identity = a.learningNodeIdentityByNameLocked(name)
-		}
 		if identity == "" {
 			// IDENTITY-LESS: keep the live cooldown on a memory-only row for this
 			// generation. Writing it to the learning store would create a
@@ -2494,7 +2508,16 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 				a.ensureNodeControlLocked(name, now)
 			}
 		}
+	} else if state.identity == "" && identity != "" {
+		// ADOPT (#306 P2-12 review): this live row was created identity-less, but
+		// the identity is known now. Merge it into the durable learning row so its
+		// live debt is not stranded in a memory-only orphan that a restart drops.
+		state = a.adoptCooledOrphanLocked(name, identity, state, now)
+		if state == nil {
+			return
+		}
 	}
+	state.lastObservedAt = now
 	// SWITCH-SCORE: only a real switch away extends the next rest, so a
 	// chronic offender spends longer out of the pool than a node that failed
 	// once. A penalty (slow landing, slow settle) cools the node without
@@ -2523,6 +2546,48 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 	// changed; schedule a save so a restart sees the cooled verdict. Caller
 	// holds a.mu and a.learning.mu.
 	a.learning.markDirtyLocked(now)
+}
+
+// adoptCooledOrphanLocked merges a memory-only cooled row into the durable
+// learning row for a now-known identity (#306 P2-12 review). The live row's
+// debt and cooldown are what cooling itself earned, so they migrate; the decay
+// metric layers are re-learned from live traffic and are left to the durable
+// row. Callers hold a.mu and a.learning.mu.
+func (a *Vane) adoptCooledOrphanLocked(name, identity string, orphan *vaneNodeState, now time.Time) *vaneNodeState {
+	if orphan == nil {
+		return nil
+	}
+	key := vaneLearningNodeKey(name, identity)
+	durable := a.learning.nodes[key]
+	if durable == nil {
+		epoch := a.learning.nodeEpochs[key]
+		if epoch == 0 {
+			epoch = 1
+			a.learning.nodeEpochs[key] = epoch
+		}
+		durable = &vaneNodeState{name: name, identity: identity, epoch: epoch}
+		a.learning.nodes[key] = durable
+	}
+	if orphan.switchAway > durable.switchAway {
+		durable.switchAway = orphan.switchAway
+	}
+	if orphan.cooldown.After(durable.cooldown) {
+		durable.cooldown = orphan.cooldown
+	}
+	if orphan.countersAt.After(durable.countersAt) {
+		durable.successCount, durable.failureCount, durable.countersAt = orphan.successCount, orphan.failureCount, orphan.countersAt
+	}
+	if orphan.cumulAt.After(durable.cumulAt) {
+		durable.cumulSent, durable.cumulRetrans, durable.cumulAt = orphan.cumulSent, orphan.cumulRetrans, orphan.cumulAt
+	}
+	if orphan.lastObservedAt.After(durable.lastObservedAt) {
+		durable.lastObservedAt = orphan.lastObservedAt
+	}
+	durable.name = name
+	durable.identity = identity
+	a.nodes[name] = durable
+	a.ensureNodeControlLocked(name, now)
+	return durable
 }
 
 // learningNodeIdentityByNameLocked returns the most recently observed durable

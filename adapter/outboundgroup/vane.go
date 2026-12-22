@@ -154,9 +154,12 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 		// earned against those same counters, so it expires with them (#306
 		// P2-13): keeping it would let the first fresh sample inherit the old
 		// strikes. A zero countersAt is a brand-new record with no age yet — the
-		// debt there belongs to a live switch, so keep it.
+		// debt there belongs to a live switch, so keep it. But a row whose only
+		// stamp is lastObservedAt (a pure-cooling row: countersAt zero) must age
+		// that debt too — otherwise the first sample after >7 days inherits the
+		// old strikes (#306 P2-13 review).
 		s.successCount, s.failureCount = 0, 0
-		if !s.countersAt.IsZero() {
+		if !s.countersAt.IsZero() || (!s.lastObservedAt.IsZero() && !vaneFreshness(s.lastObservedAt, now)) {
 			s.switchAway = 0
 		}
 	}

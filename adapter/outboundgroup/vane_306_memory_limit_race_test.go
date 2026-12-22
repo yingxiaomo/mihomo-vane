@@ -2,8 +2,10 @@
 
 package outboundgroup
 
-// vane306RestoreAllocCeiling under the race detector: the race runtime accounts
-// roughly 175 bytes per element for its shadow metadata (52 MB measured for
-// 300k elements), while the old full-array decode still allocated hundreds of
-// MB of structs on top of that. Keep the bound well below that footprint.
-const vane306RestoreAllocCeiling = 128 << 20
+// vane306RestoreAllocCeiling under the race detector. Same measurement as the
+// non-race file (runtime.GC + TotalAlloc delta), but the race runtime accounts
+// shadow metadata per live object; the one-pass stream keeps only one scratch
+// struct live, so the delta stays far below the full-array decode (>100 MB).
+// Bound kept at 64 MiB to absorb shadow bookkeeping without ever admitting the
+// full-array mutation.
+const vane306RestoreAllocCeiling = 64 << 20

@@ -590,50 +590,86 @@ func FlushVaneLearningStatesContext(ctx context.Context) error {
 	return result
 }
 
-// vaneLearningSnapshotHeader is the tiny prefix of a serialized snapshot that
-// restore peeks before materialising any node. It exists so the schema decision
-// runs before this build's node structs ever see a newer writer's row (#306
-// P2-11): decoding a future schema into the current struct is the failure that
-// used to be mistaken for corruption and rewritten by an older build.
-type vaneLearningSnapshotHeader struct {
-	SchemaVersion int       `json:"schemaVersion"`
-	Group         string    `json:"group"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+// vaneLearningSchemaPeek is the only structure restore decodes before the
+// schema decision. Every field is a json.RawMessage on purpose (#306 P2-11
+// review): a future writer may change group/updatedAt to a different JSON type,
+// and binding those fields here would turn "new schema, read-only" into a
+// decode failure and an erroneous rewrite. Only schemaVersion is parsed before
+// the gate; group/updatedAt are parsed after it, so their types only matter for
+// schemas this build claims to understand.
+//
+// schemaVersion semantics: absent or JSON null means the legacy, unnamed v1
+// row (schemaVersion 0) and is migrated; any other non-integer value is a
+// malformed row. Unknown top-level keys are not listed here at all, so the
+// decoder skips them without materialising them.
+type vaneLearningSchemaPeek struct {
+	SchemaVersion json.RawMessage `json:"schemaVersion"`
+	Group         json.RawMessage `json:"group"`
+	UpdatedAt     json.RawMessage `json:"updatedAt"`
 }
+
+// vaneLearningMaxClockRollback bounds how far the restore freshness reference
+// may follow a future header stamp (#307 P2-4 nit). A header years in the
+// future must not drag the reference (and every subsequent decay/age check)
+// arbitrarily forward; only a plausible rollback is absorbed. Anything beyond
+// this is treated as a header anomaly, and per-field stamps still decide.
+const vaneLearningMaxClockRollback = vaneProfileAgeReset
 
 func (s *vaneLearningState) restore(payload []byte) error {
 	// PEEK BEFORE DECODE (#306 P2-11): read only the scalars first. encoding/json
 	// skips the nodes/targets subtrees during this pass without allocating a
 	// struct per element, so a future schema is flagged read-only before this
 	// build's field types touch it.
-	var header vaneLearningSnapshotHeader
-	if err := json.Unmarshal(payload, &header); err != nil {
+	var peek vaneLearningSchemaPeek
+	if err := json.Unmarshal(payload, &peek); err != nil {
 		// A row that cannot be decoded cannot be a newer schema either: a newer
 		// writer still emits valid JSON. Rewriting it at the current schema is
 		// safe and clears the stale row (#273).
 		s.schemaRewrite = true
 		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 	}
-	if header.SchemaVersion > VaneLearningSchemaVersion {
+	schemaVersion := 0
+	if len(peek.SchemaVersion) > 0 && string(peek.SchemaVersion) != "null" {
+		if err := json.Unmarshal(peek.SchemaVersion, &schemaVersion); err != nil {
+			s.schemaRewrite = true
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+		}
+	}
+	if schemaVersion > VaneLearningSchemaVersion {
 		// A newer schema must stay read-only: this build cannot interpret it,
 		// and rewriting it in place would clobber a future writer's row (#257,
 		// #306 P2-11). No decode and no rewrite.
 		s.writeBlocked = true
-		return fmt.Errorf("%w: unsupported node-state schema %d", errVaneStateUnusable, header.SchemaVersion)
+		return fmt.Errorf("%w: unsupported node-state schema %d", errVaneStateUnusable, schemaVersion)
 	}
-	if header.SchemaVersion < VaneLearningSchemaVersion {
+	if schemaVersion < VaneLearningSchemaVersion {
 		// Older schemas only ever added fields (v1 carried name/identity/
 		// lastSeen/tcp/udp; everything since is additive and omitempty), so the
 		// streaming decode populates every field this build reads. Adopt the row
 		// and let the owner rewrite it at the current schema instead of freezing
 		// it read-only forever (#273).
-		s.schemaMigratedFrom = header.SchemaVersion
+		s.schemaMigratedFrom = schemaVersion
 		s.schemaRewrite = true
 	}
-	if header.Group != s.group {
+	// The schema decision is final; only now may group/updatedAt be bound to
+	// their real types. A future schema with different types never reaches this
+	// point.
+	var group string
+	if len(peek.Group) > 0 && string(peek.Group) != "null" {
+		if err := json.Unmarshal(peek.Group, &group); err != nil {
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+		}
+	}
+	if group != s.group {
 		return fmt.Errorf("%w: node-state group mismatch", errVaneStateUnusable)
 	}
-	if header.UpdatedAt.IsZero() {
+	var updatedAt time.Time
+	if len(peek.UpdatedAt) > 0 && string(peek.UpdatedAt) != "null" {
+		if err := json.Unmarshal(peek.UpdatedAt, &updatedAt); err != nil {
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+		}
+	}
+	if updatedAt.IsZero() {
 		return fmt.Errorf("%w: node-state timestamp missing", errVaneStateUnusable)
 	}
 	now := s.clock.Now().UTC()
@@ -646,8 +682,12 @@ func (s *vaneLearningState) restore(payload []byte) error {
 	// restoreNow with their own tolerances, so a genuinely bad field is still
 	// dropped.
 	restoreNow := now
-	if header.UpdatedAt.After(now.Add(vaneLearningFutureSkew)) {
-		restoreNow = header.UpdatedAt.UTC()
+	if updatedAt.After(now.Add(vaneLearningFutureSkew)) {
+		rollback := updatedAt.Sub(now)
+		if rollback > vaneLearningMaxClockRollback {
+			rollback = vaneLearningMaxClockRollback
+		}
+		restoreNow = now.Add(rollback)
 	}
 
 	invalidNodes, invalidTargets, err := s.restoreStreamingLocked(payload, restoreNow)
@@ -737,22 +777,28 @@ func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time
 	if nodeLimit <= math.MaxInt/2 {
 		workingCap = nodeLimit * 2
 	}
-	// Reuse the scratch element and its raw buffer across iterations so a
-	// hostile array of empty objects does not allocate one struct + buffer per
-	// element: memory stays bounded by the payload plus the retained cap.
-	var raw json.RawMessage
+	// ONE-PASS DECODE (#306 P2-10 review): decode each element straight into a
+	// reused struct. The earlier RawMessage hop decoded the element twice
+	// (Decode into a buffer, then Unmarshal into the struct), which churned
+	// ~45 MB on a 300k-element array. A single Decode keeps memory at the
+	// payload plus one scratch struct plus the bounded retained set.
+	//
+	// Error semantics: a json.UnmarshalTypeError means THIS element's field
+	// types are corrupt evidence — count it and keep walking, exactly like the
+	// old per-element Unmarshal failure. Any other decode error (syntax,
+	// truncated payload) means the stream is no longer trustworthy, so the
+	// whole snapshot is unusable; the element boundary can no longer be relied
+	// on to recover.
 	var node vanePersistedNode
 	for dec.More() {
-		raw = raw[:0]
-		if err := dec.Decode(&raw); err != nil {
-			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
-		}
 		node = vanePersistedNode{}
-		if err := json.Unmarshal(raw, &node); err != nil {
-			// A single undecodable element is corrupt evidence, not a corrupt
-			// snapshot: count and skip it, like an out-of-domain field.
-			*invalid++
-			continue
+		if err := dec.Decode(&node); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				*invalid++
+				continue
+			}
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 		}
 		s.adoptRestoredNodeLocked(node, now, invalid)
 		if len(s.nodes) > workingCap {
@@ -801,17 +847,18 @@ func (s *vaneLearningState) restoreTargetsStreamLocked(dec *json.Decoder, now ti
 		return fmt.Errorf("%w: decode node state: targets is not an array", errVaneStateUnusable)
 	}
 	workingCap := vaneLearningTargetLimit * 2
-	var raw json.RawMessage
+	// One-pass decode for the same reason as the nodes array; per-element type
+	// errors are skipped, stream-level corruption is fatal.
 	var target vanePersistedTarget
 	for dec.More() {
-		raw = raw[:0]
-		if err := dec.Decode(&raw); err != nil {
-			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
-		}
 		target = vanePersistedTarget{}
-		if err := json.Unmarshal(raw, &target); err != nil {
-			*invalid++
-			continue
+		if err := dec.Decode(&target); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				*invalid++
+				continue
+			}
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 		}
 		s.adoptRestoredTargetLocked(target, now, invalid)
 		if len(s.targets) > workingCap {

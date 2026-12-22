@@ -35,10 +35,10 @@ func TestVane306RestoreStreamsNodesWithBoundedMemory(t *testing.T) {
 
 	// Deterministic allocation check: TotalAlloc is cumulative and independent
 	// of GC timing, so this cannot flake the way a heap sampler did. The
-	// streaming decoder reuses one scratch element and its raw buffer, so the
-	// restore allocates only the decoder buffer (~the payload) plus the bounded
-	// retained set. The old full-array decode allocated a []vanePersistedNode
-	// holding all `elements` structs (hundreds of MB).
+	// one-pass streaming decoder reuses one scratch struct, so the restore
+	// allocates only the decoder buffer (~the payload) plus the bounded retained
+	// set. The old full-array decode allocated a []vanePersistedNode holding all
+	// `elements` structs (hundreds of MB). Measured delta: 39,576 bytes.
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -89,6 +89,28 @@ func TestVane306PeekSchemaBeforeDecode(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid entries")
 	require.Len(t, state.nodes, 1, "one bad element must not drop its neighbour")
+}
+
+// #306 P2-11 review: the schema peek must not bind group/updatedAt to this
+// build's types before the schema decision. A future writer may store them as
+// numbers; that must read as "new schema, read-only", never as a decode failure
+// that sets schemaRewrite and clobbers the row.
+func TestVane306SchemaPeekIgnoresFutureFieldTypes(t *testing.T) {
+	clock := newVaneConnTestClock()
+	cases := []string{
+		`{"schemaVersion":4,"updatedAt":123,"nodes":[{"name":"x","identity":"y","lastSeen":123}]}`,
+		`{"schemaVersion":4,"group":42,"updatedAt":123}`,
+		`{"schemaVersion":4,"group":42,"updatedAt":"not-a-time"}`,
+	}
+	for _, payload := range cases {
+		state := newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
+		err := state.restore([]byte(payload))
+		require.Error(t, err, payload)
+		require.Contains(t, err.Error(), "unsupported node-state schema", payload)
+		require.True(t, state.writeBlocked, payload)
+		require.False(t, state.schemaRewrite, "a future schema must never be marked for rewrite: %s", payload)
+		require.Empty(t, state.nodes, payload)
+	}
 }
 
 // #306 P2-11 (386): the durable int fields are int64 in JSON so a legal 64-bit
@@ -228,6 +250,89 @@ func TestVane306CoolNodeWithoutIdentityDoesNotCreateDurableOrphan(t *testing.T) 
 	require.Same(t, existing, row)
 	require.Same(t, existing, bound, "a.nodes binds the existing learning row")
 	require.Equal(t, 1, row.switchAway)
+}
+
+// #306 P2-12 review: a memory-only cooled row must be adopted into the durable
+// learning row once its identity becomes known, carrying its live debt with it.
+// Without the adoption the restart drops the verdict and a.nodes keeps a
+// split-brained orphan.
+func TestVane306CoolAdoptsMemoryOrphanIntoDurable(t *testing.T) {
+	group, clock, _, _, _ := newTargetGroupForTest(t)
+	now := clock.Now().UTC()
+	name, identity := "late-node", "test:late-node"
+	store := newVaneLearningTestStore()
+	owner := newVaneLearningState("vane-test", clock, store, time.Hour, vaneDefaultMaxStates)
+	owner.persistInterval = time.Hour
+	attachVaneLearningForTest(group, owner, owner.generation)
+
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	delete(group.nodeIdentities, name)
+	delete(group.nodes, name)
+	group.coolNodeLocked(name, now.Add(time.Minute), true)
+	require.Empty(t, group.learning.nodes, "no identity yet: the row stays memory-only")
+	live := group.nodes[name]
+	require.NotNil(t, live)
+	require.Empty(t, live.identity)
+
+	// The provider set arrives; the next cooling must adopt the orphan.
+	group.nodeIdentities[name] = identity
+	group.coolNodeLocked(name, now.Add(2*time.Minute), true)
+	row := group.learning.nodes[vaneLearningTestNodeKey(name)]
+	require.NotNil(t, row, "the orphan must be adopted into the durable row")
+	require.Equal(t, identity, row.identity)
+	require.Equal(t, 2, row.switchAway, "the orphan's debt survives adoption and this cooling adds one")
+	require.Same(t, row, group.nodes[name], "a.nodes must point at the adopted durable row")
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+
+	require.NoError(t, owner.flush())
+	restored := newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
+	require.NoError(t, restored.restore(store.payload(owner.storageKey)))
+	require.Len(t, restored.nodes, 1)
+	for _, state := range restored.nodes {
+		require.Equal(t, identity, state.identity)
+		require.Equal(t, 2, state.switchAway, "the adopted debt must reach the durable store")
+	}
+}
+
+// #306 P2-13 review: cooling an existing durable row whose evidence is older
+// than the 7-day window must discard the stale debt before incrementing, and
+// refresh lastObservedAt. Otherwise the debt is persisted but reads back as 0
+// after restore, and the stale value lengthens the cooldown.
+func TestVane306CoolAgesStaleDebtBeforeExtending(t *testing.T) {
+	group, clock, _, _, _ := newTargetGroupForTest(t)
+	now := clock.Now().UTC()
+	name, identity := "stale-debt", "test:stale-debt"
+	stale := now.Add(-8 * 24 * time.Hour)
+	store := newVaneLearningTestStore()
+	owner := newVaneLearningState("vane-test", clock, store, time.Hour, vaneDefaultMaxStates)
+	owner.persistInterval = time.Hour
+	attachVaneLearningForTest(group, owner, owner.generation)
+
+	group.mu.Lock()
+	group.learning.mu.Lock()
+	group.nodeIdentities[name] = identity
+	key := vaneLearningTestNodeKey(name)
+	group.learning.nodes[key] = &vaneNodeState{name: name, identity: identity, epoch: 1, switchAway: 5, lastObservedAt: stale}
+	group.learning.nodeEpochs[key] = 1
+	delete(group.nodes, name)
+	group.coolNodeLocked(name, now.Add(time.Minute), true)
+	row := group.learning.nodes[key]
+	require.NotNil(t, row)
+	require.Equal(t, 1, row.switchAway, "stale debt is discarded before this cooling adds one")
+	require.True(t, row.lastObservedAt.Equal(now), "cooling must refresh lastObservedAt")
+	require.True(t, row.cooldown.Equal(now.Add(time.Minute)), "the rest uses the fresh debt, not the stale 5")
+	group.learning.mu.Unlock()
+	group.mu.Unlock()
+
+	require.NoError(t, owner.flush())
+	restored := newVaneLearningState("vane-test", clock, nil, time.Hour, vaneDefaultMaxStates)
+	require.NoError(t, restored.restore(store.payload(owner.storageKey)))
+	require.Len(t, restored.nodes, 1)
+	for _, state := range restored.nodes {
+		require.Equal(t, 1, state.switchAway, "the fresh debt must read back, not zero")
+	}
 }
 
 // #306 P2-12 review: creating a durable learning row through the unified
@@ -441,6 +546,56 @@ func TestVane306ClockRollbackExtremeHeaderIsNotCorruption(t *testing.T) {
 	require.NoError(t, state.restore(payload), "an extreme future header must not be rejected as corrupt")
 	require.False(t, state.writeBlocked, "a clock rollback must not freeze the archive read-only")
 	require.Empty(t, state.nodes, "per-field freshness is judged against the clamped header clock")
+}
+
+// #306 P2-13 review: the first sample of a pure-cooling row (countersAt zero)
+// must age its debt from lastObservedAt. A brand-new live debt is kept though.
+func TestVane306RecordSampleAgesDebtWithoutCounters(t *testing.T) {
+	now := newVaneConnTestClock().Now().UTC()
+
+	stale := &vaneNodeState{name: "alpha", identity: "test:alpha", switchAway: 5, lastObservedAt: now.Add(-8 * 24 * time.Hour)}
+	stale.recordSample(now, true)
+	require.Zero(t, stale.switchAway, "stale pure-cooling debt must age out with lastObservedAt")
+	require.Equal(t, uint64(1), stale.successCount)
+	require.Equal(t, now, stale.countersAt)
+
+	fresh := &vaneNodeState{name: "beta", identity: "test:beta", switchAway: 2, lastObservedAt: now}
+	fresh.recordSample(now, true)
+	require.Equal(t, 1, fresh.switchAway, "a fresh live debt is kept and paid down one step")
+}
+
+// #306 P2-13 review: a settlement cap write must discard stale loss/stall
+// evidence and restart the stale capability count instead of restamping the
+// old record with lastObservedAt = now.
+func TestVane306SettleHandoffAgesStaleCapEvidence(t *testing.T) {
+	group, clock, _, beta, metadata := newTargetGroupForTest(t)
+	chain01ProductionValues(t, group, 2_000_000)
+	plan := prepareTargetHandoffForTest(t, group, metadata, beta)
+	require.Empty(t, group.commitTargetHandoff(plan))
+	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.NotNil(t, decision.handoff)
+	token := decision.handoff
+	key := vaneTargetFailureKey{target: token.targetKey, member: token.toLease}
+	stale := clock.Now().Add(-8 * 24 * time.Hour)
+	group.mu.Lock()
+	group.targetFailures[key] = vaneTargetFailureState{
+		lossEMA: 0.5, lossSamples: 7, attemptCount: 7, suspectedStallCount: 7,
+		lastObservedAt: stale, capSamples: 9,
+	}
+	group.mu.Unlock()
+
+	require.True(t, group.settleTargetHandoff(token, token.toLease, vaneThroughputObservation{
+		BitsPerSecond: 300_000, TotalBytes: 4 << 20, Age: 20 * time.Second,
+	}))
+
+	group.mu.Lock()
+	got := group.targetFailures[key]
+	group.mu.Unlock()
+	require.Equal(t, int64(1), got.capSamples, "a stale capability count restarts at the fresh sample")
+	require.Zero(t, got.lossSamples)
+	require.Zero(t, got.attemptCount)
+	require.Zero(t, got.suspectedStallCount)
+	require.Equal(t, clock.Now(), got.lastObservedAt)
 }
 
 func mustMarshalVane(snapshot vaneLearningSnapshot, t *testing.T) []byte {

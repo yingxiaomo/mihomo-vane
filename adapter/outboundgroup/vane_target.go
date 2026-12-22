@@ -898,7 +898,12 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 	// §A: read the existing capability sample count before the branch — an
 	// improved verdict clears the failure record, and the count must survive.
 	capKey := vaneTargetFailureKey{target: token.targetKey, member: member}
-	prevCapSamples := a.targetFailures[capKey].capSamples
+	capPrev := a.targetFailures[capKey]
+	prevCapSamples := capPrev.capSamples
+	// AGE (#306 P2-13 review): lastObservedAt below is about to be restamped, so
+	// stale loss/stall evidence must be discarded first instead of riding along
+	// with the fresh capability sample. A stale capability count also restarts.
+	prevCapStale := vaneTargetFailureStale(now, capPrev.lastObservedAt)
 	a.recordTargetEvidenceLocked(token.targetKey, member, sample.BitsPerSecond, false, now)
 	// B.7: the verdict uses the same signal set as the low-window line. An
 	// improved verdict pins a preference and keeps the reconnect cooldown, so a
@@ -957,6 +962,10 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 	// treating a cap-only record as the oldest.
 	if sample.TotalBytes >= a.flow.minBytes {
 		state := a.targetFailures[capKey]
+		state = a.discardStaleTargetEvidenceLocked(state, now)
+		if prevCapStale {
+			prevCapSamples = 0
+		}
 		state.capBPS = sample.BitsPerSecond
 		state.capAt = now
 		state.capSamples = prevCapSamples + 1
