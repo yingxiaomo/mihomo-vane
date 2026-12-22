@@ -184,3 +184,71 @@ func TestVaneEvidenceFreshHelper(t *testing.T) {
 	require.True(t, vaneEvidenceFresh(now.Add(-vaneEvidenceMaxAge), now, vaneEvidenceMaxAge), "exactly at TTL is fresh")
 	require.False(t, vaneEvidenceFresh(now.Add(-2*time.Hour), now, time.Hour), "older than TTL")
 }
+
+// SCORE-P2-6-E2E (#307 P2-6): the same guarantee as
+// TestVaneTargetCapOutranksNewerProbe, but the targetCap record is written by
+// the REAL settle path — settleTargetHandoff calls recordTargetEvidenceLocked
+// and then writes the targetFailures cap fields — instead of hand-building
+// targetFailures. It pins the field contract the hand-built test could only
+// imitate: capAt and lastObservedAt must be the same settlement instant,
+// capSamples must advance, and the parallel targetEvidence observedAt must
+// agree. A probe one minute later is strictly newer, yet the still-fresh cap
+// must keep pricing beta down so alpha wins the pick.
+func TestVaneTargetCapFromRealSettleOutranksNewerProbe(t *testing.T) {
+	group, clock, alpha, beta, metadata := newTargetGroupForTest(t)
+	chain01ProductionValues(t, group, 2_000_000)
+
+	plan := prepareTargetHandoffForTest(t, group, metadata, beta)
+	require.Empty(t, group.commitTargetHandoff(plan))
+	decision := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.NotNil(t, decision.handoff)
+	require.Equal(t, beta.Name(), decision.handoff.to)
+	token := decision.handoff
+
+	t0 := clock.Now()
+	require.True(t, group.settleTargetHandoff(token, token.toLease, vaneThroughputObservation{
+		BitsPerSecond: 300_000,
+		TotalBytes:    4 * 1024 * 1024,
+		Age:           20 * time.Second,
+	}))
+
+	// Field contract of the real write path.
+	group.mu.Lock()
+	capRec := group.targetFailures[vaneTargetFailureKey{target: token.targetKey, member: token.toLease}]
+	ev := group.targetEvidence[vaneTargetEvidenceKey{target: token.targetKey, member: token.toLease}]
+	group.mu.Unlock()
+	require.Equal(t, int64(1), capRec.capSamples)
+	require.Equal(t, 300_000.0, capRec.capBPS)
+	require.Equal(t, t0, capRec.capAt, "settle records capAt at the settlement instant")
+	require.Equal(t, capRec.capAt, capRec.lastObservedAt,
+		"real path keeps capAt and lastObservedAt on the same settlement instant")
+	require.Equal(t, t0, ev.observedAt, "recordTargetEvidenceLocked wrote the same instant")
+	require.Equal(t, 300_000.0, ev.bitsPerSecond)
+
+	// One minute later a racing probe re-measures beta at 50 Mbps.
+	clock.Advance(time.Minute)
+	probeAt := clock.Now()
+	require.True(t, probeAt.After(capRec.capAt), "probe is strictly newer than the cap record")
+	group.mu.Lock()
+	betaLease := group.memberLeaseLocked(beta.Name(), beta.identity)
+	group.mu.Unlock()
+	seedChain01Capability(t, group, betaLease, 50_000_000, probeAt)
+
+	// Read side: the cap is still fresh and authoritative at probe time.
+	group.mu.Lock()
+	capBPS, fresh := group.targetCapabilityLocked(token.targetKey, token.toLease, probeAt)
+	group.mu.Unlock()
+	require.True(t, fresh, "a one-minute-old real-traffic cap is still fresh")
+	require.Equal(t, 300_000.0, capBPS)
+
+	// Step past the no-gain cooldown (slowCooldown=5m in tests) while the cap
+	// is still inside its 10m TTL and the probe is still fresh (10m TTL).
+	clock.Advance(4*time.Minute + time.Second)
+	probeObserved := probeAt
+	require.True(t, clock.Now().Sub(probeObserved) <= vaneRacingCapabilityTTL,
+		"the newer probe is still live at pick time")
+	picked := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
+	require.NotNil(t, picked.proxy)
+	require.Equal(t, alpha.Name(), picked.proxy.Name(),
+		"a real-settle targetCap must outrank a newer probe; the throttled node must not be restored")
+}
