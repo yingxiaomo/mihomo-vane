@@ -40,7 +40,7 @@ func TestVaneStaleGenerationDialRefusesDirectFallback(t *testing.T) {
 	newGroup.pick(nil, vaneTransportTCP, false, true)
 
 	require.False(t, oldGroup.isClosed(), "old group is superseded, not closed")
-	require.True(t, oldGroup.staleGeneration(), "old group generation must be behind the shared owner")
+	require.Equal(t, vanePickStaleFence, oldGroup.pickFence(), "old group generation must be behind the shared owner")
 
 	// Hook every holder of a connection so a direct fallback dial is observable.
 	fallback := oldGroup.EmptyFallback().(*vaneTestProxy)
@@ -181,7 +181,7 @@ func TestVaneStaleGenerationListenPacketRefusesDirectFallback(t *testing.T) {
 	newGroup.pick(nil, vaneTransportTCP, false, true)
 
 	require.False(t, oldGroup.isClosed(), "old group is superseded, not closed")
-	require.True(t, oldGroup.staleGeneration(), "old group generation must be behind the shared owner")
+	require.Equal(t, vanePickStaleFence, oldGroup.pickFence(), "old group generation must be behind the shared owner")
 
 	fallback := oldGroup.EmptyFallback().(*vaneTestProxy)
 	fallback.alive = true
