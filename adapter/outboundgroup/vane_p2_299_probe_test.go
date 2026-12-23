@@ -212,7 +212,7 @@ func TestVaneAuxiliaryReservationIsAllOrNothing(t *testing.T) {
 	group.racingRuntime.mu.Lock()
 	group.racingRuntime.budget.capacityUsed = 16*mib - 32*1024
 	group.racingRuntime.mu.Unlock()
-	require.Equal(t, []int64{32 * 1024}, group.reserveCapacityBudgetBytes(1, 32*1024, clock.Now()),
+	require.Equal(t, []int64{32 * 1024}, vaneTicketBytes(group.reserveCapacityBudgetBytes(1, 32*1024, clock.Now())),
 		"a small endpoint still gets its full window")
 }
 

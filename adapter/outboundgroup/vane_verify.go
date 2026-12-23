@@ -35,8 +35,35 @@ const (
 	// (node, identity, target host, target port), so the budget is shared
 	// across every target a node is checked against.
 	vaneLivenessStateLimit = 64
+	// vaneLivenessPendingLimit bounds the pending-handshake table, like
+	// vaneLivenessStateLimit bounds the verdict table. Over the limit expired
+	// marks are swept first, then the oldest claims are evicted, so the table
+	// cannot grow without bound.
+	vaneLivenessPendingLimit = 64
 	// vaneLivenessPerTick bounds how many handshakes one watchdog tick may run.
 	vaneLivenessPerTick = 2
+	// vaneLivenessSyncWait bounds how long nodePathDead blocks a watchdog worker
+	// waiting for a verdict. The handshake keeps running in the background and
+	// records its verdict for a later tick; a worker that exceeds this returns
+	// "unverified" and moves on, so one stuck handshake can no longer pin the
+	// whole watchdog tick (stall detection, re-probe scheduling and handoff
+	// expiry all ride that tick).
+	// Bounded wait for an in-flight handshake verdict. It must comfortably
+	// cover the concurrent 400ms handshakes the watchdog overlap test pins
+	// (#230) while staying far below the 5s liveness timeout, so a peer that
+	// never answers cannot hold the tick for the full timeout.
+	vaneLivenessSyncWait = time.Second
+	// vaneLivenessPendingTTL bounds how long a pending handshake mark blocks a
+	// retry for the same key. A background handshake clears its mark when it
+	// returns; one stuck past its own timeout (a peer that ignores the context)
+	// would otherwise dedupe every later tick forever, starving that key. An
+	// entry older than this is treated as abandoned and replaced.
+	vaneLivenessPendingTTL = vaneLivenessTimeout + vaneLivenessSyncWait
+	// vaneCapacityAbandonGrace is how long past its own probe timeout the
+	// capacity collector waits before abandoning a probe that ignored its
+	// cancellation. It only needs to cover the gap between the context
+	// deadline and a well-behaved probe reacting to it.
+	vaneCapacityAbandonGrace = 2 * time.Second
 	// vaneVerifyProbeBytes caps the capacity check behind a low window. It
 	// must exceed the probe warmup (vaneRacingProbeWarmup, 1MiB) by enough
 	// tail to measure steady state: at 1MiB the whole transfer was TCP
@@ -61,6 +88,16 @@ type vaneLivenessState struct {
 	ok        bool
 	trust     time.Duration
 	successes int
+}
+
+// vaneLivenessClaim is one pending-handshake mark. token increases with every
+// claim: a returning handshake may record its verdict and clear the mark only
+// while the map still holds its own token, so a handshake whose expired mark
+// was replaced drops its late result instead of overwriting the newer verdict
+// or deleting the newer owner's mark.
+type vaneLivenessClaim struct {
+	token     uint64
+	claimedAt time.Time
 }
 
 // vaneLivenessKey keys a verdict by node NAME + IDENTITY + TARGET so a
@@ -189,24 +226,131 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	if cached && !state.at.IsZero() && now.Sub(state.at) < state.trust {
 		return !state.ok, true
 	}
-	if !a.claimLivenessSlot() {
+	// DEDUP-FIRST: if a handshake for this key is already in flight, do not
+	// claim one of the tick's scarce slots for a duplicate — that would let a
+	// handful of duplicate keys starve every other key's check. A pending mark
+	// carries a token and the time it was claimed; one older than
+	// vaneLivenessPendingTTL belongs to a handshake that never returned (a peer
+	// ignoring its context) and is treated as absent and replaced, so one
+	// wedged key cannot block its own retries forever. The token is the proof
+	// of ownership: a late handshake whose mark was replaced must neither
+	// record its verdict nor delete the new owner's mark.
+	a.racingRuntime.mu.Lock()
+	if claim, pending := a.racingRuntime.livenessPending[cacheKey]; pending && now.Sub(claim.claimedAt) < vaneLivenessPendingTTL {
+		a.racingRuntime.mu.Unlock()
 		return false, false
 	}
+	a.racingRuntime.livenessPendingSeq++
+	token := a.racingRuntime.livenessPendingSeq
+	a.racingRuntime.livenessPending[cacheKey] = vaneLivenessClaim{token: token, claimedAt: now}
+	a.racingRuntime.mu.Unlock()
+	if !a.claimLivenessSlot() {
+		// No slot this tick: undo the claim so the next tick can retry at once.
+		// Only delete the mark this call still owns: a delayed rollback must
+		// not erase a newer handshake's pending entry.
+		a.racingRuntime.mu.Lock()
+		if claim, ok := a.racingRuntime.livenessPending[cacheKey]; ok && claim.token == token {
+			delete(a.racingRuntime.livenessPending, cacheKey)
+		}
+		a.racingRuntime.mu.Unlock()
+		return false, false
+	}
+	// SWEEP-AFTER-SLOT: only a claim that actually won a tick slot may bound
+	// the table. A temporary claim that loses the slot is rolled back above and
+	// must never evict another handshake's fresh mark. The sweep protects this
+	// claim's token so a tie on claimedAt cannot drop the handshake it is about
+	// to start.
+	a.racingRuntime.mu.Lock()
+	a.sweepLivenessPendingLocked(now, token)
+	a.racingRuntime.mu.Unlock()
 	proxy := a.proxyForNode(f.candidate, f.identity)
-	ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
-	defer cancel()
-	alive := proxy != nil && a.racing.liveness(ctx, proxy, f.target, f.port)
-	a.recordLiveness(f.candidate, f.identity, f.target, f.port, alive)
-	return !alive, true
+	// ASYNC-HANDSHAKE: run the handshake in the background so a peer that never
+	// answers cannot hold the watchdog worker (and therefore the whole tick)
+	// for the full vaneLivenessTimeout. The worker waits only vaneLivenessSyncWait
+	// for a verdict; past that it reports unverified and returns, and the
+	// handshake's verdict is cached for the next tick.
+	done := make(chan bool, 1)
+	go func() {
+		hctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
+		defer cancel()
+		alive := proxy != nil && a.racing.liveness(hctx, proxy, f.target, f.port)
+		// OWNERSHIP + VERDICT: one critical section. A handshake that still
+		// holds the pending mark clears it and writes its verdict without
+		// dropping racingRuntime.mu, so no new claim can slip in between the
+		// delete and the write and have its verdict overwritten by this one.
+		// A mark replaced after vaneLivenessPendingTTL belongs to a newer
+		// handshake: this late return must neither overwrite its verdict nor
+		// delete its mark.
+		a.racingRuntime.mu.Lock()
+		owned := false
+		if claim, ok := a.racingRuntime.livenessPending[cacheKey]; ok && claim.token == token {
+			delete(a.racingRuntime.livenessPending, cacheKey)
+			owned = true
+			a.recordLivenessLocked(f.candidate, f.identity, f.target, f.port, alive, a.clock.Now())
+		}
+		a.racingRuntime.mu.Unlock()
+		if owned {
+			a.recordLivenessDiagnostic(f.candidate, alive)
+		}
+		done <- alive
+	}()
+	select {
+	case alive := <-done:
+		return !alive, true
+	case <-time.After(vaneLivenessSyncWait):
+		return false, false
+	case <-a.racingRuntime.ctx.Done():
+		return false, false
+	}
 }
 
-// recordLiveness stores one verdict for the (node, identity, target) it was
-// measured on. The target is carried explicitly rather than read back from a
-// flow so a caller can never store a verdict under a target it did not check.
-func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive bool) {
-	now := a.clock.Now()
+// sweepLivenessPendingLocked bounds the pending-handshake table. Expired
+// marks can no longer block a retry and are dropped first; if the table is
+// still over the limit the oldest claims are evicted (ties break on the key),
+// mirroring the verdict table's bound. The claim identified by protectToken
+// (0 when there is none) is never dropped: the handshake that triggered the
+// sweep is about to start and must keep its ownership proof. The caller holds
+// racingRuntime.mu.
+func (a *Vane) sweepLivenessPendingLocked(now time.Time, protectToken uint64) {
+	if len(a.racingRuntime.livenessPending) <= vaneLivenessPendingLimit {
+		return
+	}
+	for key, claim := range a.racingRuntime.livenessPending {
+		if claim.token == protectToken {
+			continue
+		}
+		if now.Sub(claim.claimedAt) >= vaneLivenessPendingTTL {
+			delete(a.racingRuntime.livenessPending, key)
+		}
+	}
+	for len(a.racingRuntime.livenessPending) > vaneLivenessPendingLimit {
+		var oldestKey vaneLivenessKey
+		var oldestAt time.Time
+		first := true
+		for key, claim := range a.racingRuntime.livenessPending {
+			if claim.token == protectToken {
+				continue
+			}
+			if first || claim.claimedAt.Before(oldestAt) ||
+				(claim.claimedAt.Equal(oldestAt) && vaneLivenessKeyLess(key, oldestKey)) {
+				oldestKey, oldestAt, first = key, claim.claimedAt, false
+			}
+		}
+		if first {
+			break
+		}
+		delete(a.racingRuntime.livenessPending, oldestKey)
+	}
+}
+
+// recordLivenessLocked stores one verdict for the (node, identity, target) it
+// was measured on while the caller holds racingRuntime.mu. It is the half of
+// recordLiveness that can share a critical section with a handshake's
+// ownership check; now is passed in so the verdict's timestamp is taken under
+// the same lock as the write. The caller records the diagnostic after
+// releasing the lock.
+func (a *Vane) recordLivenessLocked(name, identity, target string, port uint16, alive bool, now time.Time) {
 	key := vaneLivenessKey{name: name, identity: identity, target: target, port: port}
-	a.racingRuntime.mu.Lock()
 	state := a.racingRuntime.liveness[key]
 	if alive {
 		state.successes++
@@ -251,12 +395,27 @@ func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive 
 			delete(a.racingRuntime.liveness, oldestKey)
 		}
 	}
-	a.racingRuntime.mu.Unlock()
+}
+
+// recordLivenessDiagnostic records the diagnostic for one liveness verdict.
+// Called without racingRuntime.mu held: diagnostics have their own lock.
+func (a *Vane) recordLivenessDiagnostic(name string, alive bool) {
 	reason := "dead"
 	if alive {
 		reason = "alive"
 	}
 	a.diagnostics.record(vaneDiagnosticRecord{kind: "liveness-check", reason: reason, to: name})
+}
+
+// recordLiveness stores one verdict for the (node, identity, target) it was
+// measured on. The target is carried explicitly rather than read back from a
+// flow so a caller can never store a verdict under a target it did not check.
+func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive bool) {
+	now := a.clock.Now()
+	a.racingRuntime.mu.Lock()
+	a.recordLivenessLocked(name, identity, target, port, alive, now)
+	a.racingRuntime.mu.Unlock()
+	a.recordLivenessDiagnostic(name, alive)
 }
 
 // verifyFlowCapacity asks the node of a flow that keeps reporting low
@@ -302,16 +461,24 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 	f.mu.Unlock()
 
 	proxy := a.proxyForNode(f.candidate, f.identity)
-	// No defer fallback is needed here, unlike the race preflight and the
-	// re-probe batch: this goroutine has no collector to block on and every
-	// wait inside it is bounded (the probe carries vaneRacingProbeTimeout on
-	// its own ctx), and applyCapacityVerdict — currently the only exit —
-	// always clears f.verifying. A defer would only repeat that clear on the
-	// paths this function takes today; it would start to earn its keep with an
-	// early return (or a recovered panic), so add it together with such a
-	// change.
 	go func() {
-		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneRacingProbeTimeout)
+		// COLLECT: always clear verifying when this goroutine exits, including a
+		// panic or a future early return. This deferred collector is the sole
+		// owner of clearing verifying; verdict application no longer touches it.
+		defer func() {
+			f.mu.Lock()
+			f.verifying = false
+			f.mu.Unlock()
+		}()
+		probeTimeout := a.racingRuntime.capacityProbeTimeout
+		if probeTimeout <= 0 {
+			probeTimeout = vaneRacingProbeTimeout
+		}
+		grace := a.racingRuntime.capacityAbandonGrace
+		if grace <= 0 {
+			grace = vaneCapacityAbandonGrace
+		}
+		ctx, cancel := context.WithTimeout(a.racingRuntime.ctx, probeTimeout)
 		defer cancel()
 		// Build an explicit outcome. measured=false means the node was never
 		// actually tested (no proxy, no budget, or a probe with no valid rate);
@@ -327,19 +494,38 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				per = limit
 			}
 			if limits := a.reserveCapacityBudgetBytes(1, per, a.clock.Now()); len(limits) > 0 {
-				result := a.racing.capacity(ctx, proxy, a.racing.url, limits[0])
-				a.settleCapacityBudget(limits[0], result.bytes)
-				outcome.bps = result.lowerBoundBPS
-				if result.valid {
-					outcome.measured = true
-					outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*refBPS
-					if outcome.paced {
-						outcome.reason = "paced"
+				ticket := limits[0]
+				// ABANDON-ON-HANG: run the probe in its own goroutine so a probe
+				// that ignores its context (stuck in DialContext or a blocking
+				// Read) cannot keep this collector — and therefore f.verifying —
+				// alive forever. A well-behaved probe returns well inside
+				// probeTimeout; the extra grace only covers reacting to the
+				// deadline. On the bound we abandon the reservation (reclaimable
+				// at once) and report an unmeasured outcome, which fails open.
+				// After the abandon the reservation is released and no settle
+				// runs: the stuck probe's late result only lands in the
+				// buffered probeDone channel with no collector left to read
+				// it, so it is never booked (no double charge).
+				probeDone := make(chan vaneProbeResult, 1)
+				go func() { probeDone <- a.racing.capacity(ctx, proxy, a.racing.url, ticket.bytes) }()
+				select {
+				case result := <-probeDone:
+					a.settleCapacityBudget(ticket, result.bytes)
+					outcome.bps = result.lowerBoundBPS
+					if result.valid {
+						outcome.measured = true
+						outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*refBPS
+						if outcome.paced {
+							outcome.reason = "paced"
+						} else {
+							outcome.reason = "limited"
+						}
 					} else {
-						outcome.reason = "limited"
+						outcome.reason = "probe-invalid"
 					}
-				} else {
-					outcome.reason = "probe-invalid"
+				case <-time.After(probeTimeout + grace):
+					a.abandonReservations([]vaneBudgetTicket{ticket})
+					outcome.reason = "probe-abandoned"
 				}
 			}
 		}
@@ -384,8 +570,10 @@ type vaneCapacityOutcome struct {
 // measured non-paced verdict ends the low episode as node-limited and
 // confirms the pending loss/latency/steady-slow windows the check was
 // arbitrating, writing the degraded evidence they held back. An unmeasured
-// outcome only releases the in-flight flag and fails open the same way:
-// verification that never measured must not silence the signal.
+// outcome fails open the same way: verification that never measured must not
+// silence the signal. Clearing f.verifying is owned solely by the capacity
+// goroutine's deferred collector in verifyFlowCapacity, so every exit path -
+// including a panic or an early return - releases the in-flight flag.
 func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutcome, epoch uint64) bool {
 	f.mu.Lock()
 	if epoch != f.capacityEpoch {
@@ -393,11 +581,9 @@ func (f *vaneFlow) applyCapacityVerdict(now time.Time, outcome vaneCapacityOutco
 		// closed, or started a new round. A stale verdict must not write
 		// limitedAt, confirm pending windows the new round owns, or drop a
 		// streak/race the new round already built.
-		f.verifying = false
 		f.mu.Unlock()
 		return false
 	}
-	f.verifying = false
 	if !outcome.measured {
 		// Unmeasured: fail open — the pending windows count as the old line
 		// would have counted them.
