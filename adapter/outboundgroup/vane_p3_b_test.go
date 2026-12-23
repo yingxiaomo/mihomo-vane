@@ -262,7 +262,7 @@ func TestVaneP3B_SwitchAwaySurvivesRestart(t *testing.T) {
 		snapshot := state.snapshotLocked(now)
 		state.mu.Unlock()
 		require.Len(t, snapshot.Nodes, 1)
-		require.Equal(t, 3, snapshot.Nodes[0].SwitchAway, "the snapshot must carry the debt")
+		require.Equal(t, int64(3), snapshot.Nodes[0].SwitchAway, "the snapshot must carry the debt")
 	})
 
 	t.Run("restore keeps a fresh debt", func(t *testing.T) {

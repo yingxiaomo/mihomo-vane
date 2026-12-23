@@ -143,6 +143,16 @@ func vaneFreshness(at, now time.Time) bool {
 	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) < vaneProfileAgeReset
 }
 
+// vaneEvidenceFresh is vaneFreshness with a caller-supplied TTL: a timestamped
+// measurement is usable evidence at now only when it is present, no further in
+// the future than the clock-skew tolerance, and no older than ttl. The future
+// guard matters: a rolled-back or forged stamp would otherwise make
+// now.Sub(at) negative and keep "fresh" forever (targetCapabilityLocked and the
+// latency staleness check both used a bare now.Sub until #307 P2-7).
+func vaneEvidenceFresh(at, now time.Time, ttl time.Duration) bool {
+	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) <= ttl
+}
+
 func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 	// AGE-RESET: counters stamped a full window ago are expired evidence,
 	// exactly as restoreVaneProfile drops them. Folding a new sample onto
@@ -150,7 +160,18 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 	// starting fresh — the same restamping bug recordMaxRate already fixed
 	// for the peak.
 	if !s.profileFresh(now, s.countersAt) {
+		// AGE-RESET: the counters are expired evidence. The switch-away debt was
+		// earned against those same counters, so it expires with them (#306
+		// P2-13): keeping it would let the first fresh sample inherit the old
+		// strikes. A zero countersAt is a brand-new record with no age yet — the
+		// debt there belongs to a live switch, so keep it. But a row whose only
+		// stamp is lastObservedAt (a pure-cooling row: countersAt zero) must age
+		// that debt too — otherwise the first sample after >7 days inherits the
+		// old strikes (#306 P2-13 review).
 		s.successCount, s.failureCount = 0, 0
+		if !s.countersAt.IsZero() || (!s.lastObservedAt.IsZero() && !vaneFreshness(s.lastObservedAt, now)) {
+			s.switchAway = 0
+		}
 	}
 	if success {
 		s.successCount = vaneSaturatingAdd(s.successCount, 1)
@@ -171,8 +192,11 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 // when a provider reload swaps in a new endpoint under the same name, a.nodes
 // may still hold the previous identity's state, and its debt must not count
 // against the new endpoint (#258).
-func (a *Vane) switchAwayOfLocked(name, identity string) int {
-	if state := a.nodes[name]; state != nil && state.identity == identity {
+func (a *Vane) switchAwayOfLocked(name, identity string, now time.Time) int {
+	// AGE (#306 P2-13): the debt is reputation with the same 7-day window as the
+	// counters it was earned against. A lastObservedAt older than the window is
+	// expired evidence, so the read path must not score it as a live strike.
+	if state := a.nodes[name]; state != nil && state.identity == identity && vaneFreshness(state.lastObservedAt, now) {
 		return state.switchAway
 	}
 	return 0
@@ -237,6 +261,21 @@ func vaneLearningMaximumCounterInt() int {
 	return int(ceiling)
 }
 
+// vaneCounterToInt narrows a durable int64 counter to the live int without the
+// silent int64→int truncation a plain conversion causes on 32-bit builds. The
+// restore already rejects counts above vaneLearningMaximumCounter; this only
+// clamps the (positive) remainder to what int can hold on this GOARCH (#306
+// P2-11).
+func vaneCounterToInt(value int64) int {
+	if value < 0 {
+		return 0
+	}
+	if maximum := int64(vaneLearningMaximumCounterInt()); value > maximum {
+		return int(maximum)
+	}
+	return int(value)
+}
+
 // vaneSaturatingAddInt is the int flavour for the node switch-away debt and the
 // jitter sample count, which persist as int and are restored under the same
 // ceiling (#304). On 32-bit builds the ceiling is math.MaxInt.
@@ -293,7 +332,7 @@ func (s *vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMet
 	// CAP-REHAB: age the latency evidence here, where the clock is known.
 	// vaneLatencyHardCapped has no clock of its own and must not hold a node
 	// capped on a spike that nothing can refresh.
-	snapshot.latencyStale = !s.latencyAt.IsZero() && now.Sub(s.latencyAt) > vaneEvidenceMaxAge
+	snapshot.latencyStale = !s.latencyAt.IsZero() && !vaneEvidenceFresh(s.latencyAt, now, vaneEvidenceMaxAge)
 	snapshot.success = s.successEstimate(now)
 	snapshot.maxRate = s.maxRateEstimate(now)
 	snapshot.duration = s.durationEstimate(now)
@@ -422,7 +461,24 @@ type vanePickDecision struct {
 	reportedAliveAtSelection bool
 	handoff                  *vaneHandoffToken
 	exploration              *vaneExplorationToken
+	// fence reports why a pick could not serve live traffic: the group was
+	// closed, or a reload superseded its learning generation. The UI pick
+	// keeps reading proxy (EmptyFallback) from it, but a dial must fail with
+	// the matching sentinel instead of falling through to the compatible
+	// direct fallback (P2-14). vanePickNoFence means the decision is valid.
+	fence vanePickFence
 }
+
+// vanePickFence distinguishes the two ways a reachable group can no longer
+// serve a fresh connection, so the dial paths return the precise sentinel
+// (errVaneClosed vs errVaneStaleGroup) instead of collapsing both into one.
+type vanePickFence uint8
+
+const (
+	vanePickNoFence vanePickFence = iota
+	vanePickClosedFence
+	vanePickStaleFence
+)
 
 type Vane struct {
 	*GroupBase
@@ -722,6 +778,15 @@ func vaneDurationOption(name string, seconds *int, fallback time.Duration) (time
 // a stale reference cannot open a fresh connection through a dead group (#256).
 var errVaneClosed = errors.New("vane group is closed")
 
+// errVaneStaleGroup is returned when a dial reaches a group whose learning
+// generation a reload already superseded, while the group itself is not yet
+// closed (P2-14). Pick on such a group returns an empty decision whose proxy
+// is the COMPATIBLE/compatible direct fallback; dialing it would leak a live
+// connection straight out through the fallback and bypass the successor's
+// routing. The dial paths therefore fence on the same generation predicate the
+// pick/commit/settlement writers use and refuse with this error.
+var errVaneStaleGroup = errors.New("vane group generation superseded")
+
 // isClosed reports whether Close has run. a.mu is the only guard for a.closed.
 // Both dial paths re-check it after the underlying dial returns: a Close that
 // lands mid-dial must not hand out a live connection through a dead group
@@ -733,11 +798,98 @@ func (a *Vane) isClosed() bool {
 	return a.closed
 }
 
+// pickFenceLocked reports the fence reason while the caller holds a.mu then
+// a.learning.mu — the order every writer uses, because learning.generation
+// lives under the learning lock. Closed wins over stale so a close that also
+// bumped the generation is reported as closed.
+func (a *Vane) pickFenceLocked() vanePickFence {
+	if a.closed {
+		return vanePickClosedFence
+	}
+	if a.learningGeneration != a.learning.generation {
+		return vanePickStaleFence
+	}
+	return vanePickNoFence
+}
+
+// pickFence reports the fence reason without the caller holding any lock. It
+// is the same predicate as sharedStateWritableLocked, split into its two
+// failure modes so a dial can tell errVaneClosed from errVaneStaleGroup.
+func (a *Vane) pickFence() vanePickFence {
+	a.mu.Lock()
+	a.learning.mu.Lock()
+	defer a.learning.mu.Unlock()
+	defer a.mu.Unlock()
+	return a.pickFenceLocked()
+}
+
+// dialDecisionFence returns the sentinel a dial path must fail with for a
+// fenced pick decision. It also re-reads pickFence when the decision is the
+// empty (EmptyFallback) one: emptyFenceDecision re-reads the fence after the
+// pick locks are released, but a reload/close flip between that read (or the
+// pick returning) and the dial consuming the decision is still not captured
+// by decision.fence. The dial-side re-read narrows that window; only a flip
+// between this read and the dial call itself remains. A live group's empty
+// decision has no fence and still dials the fallback unchanged.
+func (a *Vane) dialDecisionFence(decision vanePickDecision) error {
+	switch decision.fence {
+	case vanePickClosedFence:
+		return errVaneClosed
+	case vanePickStaleFence:
+		return errVaneStaleGroup
+	}
+	if decision.proxy == a.EmptyFallback() {
+		switch a.pickFence() {
+		case vanePickClosedFence:
+			return errVaneClosed
+		case vanePickStaleFence:
+			return errVaneStaleGroup
+		}
+	}
+	return nil
+}
+
+// emptyDialPostFence re-checks the fence after an empty decision's dial
+// returned a connection. dialDecisionFence's read ran before the dial; a
+// reload/close that landed while the dial was in flight must not let the
+// connection (or its post-dial bookkeeping) escape through a superseded or
+// dead group. It returns the sentinel the caller must fail with, or nil when
+// the group is still live or the decision was not the empty one.
+func (a *Vane) emptyDialPostFence(decision vanePickDecision) error {
+	if decision.proxy != a.EmptyFallback() {
+		return nil
+	}
+	switch a.pickFence() {
+	case vanePickClosedFence:
+		return errVaneClosed
+	case vanePickStaleFence:
+		return errVaneStaleGroup
+	}
+	return nil
+}
+
+// emptyFenceDecision builds the EmptyFallback decision for a pick that has no
+// usable candidate, tagging it with the current fence reason. Both the very
+// early returns (disableUDP / empty member list, before the pick lock is
+// taken) and the ranked-empty degrade (after the pick locks are released) can
+// race a generation flip or close, so the fence is re-read here instead of
+// yielding a plain empty decision a dial would happily turn into the direct
+// fallback.
+func (a *Vane) emptyFenceDecision() vanePickDecision {
+	return vanePickDecision{proxy: a.EmptyFallback(), fence: a.pickFence()}
+}
+
 func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	if a.isClosed() {
+	switch a.pickFence() {
+	case vanePickClosedFence:
 		return nil, errVaneClosed
+	case vanePickStaleFence:
+		return nil, errVaneStaleGroup
 	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportTCP, true, true)
+	if err := a.dialDecisionFence(decision); err != nil {
+		return nil, err
+	}
 	proxy, handoff, exploration := decision.proxy, decision.handoff, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
@@ -763,6 +915,19 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			_ = conn.Close()
 		}
 		return nil, errVaneClosed
+	}
+	if err == nil {
+		if postErr := a.emptyDialPostFence(decision); postErr != nil {
+			// LINEARIZE-EMPTY: the empty decision's dial-side fence read ran
+			// before the dial; a reload/close that landed in flight must not
+			// leak the connection or its post-dial bookkeeping.
+			grayAttempt.settle("neutral")
+			exploration.settle("exploration-neutral", "empty-post-dial-fenced")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, postErr
+		}
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
@@ -912,10 +1077,16 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	// Same closed gate as DialContext (#256): UDP had none, so a stale group
 	// reference could open a fresh packet conn through a dead group.
-	if a.isClosed() {
+	switch a.pickFence() {
+	case vanePickClosedFence:
 		return nil, errVaneClosed
+	case vanePickStaleFence:
+		return nil, errVaneStaleGroup
 	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportUDP, true, true)
+	if err := a.dialDecisionFence(decision); err != nil {
+		return nil, err
+	}
 	proxy, exploration := decision.proxy, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
@@ -934,6 +1105,18 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 			_ = packetConn.Close()
 		}
 		return nil, errVaneClosed
+	}
+	if err == nil {
+		if postErr := a.emptyDialPostFence(decision); postErr != nil {
+			// Same mid-listen reload/close race as DialContext: an empty
+			// decision must not hand out a packet conn after its fence flipped.
+			grayAttempt.settle("neutral")
+			exploration.settle("exploration-neutral", "empty-post-dial-fenced")
+			if packetConn != nil {
+				_ = packetConn.Close()
+			}
+			return nil, postErr
+		}
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
@@ -1106,10 +1289,10 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.StallTargets++
 		}
 		// Step 3 guard-rail tallies: pure reads of the same records.
-		if failure.lossDegraded() {
+		if failure.lossDegraded(now) {
 			snapshot.Runtime.LossDegradedTargets++
 		}
-		if failure.stallFrequent() {
+		if failure.stallFrequent(now) {
 			snapshot.Runtime.StallFrequentTargets++
 		}
 		// §A: per-target capability observation tallies (record-only).
@@ -1319,6 +1502,59 @@ func (a *Vane) vaneSnapshotForTransportLocked(transport vaneTransport, name, ide
 	return state.snapshot(transport, now)
 }
 
+// vaneCapPool tallies the hard-cap state of one candidate pool. pick, prepare
+// and the race must all derive capFallback from the SAME pool — every healthy,
+// transport-compatible candidate, including the current node and any candidate
+// parked by cooldown or dropped by evidence admission. Deriving it from a
+// filtered subset let prepare/race call a pool "fully capped" that pick, which
+// ranks the whole pool, would never agree with — committing a hint pick then
+// refused (#306 P2-1).
+type vaneCapPool struct {
+	capped   int
+	uncapped int
+}
+
+func (p *vaneCapPool) add(hardCapped bool) {
+	if hardCapped {
+		p.capped++
+	} else {
+		p.uncapped++
+	}
+}
+
+// fallback is the fail-open verdict: every candidate in the pool is hard-capped
+// and there is at least one such candidate.
+func (p vaneCapPool) fallback() bool {
+	return p.capped > 0 && p.uncapped == 0
+}
+
+// vaneCapPoolForLocked censuses pick's pool for one transport. Callers hold
+// a.mu (and learning.mu where the snapshots need it). It mirrors pick's health
+// rule exactly: when no transport-compatible candidate is alive, pick treats
+// every candidate as healthy, so the census does too.
+func (a *Vane) vaneCapPoolForLocked(proxies []C.Proxy, transport vaneTransport, now time.Time) vaneCapPool {
+	alive := make([]bool, len(proxies))
+	hasAlive := false
+	for i, proxy := range proxies {
+		alive[i] = proxy.AliveForTestUrl(a.testURL)
+		if transport != vaneTransportUDP || proxy.SupportUDP() {
+			hasAlive = hasAlive || alive[i]
+		}
+	}
+	var pool vaneCapPool
+	for i, proxy := range proxies {
+		if transport == vaneTransportUDP && !proxy.SupportUDP() {
+			continue
+		}
+		if hasAlive && !alive[i] {
+			continue
+		}
+		identity := vaneProxyPersistentIdentity(proxy)
+		pool.add(vaneLatencyHardCapped(a.vaneSnapshotForTransportLocked(transport, proxy.Name(), identity, now, false)))
+	}
+	return pool
+}
+
 func (a *Vane) pick(metadata *C.Metadata, transport vaneTransport, touch, commit bool) C.Proxy {
 	return a.pickInternalDecision(context.Background(), metadata, transport, touch, commit, false).proxy
 }
@@ -1336,10 +1572,10 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// pool below must be transport-independent, so UDP-incompatible nodes stay
 	// in `compatible` and are skipped per-candidate inside the loop.
 	if transport == vaneTransportUDP && a.disableUDP {
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		return a.emptyFenceDecision()
 	}
 	if len(proxies) == 0 {
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		return a.emptyFenceDecision()
 	}
 	// GetProxies returns the shared cached slice; pick only reads it. The
 	// alive filter lives in the alive[] side table, not a filtered copy:
@@ -1381,9 +1617,19 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// the one write path that could mutate the canonical learning store after a
 	// reload/close and pollute the next generation.
 	if !a.sharedStateWritableLocked() {
+		// Capture the fence while both locks are still held: pickFenceLocked
+		// reads a.closed and a.learning.generation and its contract requires
+		// the caller to hold them. Calling it after the unlocks below would
+		// be a -race read against a concurrent Close / generation bump.
+		fence := a.pickFenceLocked()
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		// STALE-DECISION: distinguish "no usable member" (an empty decision a
+		// UI pick may keep) from "generation superseded" (a dial must not fall
+		// through to the direct fallback) — and, further, from a closed group.
+		// The dial paths read this fence and return errVaneClosed /
+		// errVaneStaleGroup instead of dialing EmptyFallback (P2-14).
+		return vanePickDecision{proxy: a.EmptyFallback(), fence: fence}
 	}
 	// WEAK-HANDOFF-DEBT: a weak commit's old-node rest was recorded by an
 	// a.mu-only discard (cancel, close-settle, supersede) and is only
@@ -1399,7 +1645,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	ranked := make([]vaneRankedProxy, 0, len(allProxies))
 	allCandidates := make([]vaneRankedProxy, 0, len(allProxies))
 	var capped []vaneRankedProxy
-	capFallback := false
+	var capPool vaneCapPool
 	for i, proxy := range allProxies {
 		identity := vaneProxyPersistentIdentity(proxy)
 		// SNAPSHOT-UNIFY: identity-checked live state with the learning
@@ -1483,20 +1729,18 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// cannot accidentally clear a node: unlike a probe cap-hit, this is
 		// an observed real throughput, which may legitimately be low.
 		//
-		// FRESHNESS (TARGET-CAP-VS-PROBE): the cap record must not override
-		// a probe measured after it. A probe is the race path's controlled
-		// steady-rate measurement, so a fresh probe (10s old) is stronger
-		// than a settlement from nine minutes ago that may just be a paused
-		// player draining a 2 MB window. When the node's latest probe is
-		// NEWER than the cap record the cap yields: fresh probe = the node
-		// was not recently selected for this target = the risk control did
-		// not bite it = give the healthy reading a chance to restore the
-		// node. When the cap record is the freshest evidence (equal or
-		// newer), the node was recently selected AND measured low — the risk
-		// control signature — so the cap wins. This path has no no-gain
-		// 30-minute cooldown to fall back on (weak/unclaimed settles), and
-		// a paused-player misread heals itself: once playback resumes the
-		// next settlement rewrites capAt.
+		// FRESHNESS (TARGET-CAP-VS-PROBE, #307 P2-6): a FRESH cap record
+		// always outranks the probeHint, even a probe measured after it. The
+		// cap is what this flow actually received on this target; a probe is
+		// the race path's generic steady-rate sample on the node's own line
+		// and cannot observe the target's risk control. The old rule let a
+		// newer probe suppress a still-fresh cap and restored the throttled
+		// node (a recorded 300 kbps stream resurfaced at the 50 Mbps probe).
+		// "Fresh" is targetCapabilityLocked's own gate (capSamples>0, capAt
+		// within vaneTargetEvidenceTTL, identity current), so an EXPIRED cap
+		// record still yields to the probe exactly as before. A paused-player
+		// misread heals itself: once playback resumes the next settlement
+		// rewrites capAt.
 		//
 		// Key alignment with the settle writer: settleTargetHandoff writes
 		// capKey = {target: token.targetKey} (the flow's target-state key,
@@ -1525,19 +1769,18 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				// targetCapabilityLocked already gates the record on fresh
 				// capAt and capSamples>0. The evidence TTL equals the probe
 				// TTL, so a fresh record grades at confidence 1 here (the
-				// fade window never comes into play). Compare capAt against
-				// the node's newest probe observedAt: a cap recorded BEFORE
-				// that probe must not silence it.
-				capAt := a.targetFailures[vaneTargetFailureKey{target: targetCapKey, member: lease}].capAt
-				// A demoted probe is no probe evidence at all (the scoring
-				// branch above already reads it that way): real traffic
-				// came in far below the probe claim, so it must not veto
-				// the older per-target cap record the way a fresh healthy
-				// probe does.
-				if !capFound || latestCap.demoted || !capAt.Before(latestCap.observedAt) {
-					logBPS := vaneLogClamp(capBPS, 8_192, 1_000_000_000)
-					snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
-				}
+				// fade window never comes into play).
+				//
+				// TARGET-CAP-VS-PROBE (#307 P2-6): a fresh per-target
+				// real-traffic cap ALWAYS outranks the probeHint, even one
+				// measured AFTER it. The cap is what this very flow actually
+				// received on this target; a probe is a generic steady-rate
+				// sample that cannot see the target's risk control. The old
+				// rule let a newer probe suppress the cap and restored the
+				// throttled node the cap had demoted. A demoted probe remains
+				// no probe evidence at all, so it still cannot veto the cap.
+				logBPS := vaneLogClamp(capBPS, 8_192, 1_000_000_000)
+				snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
 			}
 		}
 		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}
@@ -1559,7 +1802,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			vaneCandidateScore: vaneCandidateScore{
 				name:        proxy.Name(),
 				scoreMicros: parts.total,
-				switchAway:  a.switchAwayOfLocked(proxy.Name(), identity),
+				switchAway:  a.switchAwayOfLocked(proxy.Name(), identity, now),
 			},
 			identity:               identity,
 			parts:                  parts,
@@ -1575,6 +1818,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		if transport == vaneTransportUDP && !proxy.SupportUDP() {
 			continue
 		}
+		capPool.add(hardCapped)
 		if hardCapped {
 			capped = append(capped, candidate)
 			continue
@@ -1583,11 +1827,12 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	}
 
 	// The hard cap is fail-open only when every healthy, transport-compatible
-	// candidate is capped. Keep this explicit: ranked/capped lengths are changed
-	// by cooldown ordering and must not be used to infer the fallback state.
+	// candidate is capped. capPool is the single census shared with prepare and
+	// the race (vaneCapPool); ranked/capped lengths are changed by the transport
+	// filter and must not be used to infer the fallback state.
+	capFallback := capPool.fallback()
 	if len(ranked) == 0 {
 		ranked = capped
-		capFallback = len(ranked) > 0
 	}
 	// Without the UDP filter above, every candidate can be skipped (UDP pick,
 	// no UDP-capable node), leaving both queues empty. Degrade instead of
@@ -1597,7 +1842,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// degrading, or the whole group deadlocks silently.
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		return a.emptyFenceDecision()
 	}
 	if commit && len(capped) > 0 {
 		a.diagnostics.record(vaneDiagnosticRecord{
@@ -1767,13 +2012,19 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	var explorationSelection *vaneExplorationSelection
 	// Exploring would pick another node on purpose, which is exactly what the
 	// pin exists to prevent; unmatched traffic still explores normally.
+	//
+	// EXPLORATION-LIVE-GATE: an exploration switch is a deliberate routing
+	// change. maybeSelectExplorationLocked only allocates one for a live
+	// generation; in observe (shadow) mode it returns nil after recording
+	// cadence, so chosen stays the anchor and no exploration token is built
+	// (#306 shadow exploration — 待确认语义升 P2).
 	if commit && pinned == nil {
-		explorationSelection = a.maybeSelectExplorationLocked(
+		if selection := a.maybeSelectExplorationLocked(
 			metadata, transport, now, target, port, ranked, baseline, anchor, anchorCoolingAnywhere, hasAlive,
-		)
-		if explorationSelection != nil {
+		); selection != nil {
+			explorationSelection = selection
 			for _, candidate := range ranked {
-				if candidate.name == explorationSelection.toCandidate {
+				if candidate.name == selection.toCandidate {
 					chosen = candidate
 					break
 				}
@@ -2568,6 +2819,11 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
 		}
+		// AGE (#311 review blocker): restamping lastObservedAt must not revive
+		// debt whose evidence is already outside the 7-day window.
+		if !vaneFreshness(state.lastObservedAt, now) {
+			state.switchAway = 0
+		}
 		state.lastObservedAt = now
 		a.ensureNodeControlLocked(name, now)
 		return state
@@ -2589,7 +2845,19 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
 		}
+		// AGE (#311 review blocker): same window as the bound-row branch above.
+		if !vaneFreshness(state.lastObservedAt, now) {
+			state.switchAway = 0
+		}
 		state.lastObservedAt = now
+	}
+	// PERSIST (#306 P2-12 review): creating a durable learning row, advancing
+	// its LastSeen or rebinding it to a.nodes must schedule a save. Otherwise a
+	// node that only ever went through this path (a cooled node, a fresh
+	// challenger) stayed out of the next snapshot until some unrelated writer
+	// bumped the revision. Callers already hold a.mu and a.learning.mu.
+	if a.learning.store != nil {
+		a.learning.markDirtyLocked(now)
 	}
 	// A late callback for an identity that has already been replaced may append
 	// durable evidence to its old record, but it must not rebind or recreate the

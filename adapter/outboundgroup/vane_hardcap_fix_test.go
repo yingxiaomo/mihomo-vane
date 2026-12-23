@@ -74,11 +74,16 @@ func TestVanePrepareReconnectSkipsLatencyCappedChallenger(t *testing.T) {
 	require.False(t, plan.capFallback)
 }
 
-// HARD-CAP-PREPARE-02: when every challenger is capped, prepare fails open and
-// still returns a challenger (and marks the plan capFallback so commit does
-// not re-reject it).
+// HARD-CAP-PREPARE-02: when every healthy candidate — the current node
+// included — is capped, prepare fails open and still returns a challenger (and
+// marks the plan capFallback so commit does not re-reject it). The current node
+// must be capped too: with an uncapped current in the pool pick's capFallback is
+// false, and prepare must agree rather than commit a hint pick would refuse
+// (#306 P2-1); that mixed case is pinned by
+// TestVanePrepareCapFallbackMatchesPickPool.
 func TestVanePrepareReconnectLatencyCapFailOpen(t *testing.T) {
 	group, clock, cur, alpha, beta, metadata := newVaneHardCapGroup(t)
+	seedVaneHardCapLatency(t, group, cur, 600, 10)
 	seedVaneHardCapLatency(t, group, alpha, 600, 10)
 	seedVaneHardCapLatency(t, group, beta, 700, 10)
 	seedVaneHardCapScores(group, clock, alpha, beta, 50_000_000, 5_000_000)

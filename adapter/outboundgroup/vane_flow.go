@@ -2633,13 +2633,69 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 	if name == "" {
 		return
 	}
+	now := a.clock.Now()
 	state := a.nodes[name]
-	if state == nil {
-		// NODE-COOL: a node that has not served traffic yet has no state row, but
-		// the switch that just left it still needs its cooling recorded.
-		state = &vaneNodeState{name: name, identity: a.nodeIdentities[name]}
-		a.nodes[name] = state
+	identity := a.nodeIdentities[name]
+	if identity == "" {
+		// The current provider set may not be known yet (or the node was
+		// removed). Reuse an existing durable identity recorded under this
+		// name if there is one, rather than minting an empty-identity row
+		// that restore would reject and no proxy could ever match.
+		identity = a.learningNodeIdentityByNameLocked(name)
 	}
+	// AGE BEFORE REFRESH (#306 P2-13 review): the path below advances
+	// lastObservedAt, and a stale debt read back after that refresh would look
+	// fresh. Discard it first so a >7-day-old strike neither lengthens this rest
+	// nor survives into the persisted row.
+	if state != nil && !vaneFreshness(state.lastObservedAt, now) {
+		state.switchAway = 0
+	}
+	if state == nil && identity != "" {
+		// A durable row can exist without a live a.nodes binding; age it before
+		// ensureNodeIdentityEpochLocked restamps its lastObservedAt.
+		if prior := a.learning.nodes[vaneLearningNodeKey(name, identity)]; prior != nil && !vaneFreshness(prior.lastObservedAt, now) {
+			prior.switchAway = 0
+		}
+	}
+	if state == nil {
+		// NODE-COOL (#306 P2-12): a node that has not served traffic yet has no
+		// state row, but the switch that just left it still needs its cooling
+		// recorded — and that verdict must live in the learning state too, or a
+		// restart forgets the debt while an a.nodes-only row split-brains against
+		// the durable cache. Take the same unified path every other writer uses:
+		// it creates the learning node (and its epoch) and binds a.nodes for the
+		// current identity.
+		if identity == "" {
+			// IDENTITY-LESS: keep the live cooldown on a memory-only row for this
+			// generation. Writing it to the learning store would create a
+			// durable orphan that cannot be restored or bound.
+			state = &vaneNodeState{name: name, lastObservedAt: now}
+			a.nodes[name] = state
+			a.ensureNodeControlLocked(name, now)
+		} else {
+			state = a.ensureNodeIdentityEpochLocked(name, identity, 0, now)
+			if state == nil {
+				return
+			}
+			if a.nodes[name] == nil {
+				// The identity is not the current one for this generation, so the
+				// unified path deliberately did not bind a.nodes. Bind it here to
+				// the same learning row so the live cooldown check sees the rest
+				// without creating a second row.
+				a.nodes[name] = state
+				a.ensureNodeControlLocked(name, now)
+			}
+		}
+	} else if state.identity == "" && identity != "" {
+		// ADOPT (#306 P2-12 review): this live row was created identity-less, but
+		// the identity is known now. Merge it into the durable learning row so its
+		// live debt is not stranded in a memory-only orphan that a restart drops.
+		state = a.adoptCooledOrphanLocked(name, identity, state, now)
+		if state == nil {
+			return
+		}
+	}
+	state.lastObservedAt = now
 	// SWITCH-SCORE: only a real switch away extends the next rest, so a
 	// chronic offender spends longer out of the pool than a node that failed
 	// once. A penalty (slow landing, slow settle) cools the node without
@@ -2651,19 +2707,92 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 		// (#304).
 		state.switchAway = vaneSaturatingAddInt(state.switchAway, 1)
 	}
-	base := until.Sub(a.clock.Now())
+	base := until.Sub(now)
 	if base > 0 && switched {
 		extra := state.switchAway / 2
 		if extra > 3 {
 			extra = 3
 		}
-		if extended := a.clock.Now().Add(base + time.Duration(extra)*base); extended.After(until) {
+		if extended := now.Add(base + time.Duration(extra)*base); extended.After(until) {
 			until = extended
 		}
 	}
 	if until.After(state.cooldown) {
 		state.cooldown = until
 	}
+	// PERSIST (#306 P2-12 review): the debt and the learning row's LastSeen
+	// changed; schedule a save so a restart sees the cooled verdict. Caller
+	// holds a.mu and a.learning.mu.
+	a.learning.markDirtyLocked(now)
+}
+
+// adoptCooledOrphanLocked merges a memory-only cooled row into the durable
+// learning row for a now-known identity (#306 P2-12 review). The live row's
+// debt and cooldown are what cooling itself earned, so they migrate; the decay
+// metric layers are re-learned from live traffic and are left to the durable
+// row. maxRate, totals and the other latency/total fields are deliberately not
+// migrated either: they are the durable row's own evidence and the orphan
+// never carried them. Callers hold a.mu and a.learning.mu.
+func (a *Vane) adoptCooledOrphanLocked(name, identity string, orphan *vaneNodeState, now time.Time) *vaneNodeState {
+	if orphan == nil {
+		return nil
+	}
+	key := vaneLearningNodeKey(name, identity)
+	durable := a.learning.nodes[key]
+	if durable == nil {
+		epoch := a.learning.nodeEpochs[key]
+		if epoch == 0 {
+			epoch = 1
+			a.learning.nodeEpochs[key] = epoch
+		}
+		durable = &vaneNodeState{name: name, identity: identity, epoch: epoch}
+		a.learning.nodes[key] = durable
+	}
+	// AGE (#311 review blocker): the durable target row may be an old row whose
+	// debt already expired by the 7-day window. Age it before merging the fresh
+	// orphan's debt, or the old strikes are resurrected and stack on top of it.
+	if !vaneFreshness(durable.lastObservedAt, now) {
+		durable.switchAway = 0
+	}
+	if orphan.switchAway > durable.switchAway {
+		durable.switchAway = orphan.switchAway
+	}
+	if orphan.cooldown.After(durable.cooldown) {
+		durable.cooldown = orphan.cooldown
+	}
+	if orphan.countersAt.After(durable.countersAt) {
+		durable.successCount, durable.failureCount, durable.countersAt = orphan.successCount, orphan.failureCount, orphan.countersAt
+	}
+	if orphan.cumulAt.After(durable.cumulAt) {
+		durable.cumulSent, durable.cumulRetrans, durable.cumulAt = orphan.cumulSent, orphan.cumulRetrans, orphan.cumulAt
+	}
+	if orphan.lastObservedAt.After(durable.lastObservedAt) {
+		durable.lastObservedAt = orphan.lastObservedAt
+	}
+	durable.name = name
+	durable.identity = identity
+	a.nodes[name] = durable
+	a.ensureNodeControlLocked(name, now)
+	return durable
+}
+
+// learningNodeIdentityByNameLocked returns the most recently observed durable
+// identity recorded under a display name, preferring the lexicographically
+// smaller identity on equal timestamps so the choice is deterministic. Callers
+// hold a.mu and a.learning.mu.
+func (a *Vane) learningNodeIdentityByNameLocked(name string) string {
+	identity := ""
+	var newest time.Time
+	for _, candidate := range a.learning.nodes {
+		if candidate == nil || candidate.name != name || candidate.identity == "" {
+			continue
+		}
+		if identity == "" || candidate.lastObservedAt.After(newest) ||
+			(candidate.lastObservedAt.Equal(newest) && candidate.identity < identity) {
+			identity, newest = candidate.identity, candidate.lastObservedAt
+		}
+	}
+	return identity
 }
 
 // penalizeSlowLanding cools down a node we just switched onto but which is
@@ -2852,6 +2981,10 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	candidates := make([]vaneChallenger, 0, len(health))
 	scoring := vaneScoringForLow(a.flow.lowThroughputBPS)
 	sawEvidenceFiltered := false
+	// CENSUS: capFallback must be pick's verdict over pick's whole pool, not
+	// over the evidence-admitted subset built below (#306 P2-1). vaneCapPoolFor
+	// shares pick's exact health/transport rule, so the two cannot disagree.
+	capPool := a.vaneCapPoolForLocked(proxies, vaneTransportTCP, now)
 	for _, item := range health {
 		proxy := item.proxy
 		if proxy.Name() == current || !item.alive {
@@ -2929,7 +3062,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		// only parked and the all-cooling fallback can still pick it — and the
 		// small-flow rescue, which ranks this same plan, cannot pick it either.
 		if guard, ok := a.targetFailures[vaneTargetFailureKey{target: stateKey, member: member}]; ok {
-			if guard.stallFrequent() {
+			if guard.stallFrequent(now) {
 				sawEvidenceFiltered = true
 				continue
 			}
@@ -2937,7 +3070,7 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 			// real traffic for this target: that traffic already cleared the
 			// bar under the measured loss. Node-level throughput and
 			// capability probes say nothing about this path's retransmits.
-			if guard.lossDegraded() && !targetFresh {
+			if guard.lossDegraded(now) && !targetFresh {
 				sawEvidenceFiltered = true
 				continue
 			}
@@ -2975,18 +3108,19 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 	// LATENCY-CAP: pick refuses a node whose RTT EMA exceeds the hard cap,
 	// but prepare never checked it — a capped challenger could be selected and
 	// committed (cool the current node, spend budget, arm a hint) only for the
-	// next pick to reject the hint. Filter capped candidates out of the pool;
-	// fail open when every candidate is capped (the same shape as pick's
-	// capFallback). capFallback rides the plan so commit does not re-reject
-	// the challenger this filter waived.
-	uncapped := candidates[:0]
-	for _, candidate := range candidates {
-		if !candidate.hardCapped {
-			uncapped = append(uncapped, candidate)
-		}
-	}
-	capFallback := len(uncapped) == 0
+	// next pick to reject the hint. Filter capped candidates out of the pool.
+	// capFallback is pick's verdict over pick's pool (census above): the old
+	// "no uncapped challenger left after evidence admission" read disagreed
+	// with pick and committed a hint pick then refused (#306 P2-1). It rides
+	// the plan so commit does not re-reject a challenger the fallback waived.
+	capFallback := capPool.fallback()
 	if !capFallback {
+		uncapped := candidates[:0]
+		for _, candidate := range candidates {
+			if !candidate.hardCapped {
+				uncapped = append(uncapped, candidate)
+			}
+		}
 		candidates = uncapped
 	}
 	if len(candidates) == 0 {

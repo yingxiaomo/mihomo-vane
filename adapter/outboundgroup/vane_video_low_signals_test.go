@@ -126,7 +126,29 @@ func TestVaneLossLowWaitsForCapacityVerdict(t *testing.T) {
 // trigger still fires.
 func TestVaneLimitedVerdictConfirmsPendingLossLows(t *testing.T) {
 	group, clock, flow := newVaneObservationRig(t, vaneSwitchLive)
-	calls := installVaneVideoCapacityChecker(t, group, 3_000_000)
+	endpoint, err := url.Parse("https://speed.example/__down?bytes=33554432")
+	require.NoError(t, err)
+	group.racing.url = endpoint
+	group.racing.budgetBytesHour = vaneDefaultRacingBudgetMBHour << 20
+	calls := &atomic.Int32{}
+	// Gate the async capacity verdict exactly like TestVaneLossLowWaitsForCapacityVerdict:
+	// the "unverified low must not count yet" assertion has to run before the
+	// paced verdict lands, or the goroutine races it (flaky under -race).
+	release := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case release <- struct{}{}:
+		default:
+		}
+	}()
+	group.racing.capacity = func(ctx context.Context, _ C.Proxy, _ *url.URL, limit int64) vaneProbeResult {
+		calls.Add(1)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return vaneProbeResult{valid: true, reason: "time-hit", bytes: limit, duration: 2 * time.Second, lowerBoundBPS: 3_000_000}
+	}
 
 	healthy := vaneThroughputObservation{BitsPerSecond: 10_000_000, TotalBytes: 8 << 20, Age: 20 * time.Second, Delivered: true}
 	require.Nil(t, flow.observe(healthy))
@@ -137,6 +159,7 @@ func TestVaneLimitedVerdictConfirmsPendingLossLows(t *testing.T) {
 	require.Nil(t, flow.observe(lossy))
 	require.Zero(t, vaneFlowLowWindows(flow), "an unverified loss low must not count yet")
 	require.Eventually(t, func() bool { return calls.Load() == 1 }, time.Second, time.Millisecond)
+	release <- struct{}{}
 	require.Eventually(t, func() bool {
 		return countVaneEvents(group, "capacity-check", "limited") == 1
 	}, time.Second, time.Millisecond)

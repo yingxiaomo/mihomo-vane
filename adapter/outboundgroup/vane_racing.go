@@ -63,6 +63,15 @@ const (
 	// nodes whose handshake was quick. The bytes still count toward the cap;
 	// only the measured window starts after the warmup.
 	vaneRacingProbeWarmup = int64(1024 * 1024)
+	// vaneRacingProbeMinEvidenceBytes is the smallest body a probe must read
+	// for the derived rate to describe a sustained transfer rather than the
+	// 100ms floor. A shorter read - a reservation truncated below a
+	// distinguishable window, a small ContentLength clamp, or a slow header
+	// followed by a body burst - spans only a floor window, so its "lower
+	// bound" is an artifact of the floor and must not become a capability or
+	// decide a race. It is the warmup plus the half-mebibyte tail that
+	// vaneProbeSteadyRate already requires before it trusts a steady window.
+	vaneRacingProbeMinEvidenceBytes = vaneRacingProbeWarmup + 512*1024
 	// STAGED-PROBE: a wider, cheap preflight pool. Dial+TLS plus a bounded
 	// Range request tells "reachable and starting fast" for a few hundred KB,
 	// so a dead or slow-handshake candidate never reaches the full probe.
@@ -261,6 +270,58 @@ type vaneRaceProbeCursor struct {
 	updatedAt time.Time
 }
 
+// vaneBudgetKind identifies which sub-quota a reservation is charged to, so
+// the ledger can refund the right counter when a reservation is abandoned.
+type vaneBudgetKind uint8
+
+const (
+	vaneBudgetKindRace vaneBudgetKind = iota
+	vaneBudgetKindCapacity
+	vaneBudgetKindReprobe
+)
+
+// vaneBudgetTicket is the ownership handle a reservation returns. Callers pass
+// it back to the matching settle (booking the bytes actually read) or to
+// abandonReservations (releasing a probe the race gave up on). A zero id marks
+// an unbacked ticket used only by unit tests of the settle math; it is released
+// against budget.reserved directly, exactly as the old scalar API did.
+type vaneBudgetTicket struct {
+	bytes int64
+	id    uint64
+}
+
+// vaneTicketBytes maps tickets to their reserved byte counts for callers that
+// only care about the amounts (tests and diagnostics).
+func vaneTicketBytes(tickets []vaneBudgetTicket) []int64 {
+	if len(tickets) == 0 {
+		return nil
+	}
+	out := make([]int64, len(tickets))
+	for index, ticket := range tickets {
+		out[index] = ticket.bytes
+	}
+	return out
+}
+
+// vaneBudgetReservation is one outstanding reservation in the ledger. at is
+// real wall-clock time (not the injectable business clock) so the reaper ages a
+// stuck reservation in the same units a real probe runs, independent of any
+// test that advances the budget-hour clock by hours while a reservation is
+// still conceptually in flight.
+type vaneBudgetReservation struct {
+	bytes int64
+	kind  vaneBudgetKind
+	at    time.Time
+}
+
+// vaneRacingReservationMaxAge bounds how long a reservation may stay open. A
+// probe or preflight is always settled or abandoned within one race round, so
+// anything older is an orphan whose goroutine died without settling. It is real
+// wall-clock age: a genuine in-flight reservation - even one whose race spans a
+// budget-hour rollover - is only seconds old, so the reaper never touches it,
+// while a leaked reservation ages out and stops pinning the pool.
+const vaneRacingReservationMaxAge = vaneRacingRoundTimeout + 2*vaneRacingProbeTimeout
+
 type vaneRacingRuntime struct {
 	mu     sync.Mutex
 	ctx    context.Context
@@ -284,13 +345,41 @@ type vaneRacingRuntime struct {
 	budget          vaneRacingBudget
 	budgetResets    int64
 	closed          bool
+	// reservations is the budget ledger: every live reservation by ticket id.
+	// It powers once-release (abandon deletes the entry, so a late settle can
+	// only book used bytes, never deduct reserved a second time) and the
+	// wall-clock reaper for orphaned reservations.
+	reservations   map[uint64]vaneBudgetReservation
+	reservationSeq uint64
+	// livenessPending dedups in-flight async handshakes: a slow handshake for a
+	// key is not started again by the next tick's workers while it runs. Each
+	// mark carries a token proving which handshake owns it, so a handshake
+	// whose mark expired and was replaced cannot record its late verdict or
+	// delete the new owner's mark. An entry older than vaneLivenessPendingTTL
+	// belongs to a handshake that never returned, so it is treated as absent
+	// and replaced instead of starving the key forever.
+	livenessPending    map[vaneLivenessKey]vaneLivenessClaim
+	livenessPendingSeq uint64
 	// Background re-probe scheduler state. Guarded by mu; the batch itself
 	// runs outside the lock and reports completion through reprobeDone.
-	reprobeNextAt      time.Time
-	reprobeRunning     bool
-	reprobeDone        chan struct{}
-	reprobeLastAttempt map[vaneMemberLease]time.Time
-	reprobeInFlight    map[vaneMemberLease]struct{}
+	reprobeNextAt       time.Time
+	reprobeRunning      bool
+	reprobeDone         chan struct{}
+	reprobeBatchTimeout time.Duration
+	reprobeLastAttempt  map[vaneMemberLease]time.Time
+	// reprobeInFlight maps a member to the attempt token of the batch that owns
+	// it. A batch that times out clears its own tokens; a late probe compares
+	// its token and must neither delete a newer batch's mark nor overwrite its
+	// capability evidence.
+	reprobeInFlight   map[vaneMemberLease]uint64
+	reprobeAttemptSeq uint64
+	// capacityProbeTimeout / capacityAbandonGrace bound one capacity check. The
+	// probe runs in its own goroutine; the collector stops waiting after
+	// timeout+grace, abandons the reservation and lets the deferred collector
+	// clear f.verifying, so a probe that ignores cancellation cannot pin the
+	// flow's verification flag forever. Overridable in tests.
+	capacityProbeTimeout time.Duration
+	capacityAbandonGrace time.Duration
 }
 
 func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
@@ -322,16 +411,21 @@ func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 func newVaneRacingRuntime() vaneRacingRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	return vaneRacingRuntime{
-		ctx:                ctx,
-		cancel:             cancel,
-		inFlightTargets:    make(map[vaneTargetKey]uint64),
-		activeTasks:        make(map[uint64]context.CancelFunc),
-		capabilities:       make(map[vaneMemberLease]vaneCapabilityRecord),
-		noWinnerUntil:      make(map[vaneTargetKey]time.Time),
-		probeCursors:       make(map[vaneTargetKey]vaneRaceProbeCursor),
-		liveness:           make(map[vaneLivenessKey]vaneLivenessState),
-		reprobeLastAttempt: make(map[vaneMemberLease]time.Time),
-		reprobeInFlight:    make(map[vaneMemberLease]struct{}),
+		ctx:                  ctx,
+		cancel:               cancel,
+		inFlightTargets:      make(map[vaneTargetKey]uint64),
+		activeTasks:          make(map[uint64]context.CancelFunc),
+		capabilities:         make(map[vaneMemberLease]vaneCapabilityRecord),
+		noWinnerUntil:        make(map[vaneTargetKey]time.Time),
+		probeCursors:         make(map[vaneTargetKey]vaneRaceProbeCursor),
+		liveness:             make(map[vaneLivenessKey]vaneLivenessState),
+		reservations:         make(map[uint64]vaneBudgetReservation),
+		livenessPending:      make(map[vaneLivenessKey]vaneLivenessClaim),
+		reprobeLastAttempt:   make(map[vaneMemberLease]time.Time),
+		reprobeInFlight:      make(map[vaneMemberLease]uint64),
+		reprobeBatchTimeout:  vaneReprobeBatchTimeout,
+		capacityProbeTimeout: vaneRacingProbeTimeout,
+		capacityAbandonGrace: vaneCapacityAbandonGrace,
 	}
 }
 
@@ -547,34 +641,34 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		return
 	}
 
-	limits := a.reserveRaceBudget(len(probeCandidates), a.clock.Now())
-	if len(limits) == 0 {
+	tickets := a.reserveRaceBudget(len(probeCandidates), a.clock.Now())
+	if len(tickets) == 0 {
 		a.diagnostics.record(vaneDiagnosticRecord{kind: "race-budget-denied", handoffID: taskID, target: request.target, bucket: request.targetKey.targetScope, port: request.port, from: request.current.name})
 		a.recordRaceNoWinner(request, "budget-denied", taskID)
 		return
 	}
-	probeCandidates = probeCandidates[:len(limits)]
+	probeCandidates = probeCandidates[:len(tickets)]
 	lastProbed = probeCandidates[len(probeCandidates)-1].member
 
 	type outcome struct {
 		candidate vaneRaceCandidate
 		result    vaneProbeResult
-		limit     int64
+		ticket    vaneBudgetTicket
 	}
 	outcomes := make(chan outcome, len(probeCandidates))
 	probeCtx, probeCancel := context.WithCancel(ctx)
 	defer probeCancel()
 	for index, candidate := range probeCandidates {
-		limit := limits[index]
-		go func(candidate vaneRaceCandidate, limit int64) {
+		ticket := tickets[index]
+		go func(candidate vaneRaceCandidate, ticket vaneBudgetTicket) {
 			probe := a.racing.probe
 			if probe == nil {
 				probe = probeVaneCapability
 			}
-			result := probe(probeCtx, candidate.proxy, a.racing.url, limit)
-			a.settleRaceBudget(limit, result.bytes)
-			outcomes <- outcome{candidate: candidate, result: result, limit: limit}
-		}(candidate, limit)
+			result := probe(probeCtx, candidate.proxy, a.racing.url, ticket.bytes)
+			a.settleRaceBudget(ticket, result.bytes)
+			outcomes <- outcome{candidate: candidate, result: result, ticket: ticket}
+		}(candidate, ticket)
 	}
 
 	remaining := len(probeCandidates)
@@ -644,6 +738,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		select {
 		case <-ctx.Done():
 			a.diagnostics.record(vaneDiagnosticRecord{kind: "race-canceled", reason: "group-canceled", handoffID: taskID, target: request.target, bucket: request.targetKey.targetScope, port: request.port, from: request.current.name})
+			a.abandonReservations(tickets)
 			return
 		case <-compareC:
 			// The window closed; a peer landing on this very tick still counts.
@@ -682,6 +777,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 			var drained outcome
 			select {
 			case <-ctx.Done():
+				a.abandonReservations(tickets)
 				return
 			case drained = <-outcomes:
 			}
@@ -779,6 +875,10 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		a.mu.Unlock()
 		return nil, "stale-generation"
 	}
+	// CENSUS: the race's cap fail-open must match pick's pool, not the probe
+	// challenger subset filtered below (#306 P2-1). A capped winner is only
+	// legitimate when every healthy candidate (current included) is capped.
+	capPool := a.vaneCapPoolForLocked(proxies, vaneTransportTCP, now)
 	for _, item := range healthy {
 		proxy := item.proxy
 		identity := vaneProxyPersistentIdentity(proxy)
@@ -826,13 +926,13 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		// (TARGET-GUARDS); a frequent staller it skips lands here, parked.
 		// Same lock (a.mu) and same read style as targetMemberBlockedLocked.
 		if state, ok := a.targetFailures[vaneTargetFailureKey{target: request.targetKey, member: member}]; ok {
-			if state.lossDegraded() {
+			if state.lossDegraded(now) {
 				continue
 			}
 			// A frequent staller is not excluded: it is parked on its own
 			// cooldown so an idle challenger wins the slot, while the
 			// earliest-expiry fallback still recovers it when everyone cools.
-			if state.stallFrequent() {
+			if state.stallFrequent(now) {
 				if until := now.Add(vaneStallCooldown); until.After(blockUntil) {
 					blockUntil = until
 				}
@@ -932,16 +1032,22 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 	// pick would never choose — usually wasted at the claim guard, sometimes
 	// landing the flow on the capped node. Filter capped challengers out of
 	// the final pool, which covers both the probe and capability-cache
-	// winner paths. Fail open when every available challenger is capped,
-	// matching pick's capFallback.
-	uncapped := candidates[:0]
-	for _, candidate := range candidates {
-		if !candidate.hardCapped {
-			uncapped = append(uncapped, candidate)
+	// winner paths. capFallback must match pick's pool: if any healthy
+	// candidate (current included) is uncapped, pick would never choose a
+	// capped winner, so drop the capped ones here and refuse to race rather
+	// than commit a hint pick would reject (#306 P2-1). When capPool.fallback()
+	// is true every candidate is capped, so the fail-open pool stands.
+	if !capPool.fallback() {
+		uncapped := candidates[:0]
+		for _, candidate := range candidates {
+			if !candidate.hardCapped {
+				uncapped = append(uncapped, candidate)
+			}
 		}
-	}
-	if len(uncapped) > 0 {
 		candidates = uncapped
+		if len(candidates) == 0 {
+			return nil, "challengers-capped"
+		}
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return orderRaceCandidatesLess(candidates[i], candidates[j])
@@ -1114,7 +1220,7 @@ func (a *Vane) validateRaceWinner(request vaneRaceRequest, member vaneMemberLeas
 	return a.memberLeaseCurrentLocked(request.current) && a.memberLeaseCurrentLocked(member)
 }
 
-func (a *Vane) reserveRaceBudget(count int, now time.Time) []int64 {
+func (a *Vane) reserveRaceBudget(count int, now time.Time) []vaneBudgetTicket {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
 	return a.reserveRaceBudgetBytesLocked(count, vaneProbeLimitFor(a.racing.url), now)
@@ -1122,7 +1228,7 @@ func (a *Vane) reserveRaceBudget(count int, now time.Time) []int64 {
 
 // reserveRaceBudgetBytes reserves count reservations of per bytes each. The
 // preflight stage uses a much smaller reservation than a full probe.
-func (a *Vane) reserveRaceBudgetBytes(count int, per int64, now time.Time) []int64 {
+func (a *Vane) reserveRaceBudgetBytes(count int, per int64, now time.Time) []vaneBudgetTicket {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
 	return a.reserveRaceBudgetBytesLocked(count, per, now)
@@ -1159,9 +1265,66 @@ func (a *Vane) rolloverRaceBudgetLocked(now time.Time) {
 		budget.reprobeUsed = 0
 		a.racingRuntime.budgetResets++
 	}
+	// A reservation whose goroutine died without settling would otherwise pin
+	// its bytes forever (across every rollover, since reserved carries over on
+	// purpose). Reap only wall-clock-stale orphans; a genuine in-flight
+	// reservation is seconds old and survives the budget-hour rollover intact.
+	a.reapStaleReservationsLocked()
 }
 
-func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time) []int64 {
+// subFloorZero subtracts without underflowing the counter below zero.
+func subFloorZero(value, subtract int64) int64 {
+	if value >= subtract {
+		return value - subtract
+	}
+	return 0
+}
+
+// reapStaleReservationsLocked releases reservations older than
+// vaneRacingReservationMaxAge. Caller holds racingRuntime.mu.
+func (a *Vane) reapStaleReservationsLocked() {
+	if len(a.racingRuntime.reservations) == 0 {
+		return
+	}
+	now := time.Now()
+	for id, reservation := range a.racingRuntime.reservations {
+		if reservation.at.IsZero() || now.Sub(reservation.at) <= vaneRacingReservationMaxAge {
+			continue
+		}
+		a.releaseReservationLocked(reservation)
+		delete(a.racingRuntime.reservations, id)
+	}
+}
+
+// releaseReservationLocked refunds a reservation's bytes to the pool and its
+// sub-quota WITHOUT booking used bytes: it is the abandon/reap path, where the
+// measurement never happened (or its result was discarded), as opposed to a
+// settle that books what the probe actually read.
+func (a *Vane) releaseReservationLocked(reservation vaneBudgetReservation) {
+	budget := &a.racingRuntime.budget
+	budget.reserved = subFloorZero(budget.reserved, reservation.bytes)
+	switch reservation.kind {
+	case vaneBudgetKindCapacity:
+		budget.capacityReserved = subFloorZero(budget.capacityReserved, reservation.bytes)
+	case vaneBudgetKindReprobe:
+		budget.reprobeReserved = subFloorZero(budget.reprobeReserved, reservation.bytes)
+	}
+}
+
+// recordReservationLocked mints a ticket and records its ledger entry. Callers
+// still adjust the reserved counters themselves so the reserve loops keep
+// reading the same way they always did.
+func (a *Vane) recordReservationLocked(bytes int64, kind vaneBudgetKind) vaneBudgetTicket {
+	a.racingRuntime.reservationSeq++
+	id := a.racingRuntime.reservationSeq
+	if a.racingRuntime.reservations == nil {
+		a.racingRuntime.reservations = make(map[uint64]vaneBudgetReservation)
+	}
+	a.racingRuntime.reservations[id] = vaneBudgetReservation{bytes: bytes, kind: kind, at: time.Now()}
+	return vaneBudgetTicket{bytes: bytes, id: id}
+}
+
+func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time) []vaneBudgetTicket {
 	if count <= 0 || per <= 0 {
 		return nil
 	}
@@ -1172,13 +1335,13 @@ func (a *Vane) reserveRaceBudgetBytesLocked(count int, per int64, now time.Time)
 	if per < minimum {
 		minimum = per // A small endpoint needs only its advertised size.
 	}
-	limits := make([]int64, 0, count)
+	limits := make([]vaneBudgetTicket, 0, count)
 	for len(limits) < count && available >= minimum {
 		limit := per
 		if available < limit {
 			limit = available
 		}
-		limits = append(limits, limit)
+		limits = append(limits, a.recordReservationLocked(limit, vaneBudgetKindRace))
 		budget.reserved += limit
 		available -= limit
 	}
@@ -1217,23 +1380,23 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 	if a.racing.url != nil {
 		rangeBytes = vanePreflightRangeFor(a.racing.url)
 	}
-	limits := a.reserveRaceBudgetBytes(len(pool), rangeBytes, a.clock.Now())
-	if len(limits) == 0 {
+	tickets := a.reserveRaceBudgetBytes(len(pool), rangeBytes, a.clock.Now())
+	if len(tickets) == 0 {
 		return candidates, vaneMemberLease{}
 	}
-	pool = pool[:len(limits)]
+	pool = pool[:len(tickets)]
 	type outcome struct {
 		index int
 		ok    bool
 	}
 	outcomes := make(chan outcome, len(pool))
 	for index, candidate := range pool {
-		limit := limits[index]
-		go func(index int, c vaneRaceCandidate, limit int64) {
-			result := preflight(ctx, c.proxy, a.racing.url, limit)
-			a.settleRaceBudget(limit, result.bytes)
+		ticket := tickets[index]
+		go func(index int, c vaneRaceCandidate, ticket vaneBudgetTicket) {
+			result := preflight(ctx, c.proxy, a.racing.url, ticket.bytes)
+			a.settleRaceBudget(ticket, result.bytes)
 			outcomes <- outcome{index: index, ok: result.ok}
-		}(index, candidate, limit)
+		}(index, candidate, ticket)
 	}
 	// BEST-FIRST-ORDER: the outcomes arrive in completion order, but the
 	// caller picks the first two PASSING candidates for the full-speed
@@ -1254,6 +1417,7 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 	for range pool {
 		select {
 		case <-ctx.Done():
+			a.abandonReservations(tickets)
 			return nil, vaneMemberLease{}
 		case out := <-outcomes:
 			if out.ok {
@@ -1268,6 +1432,7 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 	// once more after the collection so abandonment does not depend on which
 	// case won; the result matches the ctx.Done() branch above.
 	if ctx.Err() != nil {
+		a.abandonReservations(tickets)
 		return nil, vaneMemberLease{}
 	}
 	passed := make([]vaneRaceCandidate, 0, len(pool))
@@ -1279,47 +1444,29 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 	return passed, pool[len(pool)-1].member
 }
 
-func (a *Vane) settleRaceBudget(reserved, actual int64) {
-	if actual < 0 {
-		actual = 0
-	}
-	if actual > reserved {
-		actual = reserved
-	}
-	a.racingRuntime.mu.Lock()
-	a.rolloverRaceBudgetLocked(a.clock.Now())
-	if a.racingRuntime.budget.reserved >= reserved {
-		a.racingRuntime.budget.reserved -= reserved
-	} else {
-		a.racingRuntime.budget.reserved = 0
-	}
-	a.racingRuntime.budget.used += actual
-	a.racingRuntime.mu.Unlock()
-}
-
 // reserveCapacityBudgetBytes draws from a bounded slice of the same hourly
 // pool (vaneRacingCapacityBudgetDivisor), so repeated low-throughput capacity
 // probes cannot exhaust the budget the reconnect race needs. Bytes it spends
 // still count against the shared used total; only the sub-quota is new.
-func (a *Vane) reserveCapacityBudgetBytes(count int, per int64, now time.Time) []int64 {
+func (a *Vane) reserveCapacityBudgetBytes(count int, per int64, now time.Time) []vaneBudgetTicket {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
 	budget := &a.racingRuntime.budget
-	return a.reserveAuxiliaryBudgetBytesLocked(count, per, now, vaneRacingCapacityBudgetDivisor, &budget.capacityUsed, &budget.capacityReserved)
+	return a.reserveAuxiliaryBudgetBytesLocked(count, per, now, vaneRacingCapacityBudgetDivisor, vaneBudgetKindCapacity, &budget.capacityUsed, &budget.capacityReserved)
 }
 
 // reserveReprobeBudgetBytes is the background re-probe twin of the capacity
 // reservation: missing-node evidence is useful, but it is auxiliary work and
 // gets the same bounded slice so a real reconnect race keeps the rest of the
 // hourly pool.
-func (a *Vane) reserveReprobeBudgetBytes(count int, per int64, now time.Time) []int64 {
+func (a *Vane) reserveReprobeBudgetBytes(count int, per int64, now time.Time) []vaneBudgetTicket {
 	a.racingRuntime.mu.Lock()
 	defer a.racingRuntime.mu.Unlock()
 	budget := &a.racingRuntime.budget
-	return a.reserveAuxiliaryBudgetBytesLocked(count, per, now, vaneReprobeBudgetDivisor, &budget.reprobeUsed, &budget.reprobeReserved)
+	return a.reserveAuxiliaryBudgetBytesLocked(count, per, now, vaneReprobeBudgetDivisor, vaneBudgetKindReprobe, &budget.reprobeUsed, &budget.reprobeReserved)
 }
 
-func (a *Vane) reserveAuxiliaryBudgetBytesLocked(count int, per int64, now time.Time, divisor int64, used, reserved *int64) []int64 {
+func (a *Vane) reserveAuxiliaryBudgetBytesLocked(count int, per int64, now time.Time, divisor int64, kind vaneBudgetKind, used, reserved *int64) []vaneBudgetTicket {
 	if count <= 0 || per <= 0 || divisor <= 0 {
 		return nil
 	}
@@ -1346,9 +1493,9 @@ func (a *Vane) reserveAuxiliaryBudgetBytesLocked(count int, per int64, now time.
 	// whole per-probe window or nothing. per is already clamped to the
 	// endpoint's advertised size (<= 2MiB), so a genuinely small endpoint
 	// still gets its full window.
-	limits := make([]int64, 0, count)
+	limits := make([]vaneBudgetTicket, 0, count)
 	for len(limits) < count && available >= per {
-		limits = append(limits, per)
+		limits = append(limits, a.recordReservationLocked(per, kind))
 		budget.reserved += per
 		*reserved += per
 		available -= per
@@ -1356,44 +1503,147 @@ func (a *Vane) reserveAuxiliaryBudgetBytesLocked(count int, per int64, now time.
 	return limits
 }
 
-func (a *Vane) settleCapacityBudget(reserved, actual int64) {
-	a.racingRuntime.mu.Lock()
-	defer a.racingRuntime.mu.Unlock()
-	budget := &a.racingRuntime.budget
-	a.settleAuxiliaryBudgetLocked(reserved, actual, &budget.capacityUsed, &budget.capacityReserved)
+func (a *Vane) settleCapacityBudget(ticket vaneBudgetTicket, actual int64) {
+	a.settleBudgetLocked(ticket, actual, vaneBudgetKindCapacity)
 }
 
-func (a *Vane) settleReprobeBudget(reserved, actual int64) {
-	a.racingRuntime.mu.Lock()
-	defer a.racingRuntime.mu.Unlock()
-	budget := &a.racingRuntime.budget
-	a.settleAuxiliaryBudgetLocked(reserved, actual, &budget.reprobeUsed, &budget.reprobeReserved)
+func (a *Vane) settleReprobeBudget(ticket vaneBudgetTicket, actual int64) {
+	a.settleBudgetLocked(ticket, actual, vaneBudgetKindReprobe)
 }
 
-func (a *Vane) settleAuxiliaryBudgetLocked(reserved, actual int64, used, auxiliaryReserved *int64) {
-	if reserved <= 0 {
+func (a *Vane) settleRaceBudget(ticket vaneBudgetTicket, actual int64) {
+	a.settleBudgetLocked(ticket, actual, vaneBudgetKindRace)
+}
+
+// abandonReservations releases every still-open reservation in tickets without
+// booking any used bytes. It is safe to pass the whole set a reserve call
+// returned: settled tickets are already gone from the ledger, so only the ones
+// an abandoned probe still holds are refunded. This is what makes a
+// ctx.Done/deadline exit reclaim the budget immediately instead of waiting for
+// each stuck goroutine to return - and because the entry is deleted here, a
+// probe that finishes later books its used bytes without a second reserved
+// deduction.
+func (a *Vane) abandonReservations(tickets []vaneBudgetTicket) {
+	if len(tickets) == 0 {
 		return
 	}
+	a.racingRuntime.mu.Lock()
+	defer a.racingRuntime.mu.Unlock()
+	for _, ticket := range tickets {
+		if ticket.id == 0 {
+			continue
+		}
+		if reservation, ok := a.racingRuntime.reservations[ticket.id]; ok {
+			a.releaseReservationLocked(reservation)
+			delete(a.racingRuntime.reservations, ticket.id)
+		}
+	}
+}
+
+// settleBudgetLocked books one finished probe. It releases the reservation's
+// reserved bytes and charges the bytes actually read to used (and the matching
+// sub-quota). A zero-id ticket (tests) releases against budget.reserved
+// directly. A ticket whose ledger entry is gone (already abandoned or reaped)
+// must NOT deduct reserved again - that would steal from other live
+// reservations - but the bytes really were transferred, so used still grows.
+//
+// HARD-CAP: that late charge must not breach the hourly pool. After abandon or
+// reap the freed bytes can already be reserved again by another probe, so
+// booking the old probe's full actual on top of them would let used exceed
+// budgetBytesHour (and the sub-quota slice). The charge is therefore clamped
+// to the headroom left after the release: budgetBytesHour - used - reserved,
+// and the matching sub-quota headroom. For a live reservation the headroom is
+// always at least its own reservation, so this is a no-op on the normal path;
+// for an abandoned ticket it means a late probe can only spend what nobody
+// else holds, and the invariant used+reserved <= limit holds on every path.
+func (a *Vane) settleBudgetLocked(ticket vaneBudgetTicket, actual int64, kind vaneBudgetKind) {
+	reserved := ticket.bytes
 	if actual < 0 {
 		actual = 0
 	}
 	if actual > reserved {
 		actual = reserved
 	}
-	a.rolloverRaceBudgetLocked(a.clock.Now())
+	a.racingRuntime.mu.Lock()
 	budget := &a.racingRuntime.budget
-	if *auxiliaryReserved >= reserved {
-		*auxiliaryReserved -= reserved
-	} else {
-		*auxiliaryReserved = 0
+	a.rolloverRaceBudgetLocked(a.clock.Now())
+	if ticket.id == 0 {
+		budget.reserved = subFloorZero(budget.reserved, reserved)
+		switch kind {
+		case vaneBudgetKindCapacity:
+			budget.capacityReserved = subFloorZero(budget.capacityReserved, reserved)
+		case vaneBudgetKindReprobe:
+			budget.reprobeReserved = subFloorZero(budget.reprobeReserved, reserved)
+		}
+	} else if reservation, ok := a.racingRuntime.reservations[ticket.id]; ok {
+		budget.reserved = subFloorZero(budget.reserved, reservation.bytes)
+		switch reservation.kind {
+		case vaneBudgetKindCapacity:
+			budget.capacityReserved = subFloorZero(budget.capacityReserved, reservation.bytes)
+		case vaneBudgetKindReprobe:
+			budget.reprobeReserved = subFloorZero(budget.reprobeReserved, reservation.bytes)
+		}
+		delete(a.racingRuntime.reservations, ticket.id)
 	}
-	if budget.reserved >= reserved {
-		budget.reserved -= reserved
-	} else {
-		budget.reserved = 0
-	}
+	actual = a.clampSettlementToHeadroomLocked(actual, kind, reserved)
 	budget.used += actual
-	*used += actual
+	switch kind {
+	case vaneBudgetKindCapacity:
+		budget.capacityUsed += actual
+	case vaneBudgetKindReprobe:
+		budget.reprobeUsed += actual
+	}
+	a.racingRuntime.mu.Unlock()
+}
+
+// clampSettlementToHeadroomLocked bounds one settlement charge by the bytes
+// still unreserved in the hourly pool and, for auxiliary probes, in their
+// sub-quota slice. Caller holds racingRuntime.mu.
+func (a *Vane) clampSettlementToHeadroomLocked(actual int64, kind vaneBudgetKind, reserved int64) int64 {
+	if actual <= 0 {
+		return 0
+	}
+	limit := a.racing.budgetBytesHour
+	if limit <= 0 {
+		return actual
+	}
+	budget := &a.racingRuntime.budget
+	headroom := limit - budget.used - budget.reserved
+	switch kind {
+	case vaneBudgetKindCapacity:
+		if auxiliary := auxiliaryHeadroomLocked(limit, vaneRacingCapacityBudgetDivisor, reserved, budget.capacityUsed, budget.capacityReserved); auxiliary < headroom {
+			headroom = auxiliary
+		}
+	case vaneBudgetKindReprobe:
+		if auxiliary := auxiliaryHeadroomLocked(limit, vaneReprobeBudgetDivisor, reserved, budget.reprobeUsed, budget.reprobeReserved); auxiliary < headroom {
+			headroom = auxiliary
+		}
+	}
+	if headroom < 0 {
+		headroom = 0
+	}
+	if actual > headroom {
+		actual = headroom
+	}
+	return actual
+}
+
+// auxiliaryHeadroomLocked mirrors reserveAuxiliaryBudgetBytesLocked's slice
+// sizing (including its tiny-pool floor of one full probe window) and returns
+// how many bytes remain unreserved in that slice. Caller holds racingRuntime.mu.
+func auxiliaryHeadroomLocked(limit, divisor, reserved, used, outstanding int64) int64 {
+	if divisor <= 0 {
+		return 0
+	}
+	quota := limit / divisor
+	if quota < reserved {
+		quota = reserved
+	}
+	headroom := quota - used - outstanding
+	if headroom < 0 {
+		return 0
+	}
+	return headroom
 }
 
 func (a *Vane) pruneCapabilitiesLocked(now time.Time) {
@@ -1507,6 +1757,31 @@ func vaneProbeSteadyRate(total, warmupTotal int64, elapsed, warmupElapsed time.D
 	}
 	duration := vaneProbeBoundDuration(window)
 	return 8 * float64(total-warmupTotal) / duration.Seconds(), duration
+}
+
+// vaneProbeEvidenceInsufficient reports whether a 2s time-hit window is too
+// small to be a distinguishable throughput window while also having taken less
+// than the measurement floor's worth of time. On the time-hit branch the read
+// necessarily ran the full probe window, so in practice elapsed already exceeds
+// vaneRacingProbeMinDuration and this returns false: a small body there is a
+// slow node and its rate is a conservative lower bound (the formula divides by
+// the whole read), which is safe evidence. The elapsed guard only catches a
+// degenerate early window.
+func vaneProbeEvidenceInsufficient(total int64, elapsed time.Duration) bool {
+	return total < vaneRacingProbeMinEvidenceBytes && elapsed < vaneRacingProbeMinDuration
+}
+
+// vaneProbeCapEvidenceInsufficient reports whether a cap-hit or read-timeout
+// measurement read too few bytes to describe a sustained transfer. Those two
+// branches do NOT get the elapsed exemption above: they end on the byte limit
+// (or a connection deadline) rather than on the 2s window, so a truncated
+// reservation, a small ContentLength clamp, or a slow-header-then-body-burst
+// can finish well past vaneRacingProbeMinDuration while still producing a
+// 100ms-floor rate far above what the node sustains (512KiB over 189ms reads as
+// ~22Mbps). Any body below vaneRacingProbeMinEvidenceBytes is therefore
+// insufficient here — no capability, no instant win, no rate.
+func vaneProbeCapEvidenceInsufficient(total int64) bool {
+	return total < vaneRacingProbeMinEvidenceBytes
 }
 
 func preflightVaneCandidate(ctx context.Context, proxy C.Proxy, endpoint *url.URL, byteLimit int64) vanePreflightResult {
@@ -1894,7 +2169,11 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 			if warmupTotal > 0 {
 				warmupElapsed = warmupAt.Sub(started)
 			}
-			rate, duration := vaneProbeSteadyRate(total, warmupTotal, time.Since(started), warmupElapsed)
+			elapsed := time.Since(started)
+			if vaneProbeEvidenceInsufficient(total, elapsed) {
+				return vaneProbeResult{reason: "insufficient-window", bytes: total, duration: elapsed}
+			}
+			rate, duration := vaneProbeSteadyRate(total, warmupTotal, elapsed, warmupElapsed)
 			return vaneProbeResult{
 				valid: true, reason: "time-hit", bytes: total, duration: duration,
 				lowerBoundBPS: rate,
@@ -1912,7 +2191,11 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 			}
 		}
 		if total >= byteLimit {
-			rate, duration := vaneProbeSteadyRate(total, warmupTotal, time.Since(started), warmupAt.Sub(started))
+			elapsed := time.Since(started)
+			if vaneProbeCapEvidenceInsufficient(total) {
+				return vaneProbeResult{reason: "insufficient-window", bytes: total, duration: elapsed}
+			}
+			rate, duration := vaneProbeSteadyRate(total, warmupTotal, elapsed, warmupAt.Sub(started))
 			return vaneProbeResult{
 				valid: true, reason: "cap-hit", bytes: total, duration: duration,
 				lowerBoundBPS: rate, capHit: true,
@@ -1939,6 +2222,9 @@ func probeVaneCapabilityWithTLSConfig(ctx context.Context, proxy C.Proxy, endpoi
 				// header consumed most of the budget the read loop can end almost
 				// immediately, and a tiny duration would inflate the bound.
 				if total > 0 {
+					if vaneProbeCapEvidenceInsufficient(total) {
+						return vaneProbeResult{reason: "insufficient-window", bytes: total, duration: duration}
+					}
 					rate, bound := vaneProbeSteadyRate(total, warmupTotal, duration, warmupAt.Sub(started))
 					return vaneProbeResult{
 						valid: true, reason: "read-timeout", bytes: total, duration: bound,
