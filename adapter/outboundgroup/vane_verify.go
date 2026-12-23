@@ -243,7 +243,6 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	a.racingRuntime.livenessPendingSeq++
 	token := a.racingRuntime.livenessPendingSeq
 	a.racingRuntime.livenessPending[cacheKey] = vaneLivenessClaim{token: token, claimedAt: now}
-	a.sweepLivenessPendingLocked(now)
 	a.racingRuntime.mu.Unlock()
 	if !a.claimLivenessSlot() {
 		// No slot this tick: undo the claim so the next tick can retry at once.
@@ -256,6 +255,14 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 		a.racingRuntime.mu.Unlock()
 		return false, false
 	}
+	// SWEEP-AFTER-SLOT: only a claim that actually won a tick slot may bound
+	// the table. A temporary claim that loses the slot is rolled back above and
+	// must never evict another handshake's fresh mark. The sweep protects this
+	// claim's token so a tie on claimedAt cannot drop the handshake it is about
+	// to start.
+	a.racingRuntime.mu.Lock()
+	a.sweepLivenessPendingLocked(now, token)
+	a.racingRuntime.mu.Unlock()
 	proxy := a.proxyForNode(f.candidate, f.identity)
 	// ASYNC-HANDSHAKE: run the handshake in the background so a peer that never
 	// answers cannot hold the watchdog worker (and therefore the whole tick)
@@ -267,19 +274,23 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 		hctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 		defer cancel()
 		alive := proxy != nil && a.racing.liveness(hctx, proxy, f.target, f.port)
+		// OWNERSHIP + VERDICT: one critical section. A handshake that still
+		// holds the pending mark clears it and writes its verdict without
+		// dropping racingRuntime.mu, so no new claim can slip in between the
+		// delete and the write and have its verdict overwritten by this one.
+		// A mark replaced after vaneLivenessPendingTTL belongs to a newer
+		// handshake: this late return must neither overwrite its verdict nor
+		// delete its mark.
 		a.racingRuntime.mu.Lock()
 		owned := false
 		if claim, ok := a.racingRuntime.livenessPending[cacheKey]; ok && claim.token == token {
 			delete(a.racingRuntime.livenessPending, cacheKey)
 			owned = true
+			a.recordLivenessLocked(f.candidate, f.identity, f.target, f.port, alive, a.clock.Now())
 		}
 		a.racingRuntime.mu.Unlock()
-		// OWNERSHIP: only the handshake that still holds the pending mark may
-		// record its verdict. A mark replaced after vaneLivenessPendingTTL
-		// belongs to a newer handshake: this late return must not overwrite
-		// its verdict nor delete its mark.
 		if owned {
-			a.recordLiveness(f.candidate, f.identity, f.target, f.port, alive)
+			a.recordLivenessDiagnostic(f.candidate, alive)
 		}
 		done <- alive
 	}()
@@ -296,12 +307,18 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 // sweepLivenessPendingLocked bounds the pending-handshake table. Expired
 // marks can no longer block a retry and are dropped first; if the table is
 // still over the limit the oldest claims are evicted (ties break on the key),
-// mirroring the verdict table's bound. The caller holds racingRuntime.mu.
-func (a *Vane) sweepLivenessPendingLocked(now time.Time) {
+// mirroring the verdict table's bound. The claim identified by protectToken
+// (0 when there is none) is never dropped: the handshake that triggered the
+// sweep is about to start and must keep its ownership proof. The caller holds
+// racingRuntime.mu.
+func (a *Vane) sweepLivenessPendingLocked(now time.Time, protectToken uint64) {
 	if len(a.racingRuntime.livenessPending) <= vaneLivenessPendingLimit {
 		return
 	}
 	for key, claim := range a.racingRuntime.livenessPending {
+		if claim.token == protectToken {
+			continue
+		}
 		if now.Sub(claim.claimedAt) >= vaneLivenessPendingTTL {
 			delete(a.racingRuntime.livenessPending, key)
 		}
@@ -311,22 +328,29 @@ func (a *Vane) sweepLivenessPendingLocked(now time.Time) {
 		var oldestAt time.Time
 		first := true
 		for key, claim := range a.racingRuntime.livenessPending {
+			if claim.token == protectToken {
+				continue
+			}
 			if first || claim.claimedAt.Before(oldestAt) ||
 				(claim.claimedAt.Equal(oldestAt) && vaneLivenessKeyLess(key, oldestKey)) {
 				oldestKey, oldestAt, first = key, claim.claimedAt, false
 			}
 		}
+		if first {
+			break
+		}
 		delete(a.racingRuntime.livenessPending, oldestKey)
 	}
 }
 
-// recordLiveness stores one verdict for the (node, identity, target) it was
-// measured on. The target is carried explicitly rather than read back from a
-// flow so a caller can never store a verdict under a target it did not check.
-func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive bool) {
-	now := a.clock.Now()
+// recordLivenessLocked stores one verdict for the (node, identity, target) it
+// was measured on while the caller holds racingRuntime.mu. It is the half of
+// recordLiveness that can share a critical section with a handshake's
+// ownership check; now is passed in so the verdict's timestamp is taken under
+// the same lock as the write. The caller records the diagnostic after
+// releasing the lock.
+func (a *Vane) recordLivenessLocked(name, identity, target string, port uint16, alive bool, now time.Time) {
 	key := vaneLivenessKey{name: name, identity: identity, target: target, port: port}
-	a.racingRuntime.mu.Lock()
 	state := a.racingRuntime.liveness[key]
 	if alive {
 		state.successes++
@@ -371,12 +395,27 @@ func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive 
 			delete(a.racingRuntime.liveness, oldestKey)
 		}
 	}
-	a.racingRuntime.mu.Unlock()
+}
+
+// recordLivenessDiagnostic records the diagnostic for one liveness verdict.
+// Called without racingRuntime.mu held: diagnostics have their own lock.
+func (a *Vane) recordLivenessDiagnostic(name string, alive bool) {
 	reason := "dead"
 	if alive {
 		reason = "alive"
 	}
 	a.diagnostics.record(vaneDiagnosticRecord{kind: "liveness-check", reason: reason, to: name})
+}
+
+// recordLiveness stores one verdict for the (node, identity, target) it was
+// measured on. The target is carried explicitly rather than read back from a
+// flow so a caller can never store a verdict under a target it did not check.
+func (a *Vane) recordLiveness(name, identity, target string, port uint16, alive bool) {
+	now := a.clock.Now()
+	a.racingRuntime.mu.Lock()
+	a.recordLivenessLocked(name, identity, target, port, alive, now)
+	a.racingRuntime.mu.Unlock()
+	a.recordLivenessDiagnostic(name, alive)
 }
 
 // verifyFlowCapacity asks the node of a flow that keeps reporting low
