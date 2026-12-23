@@ -187,9 +187,29 @@ func parseVaneFamilyRules(raw []string) ([]vaneFamilyRule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("vane family rule %d: %w", i, err)
 		}
+		// FAMILY-SCOPE: a family names target identity so every member of the
+		// family shares one exit. A scope-less rule (NETWORK/DST-PORT/PROCESS/
+		// DSCP/...) claims a family by a property that carries no name: it
+		// matched on the synthetic metadata (NetWork always TCP), shadowed
+		// every later DOMAIN/GEOSITE rule and silently routed the whole pool to
+		// one exit. hash-rules already reject these; families must fail fast at
+		// construction, naming the offending rule index (P2-15).
+		if rule.scope() == "" {
+			return nil, fmt.Errorf("vane family rule %d: %s carries no scope (a family rule must name a DOMAIN/GEOSITE/GEOIP/RULE-SET/DOMAIN-SUFFIX)", i, familyRuleTypeName(text))
+		}
 		rules = append(rules, rule)
 	}
 	return rules, nil
+}
+
+// familyRuleTypeName returns the upper-cased type token of a validated
+// TYPE,payload rule string, for error messages. The caller only invokes it
+// after parseVaneFamilyRule succeeded, so the split is well-formed.
+func familyRuleTypeName(text string) string {
+	if comma := strings.IndexByte(text, ','); comma >= 0 {
+		text = text[:comma]
+	}
+	return strings.ToUpper(strings.TrimSpace(text))
 }
 
 func parseVaneFamilyRule(text string) (vaneFamilyRule, error) {

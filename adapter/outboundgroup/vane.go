@@ -461,7 +461,24 @@ type vanePickDecision struct {
 	reportedAliveAtSelection bool
 	handoff                  *vaneHandoffToken
 	exploration              *vaneExplorationToken
+	// fence reports why a pick could not serve live traffic: the group was
+	// closed, or a reload superseded its learning generation. The UI pick
+	// keeps reading proxy (EmptyFallback) from it, but a dial must fail with
+	// the matching sentinel instead of falling through to the compatible
+	// direct fallback (P2-14). vanePickNoFence means the decision is valid.
+	fence vanePickFence
 }
+
+// vanePickFence distinguishes the two ways a reachable group can no longer
+// serve a fresh connection, so the dial paths return the precise sentinel
+// (errVaneClosed vs errVaneStaleGroup) instead of collapsing both into one.
+type vanePickFence uint8
+
+const (
+	vanePickNoFence vanePickFence = iota
+	vanePickClosedFence
+	vanePickStaleFence
+)
 
 type Vane struct {
 	*GroupBase
@@ -761,6 +778,15 @@ func vaneDurationOption(name string, seconds *int, fallback time.Duration) (time
 // a stale reference cannot open a fresh connection through a dead group (#256).
 var errVaneClosed = errors.New("vane group is closed")
 
+// errVaneStaleGroup is returned when a dial reaches a group whose learning
+// generation a reload already superseded, while the group itself is not yet
+// closed (P2-14). Pick on such a group returns an empty decision whose proxy
+// is the COMPATIBLE/compatible direct fallback; dialing it would leak a live
+// connection straight out through the fallback and bypass the successor's
+// routing. The dial paths therefore fence on the same generation predicate the
+// pick/commit/settlement writers use and refuse with this error.
+var errVaneStaleGroup = errors.New("vane group generation superseded")
+
 // isClosed reports whether Close has run. a.mu is the only guard for a.closed.
 // Both dial paths re-check it after the underlying dial returns: a Close that
 // lands mid-dial must not hand out a live connection through a dead group
@@ -772,11 +798,98 @@ func (a *Vane) isClosed() bool {
 	return a.closed
 }
 
+// pickFenceLocked reports the fence reason while the caller holds a.mu then
+// a.learning.mu — the order every writer uses, because learning.generation
+// lives under the learning lock. Closed wins over stale so a close that also
+// bumped the generation is reported as closed.
+func (a *Vane) pickFenceLocked() vanePickFence {
+	if a.closed {
+		return vanePickClosedFence
+	}
+	if a.learningGeneration != a.learning.generation {
+		return vanePickStaleFence
+	}
+	return vanePickNoFence
+}
+
+// pickFence reports the fence reason without the caller holding any lock. It
+// is the same predicate as sharedStateWritableLocked, split into its two
+// failure modes so a dial can tell errVaneClosed from errVaneStaleGroup.
+func (a *Vane) pickFence() vanePickFence {
+	a.mu.Lock()
+	a.learning.mu.Lock()
+	defer a.learning.mu.Unlock()
+	defer a.mu.Unlock()
+	return a.pickFenceLocked()
+}
+
+// dialDecisionFence returns the sentinel a dial path must fail with for a
+// fenced pick decision. It also re-reads pickFence when the decision is the
+// empty (EmptyFallback) one: emptyFenceDecision re-reads the fence after the
+// pick locks are released, but a reload/close flip between that read (or the
+// pick returning) and the dial consuming the decision is still not captured
+// by decision.fence. The dial-side re-read narrows that window; only a flip
+// between this read and the dial call itself remains. A live group's empty
+// decision has no fence and still dials the fallback unchanged.
+func (a *Vane) dialDecisionFence(decision vanePickDecision) error {
+	switch decision.fence {
+	case vanePickClosedFence:
+		return errVaneClosed
+	case vanePickStaleFence:
+		return errVaneStaleGroup
+	}
+	if decision.proxy == a.EmptyFallback() {
+		switch a.pickFence() {
+		case vanePickClosedFence:
+			return errVaneClosed
+		case vanePickStaleFence:
+			return errVaneStaleGroup
+		}
+	}
+	return nil
+}
+
+// emptyDialPostFence re-checks the fence after an empty decision's dial
+// returned a connection. dialDecisionFence's read ran before the dial; a
+// reload/close that landed while the dial was in flight must not let the
+// connection (or its post-dial bookkeeping) escape through a superseded or
+// dead group. It returns the sentinel the caller must fail with, or nil when
+// the group is still live or the decision was not the empty one.
+func (a *Vane) emptyDialPostFence(decision vanePickDecision) error {
+	if decision.proxy != a.EmptyFallback() {
+		return nil
+	}
+	switch a.pickFence() {
+	case vanePickClosedFence:
+		return errVaneClosed
+	case vanePickStaleFence:
+		return errVaneStaleGroup
+	}
+	return nil
+}
+
+// emptyFenceDecision builds the EmptyFallback decision for a pick that has no
+// usable candidate, tagging it with the current fence reason. Both the very
+// early returns (disableUDP / empty member list, before the pick lock is
+// taken) and the ranked-empty degrade (after the pick locks are released) can
+// race a generation flip or close, so the fence is re-read here instead of
+// yielding a plain empty decision a dial would happily turn into the direct
+// fallback.
+func (a *Vane) emptyFenceDecision() vanePickDecision {
+	return vanePickDecision{proxy: a.EmptyFallback(), fence: a.pickFence()}
+}
+
 func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	if a.isClosed() {
+	switch a.pickFence() {
+	case vanePickClosedFence:
 		return nil, errVaneClosed
+	case vanePickStaleFence:
+		return nil, errVaneStaleGroup
 	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportTCP, true, true)
+	if err := a.dialDecisionFence(decision); err != nil {
+		return nil, err
+	}
 	proxy, handoff, exploration := decision.proxy, decision.handoff, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
@@ -802,6 +915,19 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			_ = conn.Close()
 		}
 		return nil, errVaneClosed
+	}
+	if err == nil {
+		if postErr := a.emptyDialPostFence(decision); postErr != nil {
+			// LINEARIZE-EMPTY: the empty decision's dial-side fence read ran
+			// before the dial; a reload/close that landed in flight must not
+			// leak the connection or its post-dial bookkeeping.
+			grayAttempt.settle("neutral")
+			exploration.settle("exploration-neutral", "empty-post-dial-fenced")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, postErr
+		}
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
@@ -952,10 +1078,16 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	// Same closed gate as DialContext (#256): UDP had none, so a stale group
 	// reference could open a fresh packet conn through a dead group.
-	if a.isClosed() {
+	switch a.pickFence() {
+	case vanePickClosedFence:
 		return nil, errVaneClosed
+	case vanePickStaleFence:
+		return nil, errVaneStaleGroup
 	}
 	decision := a.pickDecision(ctx, metadata, vaneTransportUDP, true, true)
+	if err := a.dialDecisionFence(decision); err != nil {
+		return nil, err
+	}
 	proxy, exploration := decision.proxy, decision.exploration
 	identity, nodeEpoch := decision.identity, decision.nodeEpoch
 	start := a.clock.Now()
@@ -974,6 +1106,18 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 			_ = packetConn.Close()
 		}
 		return nil, errVaneClosed
+	}
+	if err == nil {
+		if postErr := a.emptyDialPostFence(decision); postErr != nil {
+			// Same mid-listen reload/close race as DialContext: an empty
+			// decision must not hand out a packet conn after its fence flipped.
+			grayAttempt.settle("neutral")
+			exploration.settle("exploration-neutral", "empty-post-dial-fenced")
+			if packetConn != nil {
+				_ = packetConn.Close()
+			}
+			return nil, postErr
+		}
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
@@ -1429,10 +1573,10 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// pool below must be transport-independent, so UDP-incompatible nodes stay
 	// in `compatible` and are skipped per-candidate inside the loop.
 	if transport == vaneTransportUDP && a.disableUDP {
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		return a.emptyFenceDecision()
 	}
 	if len(proxies) == 0 {
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		return a.emptyFenceDecision()
 	}
 	// GetProxies returns the shared cached slice; pick only reads it. The
 	// alive filter lives in the alive[] side table, not a filtered copy:
@@ -1474,9 +1618,19 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// the one write path that could mutate the canonical learning store after a
 	// reload/close and pollute the next generation.
 	if !a.sharedStateWritableLocked() {
+		// Capture the fence while both locks are still held: pickFenceLocked
+		// reads a.closed and a.learning.generation and its contract requires
+		// the caller to hold them. Calling it after the unlocks below would
+		// be a -race read against a concurrent Close / generation bump.
+		fence := a.pickFenceLocked()
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		// STALE-DECISION: distinguish "no usable member" (an empty decision a
+		// UI pick may keep) from "generation superseded" (a dial must not fall
+		// through to the direct fallback) — and, further, from a closed group.
+		// The dial paths read this fence and return errVaneClosed /
+		// errVaneStaleGroup instead of dialing EmptyFallback (P2-14).
+		return vanePickDecision{proxy: a.EmptyFallback(), fence: fence}
 	}
 	// WEAK-HANDOFF-DEBT: a weak commit's old-node rest was recorded by an
 	// a.mu-only discard (cancel, close-settle, supersede) and is only
@@ -1689,7 +1843,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// degrading, or the whole group deadlocks silently.
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
-		return vanePickDecision{proxy: a.EmptyFallback()}
+		return a.emptyFenceDecision()
 	}
 	if commit && len(capped) > 0 {
 		a.diagnostics.record(vaneDiagnosticRecord{
@@ -1859,13 +2013,19 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	var explorationSelection *vaneExplorationSelection
 	// Exploring would pick another node on purpose, which is exactly what the
 	// pin exists to prevent; unmatched traffic still explores normally.
+	//
+	// EXPLORATION-LIVE-GATE: an exploration switch is a deliberate routing
+	// change. maybeSelectExplorationLocked only allocates one for a live
+	// generation; in observe (shadow) mode it returns nil after recording
+	// cadence, so chosen stays the anchor and no exploration token is built
+	// (#306 shadow exploration — 待确认语义升 P2).
 	if commit && pinned == nil {
-		explorationSelection = a.maybeSelectExplorationLocked(
+		if selection := a.maybeSelectExplorationLocked(
 			metadata, transport, now, target, port, ranked, baseline, anchor, anchorCoolingAnywhere, hasAlive,
-		)
-		if explorationSelection != nil {
+		); selection != nil {
+			explorationSelection = selection
 			for _, candidate := range ranked {
-				if candidate.name == explorationSelection.toCandidate {
+				if candidate.name == selection.toCandidate {
 					chosen = candidate
 					break
 				}

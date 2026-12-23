@@ -183,8 +183,15 @@ func (a *Vane) maybeSelectExplorationLocked(
 	if scope.sinceLastExploration < a.exploration.interval {
 		return nil
 	}
-
 	scope.sinceLastExploration = 0
+	// OBSERVE-RECORD: observe (shadow) mode judges but never switches, so it
+	// advances only eligibility/cadence and releases the slot. It must not
+	// claim an exploration, write lastExplored or build an exploration token —
+	// those belong to a live commit, and recording them here would inflate the
+	// diagnostics with switches that never happened (#306 shadow exploration).
+	if a.switchMode != vaneSwitchLive {
+		return nil
+	}
 	scope.explorationSelections++
 	a.explorationOrdinal++
 	if a.explorationOrdinal == 0 {
