@@ -29,6 +29,12 @@ func vaneFlowLongStallEscalated(flow *vaneFlow) bool {
 	return flow.longStallEscalated
 }
 
+func vaneFlowLongStallPending(flow *vaneFlow) bool {
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	return flow.longStallPending != 0
+}
+
 // vaneCapacityEpisodeWindow is the steady-slow window: 2 Mbps is below the
 // rig's 3 Mbps line but at the flow's own 2 Mbps steady rate, so it is a
 // pending low that waits for a capacity verdict.
@@ -214,10 +220,11 @@ func TestVaneCapacityVerdictStaysInItsEpisode(t *testing.T) {
 	})
 }
 
-// #9 LONG-STALL: the one shot is consumed by the scheduled race, not by the
-// decision to escalate. A tick the race engine rejects must leave the flow
-// able to escalate again; a successful schedule must consume it exactly once;
-// a recovered flow gets it back.
+// #9 LONG-STALL: the one shot is consumed by the long-stall race's commit, not
+// by the decision to escalate and not by merely scheduling the race. A tick the
+// race engine rejects must leave the flow able to escalate again; a scheduled
+// race holds the claim until its plan commits (and only the commit spends it);
+// a real healthy window gets it back.
 func TestVaneLongStallMarkerFollowsTheScheduledRace(t *testing.T) {
 	newRig := func(t *testing.T) *vaneIdleSocketRig {
 		t.Helper()
@@ -271,19 +278,32 @@ func TestVaneLongStallMarkerFollowsTheScheduledRace(t *testing.T) {
 		require.Empty(t, rig.submitted)
 	})
 
-	t.Run("a scheduled race consumes the shot once", func(t *testing.T) {
+	t.Run("a scheduled race spends the shot only when it commits", func(t *testing.T) {
 		rig := newRig(t)
 		rig.clock.Advance(vaneLongStallSilence)
 		rig.idle.observeSyntheticStall(rig.clock.Now())
 		waitVaneRaceIdle(t, rig.group)
-		require.True(t, vaneFlowLongStallEscalated(rig.idle), "a scheduled long-stall race consumes the shot")
+		require.Eventually(t, func() bool { return !vaneFlowLongStallPending(rig.idle) },
+			2*time.Second, time.Millisecond, "the scheduled race settles")
 		require.Equal(t, 1, countVaneEvents(rig.group, "long-stall-escalated", ""))
+		require.False(t, vaneFlowLongStallEscalated(rig.idle),
+			"a scheduled race that has not committed is not a spent shot")
+		require.Len(t, rig.actions, 1)
+		require.True(t, rig.actions[0](), "the planned handoff commits")
+		require.True(t, vaneFlowLongStallEscalated(rig.idle), "the commit consumes the shot")
 
 		// A later tick is blocked by the consumed shot.
 		rig.clock.Advance(vaneWatchdogTick)
 		rig.idle.observeSyntheticStall(rig.clock.Now())
 		require.Equal(t, 1, countVaneEvents(rig.group, "long-stall-escalated", ""),
 			"the shot is not spent twice")
+	})
+
+	t.Run("a real healthy window resets the one shot", func(t *testing.T) {
+		rig := newRig(t)
+		rig.idle.mu.Lock()
+		rig.idle.longStallEscalated = true
+		rig.idle.mu.Unlock()
 
 		// A real healthy window is a new episode: the shot comes back.
 		require.Nil(t, rig.idle.observe(vaneThroughputObservation{

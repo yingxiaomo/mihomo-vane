@@ -961,11 +961,10 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 	deferredAvailability := N.NeedHandshake(conn)
 	a.observeConnectEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportTCP, finished, vaneElapsed(start, finished))
 	conn.AppendToChains(a)
-	activeFlow := newVaneFlow(a, proxy.Name(), metadata, handoff)
-	if activeFlow != nil {
-		activeFlow.identity = identity
-		activeFlow.nodeEpoch = nodeEpoch
-	}
+	// P2-5 (#306): identity and nodeEpoch ride construction, so the flow is
+	// never published to the stall watchdog with them zeroed and then written
+	// lock-free. newVaneFlowWithIdentity sets both before trackFlow.
+	activeFlow := newVaneFlowWithIdentity(a, proxy.Name(), metadata, identity, nodeEpoch, handoff)
 
 	if deferredAvailability {
 		conn = newFirstWriteVaneCallbackConn(conn, func(writeErr error) {
