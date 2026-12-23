@@ -1,12 +1,14 @@
 package outboundgroup
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"sort"
 	"strings"
@@ -124,7 +126,9 @@ type vanePersistedDualMetric struct {
 type vanePersistedJitter struct {
 	Mean      vanePersistedDualMetric `json:"mean"`
 	Deviation vanePersistedDualMetric `json:"deviation"`
-	Samples   int                     `json:"samples"`
+	// int64 (#306 P2-11): a legitimate sample count above 2^31 must survive a
+	// GOARCH=386 restore instead of being truncated or rejected wholesale.
+	Samples int64 `json:"samples"`
 }
 
 type vanePersistedMetrics struct {
@@ -157,7 +161,9 @@ type vanePersistedNode struct {
 	// SWITCH-SCORE: the switch-away debt is reputation, not coordination
 	// state — good service erodes it one step at a time, and a restart
 	// must not erase it, or a chronic offender comes back clean.
-	SwitchAway      int       `json:"switchAway,omitempty"`
+	// int64 (#306 P2-11): the durable counter is int64-encoded; a 32-bit build
+	// must not truncate a legal 64-bit value on decode.
+	SwitchAway      int64     `json:"switchAway,omitempty"`
 	MaxDownloadRate float64   `json:"maxDownloadRate,omitempty"`
 	MaxRateAt       time.Time `json:"maxRateAt,omitempty"`
 	TotalDuration   int64     `json:"totalDurationMs,omitempty"`
@@ -585,109 +591,109 @@ func FlushVaneLearningStatesContext(ctx context.Context) error {
 	return result
 }
 
+// vaneLearningSchemaPeek is the only structure restore decodes before the
+// schema decision. Every field is a json.RawMessage on purpose (#306 P2-11
+// review): a future writer may change group/updatedAt to a different JSON type,
+// and binding those fields here would turn "new schema, read-only" into a
+// decode failure and an erroneous rewrite. Only schemaVersion is parsed before
+// the gate; group/updatedAt are parsed after it, so their types only matter for
+// schemas this build claims to understand.
+//
+// schemaVersion semantics: absent or JSON null means the legacy, unnamed v1
+// row (schemaVersion 0) and is migrated; any other non-integer value is a
+// malformed row. Unknown top-level keys are not listed here at all, so the
+// decoder skips them without materialising them.
+type vaneLearningSchemaPeek struct {
+	SchemaVersion json.RawMessage `json:"schemaVersion"`
+	Group         json.RawMessage `json:"group"`
+	UpdatedAt     json.RawMessage `json:"updatedAt"`
+}
+
+// vaneLearningMaxClockRollback bounds how far the restore freshness reference
+// may follow a future header stamp (#307 P2-4 nit). A header years in the
+// future must not drag the reference (and every subsequent decay/age check)
+// arbitrarily forward; only a plausible rollback is absorbed. Anything beyond
+// this is treated as a header anomaly, and per-field stamps still decide.
+const vaneLearningMaxClockRollback = vaneProfileAgeReset
+
 func (s *vaneLearningState) restore(payload []byte) error {
-	var snapshot vaneLearningSnapshot
-	if err := json.Unmarshal(payload, &snapshot); err != nil {
+	// PEEK BEFORE DECODE (#306 P2-11): read only the scalars first. encoding/json
+	// skips the nodes/targets subtrees during this pass without allocating a
+	// struct per element, so a future schema is flagged read-only before this
+	// build's field types touch it.
+	var peek vaneLearningSchemaPeek
+	if err := json.Unmarshal(payload, &peek); err != nil {
 		// A row that cannot be decoded cannot be a newer schema either: a newer
 		// writer still emits valid JSON. Rewriting it at the current schema is
 		// safe and clears the stale row (#273).
 		s.schemaRewrite = true
 		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
 	}
-	if snapshot.SchemaVersion > VaneLearningSchemaVersion {
-		// A newer schema must stay read-only: this build cannot interpret it,
-		// and rewriting it in place would clobber a future writer's row (#257).
-		s.writeBlocked = true
-		return fmt.Errorf("%w: unsupported node-state schema %d", errVaneStateUnusable, snapshot.SchemaVersion)
+	var schemaVersion int64
+	if len(peek.SchemaVersion) > 0 && string(peek.SchemaVersion) != "null" {
+		if err := json.Unmarshal(peek.SchemaVersion, &schemaVersion); err != nil {
+			s.schemaRewrite = true
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+		}
 	}
-	if snapshot.SchemaVersion < VaneLearningSchemaVersion {
+	if schemaVersion > VaneLearningSchemaVersion {
+		// A newer schema must stay read-only: this build cannot interpret it,
+		// and rewriting it in place would clobber a future writer's row (#257,
+		// #306 P2-11). No decode and no rewrite.
+		s.writeBlocked = true
+		return fmt.Errorf("%w: unsupported node-state schema %d", errVaneStateUnusable, schemaVersion)
+	}
+	if schemaVersion < VaneLearningSchemaVersion {
 		// Older schemas only ever added fields (v1 carried name/identity/
 		// lastSeen/tcp/udp; everything since is additive and omitempty), so the
-		// loose decode above already populated every field this build reads.
-		// v2's p5 telemetry has no field here and is dropped (v3 renamed it to
-		// profile); the scored metrics still restore. Adopt the row and let the
-		// owner rewrite it at the current schema instead of freezing it
-		// read-only forever (#273).
-		s.schemaMigratedFrom = snapshot.SchemaVersion
+		// streaming decode populates every field this build reads. Adopt the row
+		// and let the owner rewrite it at the current schema instead of freezing
+		// it read-only forever (#273).
+		s.schemaMigratedFrom = int(schemaVersion)
 		s.schemaRewrite = true
 	}
-	if snapshot.Group != s.group {
+	// The schema decision is final; only now may group/updatedAt be bound to
+	// their real types. A future schema with different types never reaches this
+	// point.
+	var group string
+	if len(peek.Group) > 0 && string(peek.Group) != "null" {
+		if err := json.Unmarshal(peek.Group, &group); err != nil {
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+		}
+	}
+	if group != s.group {
 		return fmt.Errorf("%w: node-state group mismatch", errVaneStateUnusable)
 	}
-	if snapshot.UpdatedAt.IsZero() {
+	var updatedAt time.Time
+	if len(peek.UpdatedAt) > 0 && string(peek.UpdatedAt) != "null" {
+		if err := json.Unmarshal(peek.UpdatedAt, &updatedAt); err != nil {
+			return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+		}
+	}
+	if updatedAt.IsZero() {
 		return fmt.Errorf("%w: node-state timestamp missing", errVaneStateUnusable)
 	}
 	now := s.clock.Now().UTC()
-	if snapshot.UpdatedAt.After(now.Add(vaneLearningFutureSkew)) {
-		return fmt.Errorf("%w: node-state timestamp is in the future", errVaneStateUnusable)
+	// CLOCK-ROLLBACK (#307 P2-4): a header past the future-skew tolerance is not
+	// a reason to discard the whole snapshot. The header stamp is advisory; if
+	// it is ahead of now, the wall clock stepped backwards (>5min). Clamp the
+	// freshness reference UP to the header so per-field stamps still read as
+	// their own age instead of looking "future/corrupt", keeping the 7-day
+	// archive across the rollback. Individual fields still validate against
+	// restoreNow with their own tolerances, so a genuinely bad field is still
+	// dropped.
+	restoreNow := now
+	if updatedAt.After(now.Add(vaneLearningFutureSkew)) {
+		rollback := updatedAt.Sub(now)
+		if rollback > vaneLearningMaxClockRollback {
+			rollback = vaneLearningMaxClockRollback
+		}
+		restoreNow = now.Add(rollback)
 	}
 
-	byKey := make(map[string]vanePersistedNode, len(snapshot.Nodes))
-	invalidNodes := 0
-	for _, node := range snapshot.Nodes {
-		if node.Name == "" || len(node.Name) > 4096 || node.Identity == "" || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneLearningFutureSkew)) {
-			invalidNodes++
-			continue
-		}
-		restored, ok, invalid := restoreVaneNode(node, now)
-		if invalid {
-			invalidNodes++
-		}
-		if !ok {
-			continue
-		}
-		key := vaneLearningNodeKey(node.Name, node.Identity)
-		if previous, exists := byKey[key]; exists {
-			invalidNodes++
-			if !node.LastSeen.After(previous.LastSeen) {
-				continue
-			}
-		}
-		byKey[key] = node
-		restored.epoch = 1
-		s.nodes[key] = restored
-		s.nodeEpochs[key] = restored.epoch
-	}
-
-	// Round6 item 3: restore the telemetry targets. Bad entries count and
-	// skip — one corrupted record must not fail the whole snapshot. Only
-	// telemetry fields exist on the persisted struct, so nothing selection-
-	// related can resurrect here.
-	invalidTargets := 0
-	for _, target := range snapshot.Targets {
-		if target.TargetScope == "" || len(target.TargetScope) > 4096 ||
-			target.Candidate == "" || len(target.Candidate) > 4096 ||
-			target.Identity == "" || len(target.Identity) > 4096 ||
-			// The three telemetry counters share the durable-counter ceiling with
-			// the node counters: a MaxInt64 row would seed a live record that
-			// wraps negative on its next increment and distorts the stall ratio
-			// (#304). Out of domain counts as corruption: the whole row is
-			// dropped, the same way an out-of-domain mean is.
-			target.LossSamples < 0 || target.LossSamples > vaneLearningMaximumCounter ||
-			target.AttemptCount < 0 || target.AttemptCount > vaneLearningMaximumCounter ||
-			target.SuspectedStallCount < 0 || target.SuspectedStallCount > vaneLearningMaximumCounter ||
-			target.LossSamples == 0 && target.AttemptCount == 0 ||
-			math.IsNaN(target.LossEMA) || math.IsInf(target.LossEMA, 0) || target.LossEMA < 0 || target.LossEMA > 1 ||
-			target.LastObservedAt.IsZero() || target.LastObservedAt.After(now.Add(vaneLearningFutureSkew)) {
-			invalidTargets++
-			continue
-		}
-		// EXPIRE: a record older than the node-profile window is expired
-		// evidence, not corruption — drop it silently instead of counting it
-		// invalid, which would fail the whole restore.
-		if !vaneTargetFailureFresh(now, target.LastObservedAt) {
-			continue
-		}
-		transport, transportOK := parseVaneTransport(target.Transport)
-		if !transportOK {
-			invalidTargets++
-			continue
-		}
-		key := vaneLearningTargetKey(transport, target.TargetScope, target.Port, target.Candidate, target.Identity)
-		if previous, exists := s.targets[key]; exists && !target.LastObservedAt.After(previous.LastObservedAt) {
-			continue
-		}
-		s.targets[key] = target
+	invalidNodes, invalidTargets, err := s.restoreStreamingLocked(payload, restoreNow)
+	if err != nil {
+		return err
 	}
 	// Bounded restore (#299): the payload is editor/attacker controlled, so the
 	// same caps the snapshot path applies must run here too. Without this a
@@ -706,6 +712,222 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		return fmt.Errorf("node state contained %d invalid target entries", invalidTargets)
 	}
 	return nil
+}
+
+// restoreStreamingLocked walks the payload with a json.Decoder and adopts nodes
+// and targets one element at a time (#306 P2-10). The old code unmarshalled the
+// whole nodes array into a []vanePersistedNode first: a 2 MB payload of empty
+// "{}" objects decoded into ~700k structs and OOMed small routers on every
+// restart. Streaming keeps one scratch element plus the bounded retained set
+// live at once.
+func (s *vaneLearningState) restoreStreamingLocked(payload []byte, now time.Time) (int, int, error) {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if token, err := dec.Token(); err != nil {
+		return 0, 0, fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+	} else if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return 0, 0, fmt.Errorf("%w: decode node state: not an object", errVaneStateUnusable)
+	}
+	invalidNodes, invalidTargets := 0, 0
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return 0, 0, fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+		}
+		key, _ := keyToken.(string)
+		switch key {
+		case "nodes":
+			if err := s.restoreNodesStreamLocked(dec, now, &invalidNodes); err != nil {
+				return 0, 0, err
+			}
+		case "targets":
+			if err := s.restoreTargetsStreamLocked(dec, now, &invalidTargets); err != nil {
+				return 0, 0, err
+			}
+		default:
+			// schemaVersion/group/revision/updatedAt were read by the peek; skip
+			// anything else without materialising it.
+			var discard json.RawMessage
+			if err := dec.Decode(&discard); err != nil {
+				return 0, 0, fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // consume the closing '}'
+		return 0, 0, fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+	}
+	return invalidNodes, invalidTargets, nil
+}
+
+// vaneLearningDecodeStreamError reports whether a json.Decoder error is
+// stream-level — the payload's syntax or its end — rather than evidence
+// confined to the element just decoded. Only these errors make the whole
+// snapshot unusable: after them the element boundary cannot be trusted. Any
+// other Decode error (a field type mismatch, a time.Time UnmarshalJSON
+// rejection such as *time.ParseError, ...) leaves the decoder at the element
+// boundary, so it counts as invalid evidence and the walk continues.
+// (#311 review blocker: the old *json.UnmarshalTypeError-only test escalated
+// such an element error to a whole-snapshot failure.)
+func vaneLearningDecodeStreamError(err error) bool {
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &syntaxErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time.Time, invalid *int) error {
+	token, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+	} else if token == nil {
+		// "nodes": null — an absent array (a snapshot with no nodes marshals the
+		// nil slice this way). Not corruption, just nothing to adopt.
+		return nil
+	} else if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return fmt.Errorf("%w: decode node state: nodes is not an array", errVaneStateUnusable)
+	}
+	nodeLimit := s.restoredNodeLimit()
+	// Work a little above the final cap so an incremental trim runs rarely; the
+	// retained set never exceeds 2*nodeLimit, keeping a hostile array bounded.
+	// SATURATE: a 32-bit build with a maxStates near MaxInt would overflow the
+	// doubled cap negative and trim on every element.
+	workingCap := nodeLimit
+	if nodeLimit <= math.MaxInt/2 {
+		workingCap = nodeLimit * 2
+	}
+	// ONE-PASS DECODE (#306 P2-10 review): decode each element straight into a
+	// reused struct. The earlier RawMessage hop decoded the element twice
+	// (Decode into a buffer, then Unmarshal into the struct), which churned
+	// ~45 MB on a 300k-element array. A single Decode keeps memory at the
+	// payload plus one scratch struct plus the bounded retained set.
+	//
+	// Error semantics (#311 review blocker): classify by stream-level error.
+	// Only *json.SyntaxError / io.EOF / io.ErrUnexpectedEOF mean the stream is
+	// no longer trustworthy and the whole snapshot is unusable. Any other
+	// decode error is confined to THIS element (a field type mismatch, a
+	// time.Time UnmarshalJSON rejection returning a plain error, ...): count
+	// it invalid and keep walking — the decoder is already at the element
+	// boundary.
+	var node vanePersistedNode
+	for dec.More() {
+		node = vanePersistedNode{}
+		if err := dec.Decode(&node); err != nil {
+			if vaneLearningDecodeStreamError(err) {
+				return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+			}
+			*invalid++
+			continue
+		}
+		s.adoptRestoredNodeLocked(node, now, invalid)
+		if len(s.nodes) > workingCap {
+			s.trimRestoredNodesLocked(nodeLimit)
+		}
+	}
+	if _, err := dec.Token(); err != nil { // consume the closing ']'
+		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+	}
+	return nil
+}
+
+func (s *vaneLearningState) adoptRestoredNodeLocked(node vanePersistedNode, now time.Time, invalid *int) {
+	if node.Name == "" || len(node.Name) > 4096 || node.Identity == "" || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneLearningFutureSkew)) {
+		*invalid++
+		return
+	}
+	restored, ok, bad := restoreVaneNode(node, now)
+	if bad {
+		*invalid++
+	}
+	if !ok {
+		return
+	}
+	key := vaneLearningNodeKey(node.Name, node.Identity)
+	if previous, exists := s.nodes[key]; exists {
+		*invalid++
+		if previous == nil || !node.LastSeen.After(previous.lastObservedAt) {
+			return
+		}
+	}
+	restored.epoch = 1
+	s.nodes[key] = restored
+	s.nodeEpochs[key] = restored.epoch
+}
+
+func (s *vaneLearningState) restoreTargetsStreamLocked(dec *json.Decoder, now time.Time, invalid *int) error {
+	token, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+	} else if token == nil {
+		// "nodes": null — an absent array (a snapshot with no targets marshals the
+		// nil slice this way). Not corruption, just nothing to adopt.
+		return nil
+	} else if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return fmt.Errorf("%w: decode node state: targets is not an array", errVaneStateUnusable)
+	}
+	workingCap := vaneLearningTargetLimit * 2
+	// One-pass decode for the same reason as the nodes array; per-element
+	// errors are skipped, stream-level corruption is fatal (same classification
+	// as restoreNodesStreamLocked).
+	var target vanePersistedTarget
+	for dec.More() {
+		target = vanePersistedTarget{}
+		if err := dec.Decode(&target); err != nil {
+			if vaneLearningDecodeStreamError(err) {
+				return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+			}
+			*invalid++
+			continue
+		}
+		s.adoptRestoredTargetLocked(target, now, invalid)
+		if len(s.targets) > workingCap {
+			s.trimRestoredTargetsLocked(vaneLearningTargetLimit)
+		}
+	}
+	if _, err := dec.Token(); err != nil { // consume the closing ']'
+		return fmt.Errorf("%w: decode node state: %w", errVaneStateUnusable, err)
+	}
+	return nil
+}
+
+func (s *vaneLearningState) adoptRestoredTargetLocked(target vanePersistedTarget, now time.Time, invalid *int) {
+	if target.TargetScope == "" || len(target.TargetScope) > 4096 ||
+		target.Candidate == "" || len(target.Candidate) > 4096 ||
+		target.Identity == "" || len(target.Identity) > 4096 ||
+		// The three telemetry counters share the durable-counter ceiling with
+		// the node counters: a MaxInt64 row would seed a live record that
+		// wraps negative on its next increment and distorts the stall ratio
+		// (#304). Out of domain counts as corruption: the whole row is
+		// dropped, the same way an out-of-domain mean is.
+		target.LossSamples < 0 || target.LossSamples > vaneLearningMaximumCounter ||
+		target.AttemptCount < 0 || target.AttemptCount > vaneLearningMaximumCounter ||
+		target.SuspectedStallCount < 0 || target.SuspectedStallCount > vaneLearningMaximumCounter ||
+		target.LossSamples == 0 && target.AttemptCount == 0 ||
+		math.IsNaN(target.LossEMA) || math.IsInf(target.LossEMA, 0) || target.LossEMA < 0 || target.LossEMA > 1 ||
+		target.LastObservedAt.IsZero() || target.LastObservedAt.After(now.Add(vaneLearningFutureSkew)) {
+		*invalid++
+		return
+	}
+	// EXPIRE: a record older than the node-profile window is expired evidence,
+	// not corruption — drop it silently instead of counting it invalid, which
+	// would fail the whole restore.
+	if !vaneTargetFailureFresh(now, target.LastObservedAt) {
+		return
+	}
+	transport, transportOK := parseVaneTransport(target.Transport)
+	if !transportOK {
+		*invalid++
+		return
+	}
+	key := vaneLearningTargetKey(transport, target.TargetScope, target.Port, target.Candidate, target.Identity)
+	if previous, exists := s.targets[key]; exists && !target.LastObservedAt.After(previous.LastObservedAt) {
+		return
+	}
+	s.targets[key] = target
+}
+
+func (s *vaneLearningState) restoredNodeLimit() int {
+	nodeLimit := s.maxStates
+	if nodeLimit < vaneDefaultMaxStates {
+		nodeLimit = vaneDefaultMaxStates
+	}
+	return nodeLimit
 }
 
 func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, bool, bool) {
@@ -742,12 +964,34 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 		}
 	}
 	profileValid, profileInvalid := restoreVaneProfile(state, node, now)
+	// P2-12: a node that was only ever cooled (never served a scored sample) has
+	// no EMA/profile metrics, but it does have a switch-away debt stamped by a
+	// fresh LastSeen. Keep that reputation across a restart instead of dropping
+	// the row — otherwise the cooldown verdict a live cool wrote to the learning
+	// store is forgotten on the next start.
+	//
+	// P2-13: once a counters sample exists (CountersAt non-zero) the debt is
+	// evidence earned against those counters and ages out with them. A fresh
+	// LastSeen from cooling must not revive a debt whose CountersAt is older
+	// than the 7-day window; restoreVaneProfile already owns restoring the debt
+	// when CountersAt itself is fresh.
+	if node.CountersAt.IsZero() && node.SwitchAway != 0 && vaneFreshness(node.LastSeen, now) {
+		switch {
+		case node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter:
+			// Field-level invalid: do not discard a row that still carries other
+			// valid profile metrics.
+			profileInvalid = true
+		case state.switchAway == 0:
+			state.switchAway = vaneCounterToInt(node.SwitchAway)
+		}
+	}
+	debtValid := node.CountersAt.IsZero() && state.switchAway > 0 && vaneFreshness(node.LastSeen, now)
 	// A node whose only surviving reputation is the cumulative TCP loss pair
 	// (cumulSent/cumulRetrans) is still a node we know something about. The
 	// struct comment promises "a restart must not erase a node's reputation",
 	// so keep it instead of dropping it for lacking an EMA/profile sample.
 	cumulValid := state.cumulSent > 0 || state.cumulRetrans > 0
-	if !tcpValid && !udpValid && !profileValid && !cumulValid {
+	if !tcpValid && !udpValid && !profileValid && !cumulValid && !debtValid {
 		return nil, false, tcpInvalid || udpInvalid || profileInvalid || cumulInvalid
 	}
 	return state, true, tcpInvalid || udpInvalid || profileInvalid || cumulInvalid
@@ -773,10 +1017,10 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 			// earned against, so a stale debt cannot outlive its evidence.
 			// A negative debt is out of domain (the store never writes one):
 			// the node is flagged invalid and the debt is dropped, not kept.
-			if node.SwitchAway < 0 || int64(node.SwitchAway) > vaneLearningMaximumCounter {
+			if node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter {
 				invalid = true
 			} else {
-				state.switchAway = node.SwitchAway
+				state.switchAway = vaneCounterToInt(node.SwitchAway)
 			}
 		}
 	}
@@ -859,12 +1103,12 @@ func restoreVaneJitter(persisted *vanePersistedJitter, now time.Time) (vaneJitte
 	}
 	mean, meanValid, meanInvalid := restoreVaneDualMetric(persisted.Mean, now, vaneLearningMaximumJitterValue)
 	deviation, deviationValid, deviationInvalid := restoreVaneDualMetric(persisted.Deviation, now, vaneLearningMaximumJitterValue)
-	tracker := vaneJitterTracker{mean: mean, deviation: deviation, samples: persisted.Samples}
+	tracker := vaneJitterTracker{mean: mean, deviation: deviation, samples: vaneCounterToInt(persisted.Samples)}
 	// Same ceiling as every other durable sample counter (#304): a MaxInt
 	// sample count would wrap negative on the next live observation and kill
 	// the jitter estimate. Above the cap the whole layer is invalid, matching
 	// the out-of-domain counter rule used by the node counters.
-	if persisted.Samples < 0 || int64(persisted.Samples) > vaneLearningMaximumCounter {
+	if persisted.Samples < 0 || persisted.Samples > vaneLearningMaximumCounter {
 		return vaneJitterTracker{}, false, true
 	}
 	if persisted.Samples == 0 {
@@ -907,7 +1151,7 @@ func persistVaneJitter(tracker vaneJitterTracker) *vanePersistedJitter {
 		return nil
 	}
 	return &vanePersistedJitter{Mean: persistVaneDualMetric(tracker.mean),
-		Deviation: persistVaneDualMetric(tracker.deviation), Samples: tracker.samples}
+		Deviation: persistVaneDualMetric(tracker.deviation), Samples: int64(tracker.samples)}
 }
 
 func persistVaneMetrics(metrics vaneMetrics, now time.Time) vanePersistedMetrics {
@@ -1119,10 +1363,16 @@ func truncateLocked(candidates []vaneTruncateCandidate, limit int) []vaneTruncat
 // default max-states so a hostile row cannot park tens of thousands of node
 // structs.
 func (s *vaneLearningState) truncateRestoredLocked() {
-	nodeLimit := s.maxStates
-	if nodeLimit < vaneDefaultMaxStates {
-		nodeLimit = vaneDefaultMaxStates
-	}
+	s.trimRestoredNodesLocked(s.restoredNodeLimit())
+	s.trimRestoredTargetsLocked(vaneLearningTargetLimit)
+	s.restoredNodes = len(s.nodes)
+}
+
+// trimRestoredNodesLocked keeps the newest nodeLimit node entries, mirroring
+// truncateLocked's ordering, and evicts their epochs with them. The streaming
+// restore calls it incrementally so a hostile array never grows past
+// 2*nodeLimit; the final call is the same function at the same limit.
+func (s *vaneLearningState) trimRestoredNodesLocked(nodeLimit int) {
 	nodes := make([]vaneTruncateCandidate, 0, len(s.nodes))
 	for key, state := range s.nodes {
 		at := time.Time{}
@@ -1141,12 +1391,15 @@ func (s *vaneLearningState) truncateRestoredLocked() {
 			delete(s.nodeEpochs, key)
 		}
 	}
+}
+
+func (s *vaneLearningState) trimRestoredTargetsLocked(limit int) {
 	targets := make([]vaneTruncateCandidate, 0, len(s.targets))
 	for key, target := range s.targets {
 		targets = append(targets, vaneTruncateCandidate{key: key, at: target.LastObservedAt})
 	}
 	keptTargets := make(map[string]struct{}, len(targets))
-	for _, candidate := range truncateLocked(targets, vaneLearningTargetLimit) {
+	for _, candidate := range truncateLocked(targets, limit) {
 		keptTargets[candidate.key] = struct{}{}
 	}
 	for key := range s.targets {
@@ -1154,7 +1407,6 @@ func (s *vaneLearningState) truncateRestoredLocked() {
 			delete(s.targets, key)
 		}
 	}
-	s.restoredNodes = len(s.nodes)
 }
 
 func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
@@ -1179,7 +1431,7 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 			SuccessCount:    state.successCount,
 			FailureCount:    state.failureCount,
 			CountersAt:      state.countersAt,
-			SwitchAway:      state.switchAway,
+			SwitchAway:      int64(state.switchAway),
 			MaxDownloadRate: state.maxDownloadRate,
 			MaxRateAt:       state.maxRateAt,
 			TotalDuration:   int64(state.totalDuration / time.Millisecond),

@@ -926,13 +926,13 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		// (TARGET-GUARDS); a frequent staller it skips lands here, parked.
 		// Same lock (a.mu) and same read style as targetMemberBlockedLocked.
 		if state, ok := a.targetFailures[vaneTargetFailureKey{target: request.targetKey, member: member}]; ok {
-			if state.lossDegraded() {
+			if state.lossDegraded(now) {
 				continue
 			}
 			// A frequent staller is not excluded: it is parked on its own
 			// cooldown so an idle challenger wins the slot, while the
 			// earliest-expiry fallback still recovers it when everyone cools.
-			if state.stallFrequent() {
+			if state.stallFrequent(now) {
 				if until := now.Add(vaneStallCooldown); until.After(blockUntil) {
 					blockUntil = until
 				}

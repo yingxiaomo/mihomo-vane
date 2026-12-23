@@ -92,7 +92,7 @@ func TestVaneRestoreCapsCounters(t *testing.T) {
 
 	var switchAway vaneNodeState
 	_, invalidSwitch := restoreVaneProfile(&switchAway, vanePersistedNode{
-		SuccessCount: 1, CountersAt: now, SwitchAway: vaneLearningMaximumCounterInt() + 1,
+		SuccessCount: 1, CountersAt: now, SwitchAway: int64(vaneLearningMaximumCounterInt()) + 1,
 	}, now)
 	require.True(t, invalidSwitch, "a switch-away debt above the ceiling is corruption")
 	require.Zero(t, switchAway.switchAway)
@@ -373,7 +373,7 @@ func TestVaneRestoreRejectsJitterSamplesAboveCeiling(t *testing.T) {
 	layer := vanePersistedDecayLayer{Weight: 1, Sum: 100, UpdatedAt: now, Valid: true}
 	dual := vanePersistedDualMetric{Fast: layer, Slow: layer}
 
-	over := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounterInt() + 1}
+	over := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: int64(vaneLearningMaximumCounterInt()) + 1}
 	tracker, valid, invalid := restoreVaneJitter(over, now)
 	require.False(t, valid)
 	require.True(t, invalid, "samples above the ceiling are corruption")
@@ -384,7 +384,7 @@ func TestVaneRestoreRejectsJitterSamplesAboveCeiling(t *testing.T) {
 	require.False(t, valid)
 	require.True(t, invalid, "a negative sample count stays corruption")
 
-	atCap := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: vaneLearningMaximumCounterInt()}
+	atCap := &vanePersistedJitter{Mean: dual, Deviation: dual, Samples: int64(vaneLearningMaximumCounterInt())}
 	tracker, valid, invalid = restoreVaneJitter(atCap, now)
 	require.True(t, valid, "the cap bounds, it does not ban")
 	require.False(t, invalid)

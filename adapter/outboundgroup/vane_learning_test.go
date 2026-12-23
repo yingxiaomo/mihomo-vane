@@ -287,7 +287,9 @@ func TestVaneLearningRestoredMaxRevisionStartsFreshWriterSequence(t *testing.T) 
 	group.observeConnect("alpha", vaneTransportTCP, clock.Now(), 10*time.Millisecond)
 	require.NoError(t, state.flush())
 	require.Equal(t, 1, store.writes)
-	require.Equal(t, uint64(1), state.status().PersistedRevision)
+	// Two dirty steps — creating the durable row (#306 P2-12) and booking the
+	// sample — and both start from a fresh sequence, not the restored MaxUint64.
+	require.Equal(t, uint64(2), state.status().PersistedRevision)
 }
 
 func TestVaneLearningProductionConstructorReloadAndFreshProcessRestore(t *testing.T) {

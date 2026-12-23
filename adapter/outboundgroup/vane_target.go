@@ -296,7 +296,15 @@ func vaneTargetFailureFresh(now, at time.Time) bool {
 	// A stamp in the future is the newest evidence there is, not the
 	// oldest: clock skew (or a caller passing a later `now`, as tests do)
 	// must not make fresh evidence look stale.
-	return !at.IsZero() && now.Sub(at) < vaneProfileAgeReset
+	return !at.IsZero() && !vaneTargetFailureStale(now, at)
+}
+
+// vaneTargetFailureStale is the negative of freshness with the same 7-day
+// window. A zero stamp is NOT stale: an in-memory record created by a direct
+// test/emergency path has no age yet, and treating it as expired would drop the
+// first observation. Only a real past stamp older than the window is stale.
+func vaneTargetFailureStale(now, at time.Time) bool {
+	return !at.IsZero() && now.Sub(at) >= vaneProfileAgeReset
 }
 
 func (a *Vane) clearTargetFailureLocked(key vaneTargetKey, member vaneMemberLease) {
@@ -353,6 +361,7 @@ func (a *Vane) recordLoss(flow *vaneFlow, observation vaneConnectionCloseObserva
 	a.mu.Lock()
 	state := a.targetFailures[failureKey]
 	state = a.seedStateFromLearning(flow, state)
+	state = a.discardStaleTargetEvidenceLocked(state, now)
 	state.feedLoss(observation.LossRate, now)
 	a.targetFailures[failureKey] = state
 	a.pruneTargetStateLocked(now)
@@ -411,15 +420,19 @@ func (s *vaneTargetFailureState) stallRate() float64 {
 // to step away from this challenger. No extra sample floor: the EMA is already
 // smoothed, and excluding the challenger is fail-safe — the flow simply stays
 // where it is instead of moving to something worse.
-func (s *vaneTargetFailureState) lossDegraded() bool {
-	return s.lossSamples > 0 && s.lossEMA > vaneLossDegradedThreshold
+func (s *vaneTargetFailureState) lossDegraded(now time.Time) bool {
+	// AGE: a record older than the profile window is expired evidence; the read
+	// path must not keep excluding a node on it (#306 P2-13).
+	return s.lossSamples > 0 && s.lossEMA > vaneLossDegradedThreshold && !vaneTargetFailureStale(now, s.lastObservedAt)
 }
 
 // stallFrequent reports whether this challenger stalls often enough to be
 // cooled down for a while. stallRate already applies the minimum-attempt
 // floor, so no second gate is needed here.
-func (s *vaneTargetFailureState) stallFrequent() bool {
-	return s.stallRate() > vaneStallFrequentThreshold
+func (s *vaneTargetFailureState) stallFrequent(now time.Time) bool {
+	// AGE: same 7-day window as lossDegraded — stale stall counts stop parking a
+	// member (#306 P2-13).
+	return s.stallRate() > vaneStallFrequentThreshold && !vaneTargetFailureStale(now, s.lastObservedAt)
 }
 
 // recordStall counts one flow settlement (round5 item 3):
@@ -438,6 +451,7 @@ func (a *Vane) recordStall(flow *vaneFlow, observation vaneConnectionCloseObserv
 	a.mu.Lock()
 	state := a.targetFailures[failureKey]
 	state = a.seedStateFromLearning(flow, state)
+	state = a.discardStaleTargetEvidenceLocked(state, now)
 	state.attemptCount = vaneSaturatingAddInt64(state.attemptCount, 1)
 	if stalled {
 		state.suspectedStallCount = vaneSaturatingAddInt64(state.suspectedStallCount, 1)
@@ -483,6 +497,25 @@ func (a *Vane) targetSnapshot(flow *vaneFlow, state vaneTargetFailureState) vane
 		SuspectedStallCount: state.suspectedStallCount,
 		LastObservedAt:      state.lastObservedAt,
 	}
+}
+
+// discardStaleTargetEvidenceLocked drops the loss/stall counters of a record
+// whose evidence aged past the 7-day window before new evidence is folded in
+// (#306 P2-13). Without it the first fresh sample inherits a weeks-old count:
+// feedLoss's decaying alpha keeps the old verdict, and the stall ratio keeps its
+// attempts, so the node stays excluded on evidence nobody can see any more. A
+// zero lastObservedAt is a brand-new record, not stale, so this is a no-op for
+// it. Called with a.mu held.
+func (a *Vane) discardStaleTargetEvidenceLocked(state vaneTargetFailureState, now time.Time) vaneTargetFailureState {
+	if !vaneTargetFailureStale(now, state.lastObservedAt) {
+		return state
+	}
+	state.lossEMA = 0
+	state.lossSamples = 0
+	state.attemptCount = 0
+	state.suspectedStallCount = 0
+	state.lastObservedAt = time.Time{}
+	return state
 }
 
 // seedStateFromLearning starts a empty live record from the restored
@@ -865,7 +898,12 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 	// §A: read the existing capability sample count before the branch — an
 	// improved verdict clears the failure record, and the count must survive.
 	capKey := vaneTargetFailureKey{target: token.targetKey, member: member}
-	prevCapSamples := a.targetFailures[capKey].capSamples
+	capPrev := a.targetFailures[capKey]
+	prevCapSamples := capPrev.capSamples
+	// AGE (#306 P2-13 review): lastObservedAt below is about to be restamped, so
+	// stale loss/stall evidence must be discarded first instead of riding along
+	// with the fresh capability sample. A stale capability count also restarts.
+	prevCapStale := vaneTargetFailureStale(now, capPrev.lastObservedAt)
 	a.recordTargetEvidenceLocked(token.targetKey, member, sample.BitsPerSecond, false, now)
 	// B.7: the verdict uses the same signal set as the low-window line. An
 	// improved verdict pins a preference and keeps the reconnect cooldown, so a
@@ -924,6 +962,10 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 	// treating a cap-only record as the oldest.
 	if sample.TotalBytes >= a.flow.minBytes {
 		state := a.targetFailures[capKey]
+		state = a.discardStaleTargetEvidenceLocked(state, now)
+		if prevCapStale {
+			prevCapSamples = 0
+		}
 		state.capBPS = sample.BitsPerSecond
 		state.capAt = now
 		state.capSamples = prevCapSamples + 1

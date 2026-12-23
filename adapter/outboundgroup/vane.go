@@ -160,7 +160,18 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 	// starting fresh — the same restamping bug recordMaxRate already fixed
 	// for the peak.
 	if !s.profileFresh(now, s.countersAt) {
+		// AGE-RESET: the counters are expired evidence. The switch-away debt was
+		// earned against those same counters, so it expires with them (#306
+		// P2-13): keeping it would let the first fresh sample inherit the old
+		// strikes. A zero countersAt is a brand-new record with no age yet — the
+		// debt there belongs to a live switch, so keep it. But a row whose only
+		// stamp is lastObservedAt (a pure-cooling row: countersAt zero) must age
+		// that debt too — otherwise the first sample after >7 days inherits the
+		// old strikes (#306 P2-13 review).
 		s.successCount, s.failureCount = 0, 0
+		if !s.countersAt.IsZero() || (!s.lastObservedAt.IsZero() && !vaneFreshness(s.lastObservedAt, now)) {
+			s.switchAway = 0
+		}
 	}
 	if success {
 		s.successCount = vaneSaturatingAdd(s.successCount, 1)
@@ -181,8 +192,11 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 // when a provider reload swaps in a new endpoint under the same name, a.nodes
 // may still hold the previous identity's state, and its debt must not count
 // against the new endpoint (#258).
-func (a *Vane) switchAwayOfLocked(name, identity string) int {
-	if state := a.nodes[name]; state != nil && state.identity == identity {
+func (a *Vane) switchAwayOfLocked(name, identity string, now time.Time) int {
+	// AGE (#306 P2-13): the debt is reputation with the same 7-day window as the
+	// counters it was earned against. A lastObservedAt older than the window is
+	// expired evidence, so the read path must not score it as a live strike.
+	if state := a.nodes[name]; state != nil && state.identity == identity && vaneFreshness(state.lastObservedAt, now) {
 		return state.switchAway
 	}
 	return 0
@@ -245,6 +259,21 @@ func vaneLearningMaximumCounterInt() int {
 		return math.MaxInt
 	}
 	return int(ceiling)
+}
+
+// vaneCounterToInt narrows a durable int64 counter to the live int without the
+// silent int64→int truncation a plain conversion causes on 32-bit builds. The
+// restore already rejects counts above vaneLearningMaximumCounter; this only
+// clamps the (positive) remainder to what int can hold on this GOARCH (#306
+// P2-11).
+func vaneCounterToInt(value int64) int {
+	if value < 0 {
+		return 0
+	}
+	if maximum := int64(vaneLearningMaximumCounterInt()); value > maximum {
+		return int(maximum)
+	}
+	return int(value)
 }
 
 // vaneSaturatingAddInt is the int flavour for the node switch-away debt and the
@@ -1117,10 +1146,10 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.StallTargets++
 		}
 		// Step 3 guard-rail tallies: pure reads of the same records.
-		if failure.lossDegraded() {
+		if failure.lossDegraded(now) {
 			snapshot.Runtime.LossDegradedTargets++
 		}
-		if failure.stallFrequent() {
+		if failure.stallFrequent(now) {
 			snapshot.Runtime.StallFrequentTargets++
 		}
 		// §A: per-target capability observation tallies (record-only).
@@ -1620,7 +1649,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			vaneCandidateScore: vaneCandidateScore{
 				name:        proxy.Name(),
 				scoreMicros: parts.total,
-				switchAway:  a.switchAwayOfLocked(proxy.Name(), identity),
+				switchAway:  a.switchAwayOfLocked(proxy.Name(), identity, now),
 			},
 			identity:               identity,
 			parts:                  parts,
@@ -2631,6 +2660,11 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
 		}
+		// AGE (#311 review blocker): restamping lastObservedAt must not revive
+		// debt whose evidence is already outside the 7-day window.
+		if !vaneFreshness(state.lastObservedAt, now) {
+			state.switchAway = 0
+		}
 		state.lastObservedAt = now
 		a.ensureNodeControlLocked(name, now)
 		return state
@@ -2652,7 +2686,19 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
 		}
+		// AGE (#311 review blocker): same window as the bound-row branch above.
+		if !vaneFreshness(state.lastObservedAt, now) {
+			state.switchAway = 0
+		}
 		state.lastObservedAt = now
+	}
+	// PERSIST (#306 P2-12 review): creating a durable learning row, advancing
+	// its LastSeen or rebinding it to a.nodes must schedule a save. Otherwise a
+	// node that only ever went through this path (a cooled node, a fresh
+	// challenger) stayed out of the next snapshot until some unrelated writer
+	// bumped the revision. Callers already hold a.mu and a.learning.mu.
+	if a.learning.store != nil {
+		a.learning.markDirtyLocked(now)
 	}
 	// A late callback for an identity that has already been replaced may append
 	// durable evidence to its old record, but it must not rebind or recreate the
