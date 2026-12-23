@@ -182,4 +182,55 @@ func forceVaneEmptyProxyCache(t *testing.T, group *Vane, provider *vaneTestProvi
 	group.providerVersions = []uint32{provider.Version()}
 	group.providerProxies = []C.Proxy{}
 	group.getProxiesMutex.Unlock()
+	require.Empty(t, group.GetProxies(false), "helper must force GetProxies to return an empty slice")
+}
+
+// Nit3 (optional): an empty decision's dial-side fence read happens before the
+// dial. A reload that lands while the fallback dial is in flight must still be
+// caught afterwards: the connection is closed and the dial reports stale.
+func TestVaneDialEmptyDecisionPostDialStaleDropsConn(t *testing.T) {
+	clock := newVaneConnTestClock()
+	owner := newVaneLearningState("vane-test", clock, nil, time.Hour, 16)
+	group, provider := newVaneGroupForTest(clock, 16, time.Hour)
+	group.attachLearningState(owner, activateVaneLearningState(owner, time.Hour, 16))
+	t.Cleanup(func() {
+		_ = group.Close()
+		dropVaneRecordedEvents(group)
+	})
+	forceVaneEmptyProxyCache(t, group, provider)
+
+	fallback := group.EmptyFallback().(*vaneTestProxy)
+	conn := &vaneConnTestConn{readFunc: func(p []byte) (int, error) { return len(p), nil }}
+	fallback.dialConn = conn
+	fallback.dialHook = func() { activateVaneLearningState(owner, time.Hour, 16) }
+
+	metadata := &C.Metadata{Host: "empty-post-dial.example", DstPort: 443, NetWork: C.TCP}
+	got, err := group.DialContext(context.Background(), metadata)
+	require.ErrorIs(t, err, errVaneStaleGroup, "a reload landing mid-dial must be caught after the empty decision's dial")
+	require.Nil(t, got)
+	require.Equal(t, 1, conn.closeCalls, "the fenced connection must be closed instead of handed out")
+}
+
+// Nit3 (optional): same post-dial fence re-check on the UDP listen path.
+func TestVaneListenPacketEmptyDecisionPostDialStaleDropsConn(t *testing.T) {
+	clock := newVaneConnTestClock()
+	owner := newVaneLearningState("vane-test", clock, nil, time.Hour, 16)
+	group, provider := newVaneGroupForTest(clock, 16, time.Hour)
+	group.attachLearningState(owner, activateVaneLearningState(owner, time.Hour, 16))
+	t.Cleanup(func() {
+		_ = group.Close()
+		dropVaneRecordedEvents(group)
+	})
+	forceVaneEmptyProxyCache(t, group, provider)
+
+	fallback := group.EmptyFallback().(*vaneTestProxy)
+	packetConn := &vanePacketConnTestFake{}
+	fallback.packetConn = packetConn
+	fallback.packetHook = func() { activateVaneLearningState(owner, time.Hour, 16) }
+
+	metadata := &C.Metadata{Host: "empty-post-listen.example", DstPort: 443, NetWork: C.UDP}
+	got, err := group.ListenPacketContext(context.Background(), metadata)
+	require.ErrorIs(t, err, errVaneStaleGroup, "a reload landing mid-listen must be caught after the empty decision's listen")
+	require.Nil(t, got)
+	require.Equal(t, 1, packetConn.closeCalls, "the fenced packet conn must be closed instead of handed out")
 }

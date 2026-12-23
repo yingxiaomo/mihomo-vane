@@ -786,10 +786,12 @@ func (a *Vane) pickFence() vanePickFence {
 
 // dialDecisionFence returns the sentinel a dial path must fail with for a
 // fenced pick decision. It also re-reads pickFence when the decision is the
-// empty (EmptyFallback) one: an empty decision can be built after the pick
-// lock is released (the no-ranked degrade), so a reload flip inside that
-// window is not captured by decision.fence. A live group's empty decision has
-// no fence and still dials the fallback unchanged.
+// empty (EmptyFallback) one: emptyFenceDecision re-reads the fence after the
+// pick locks are released, but a reload/close flip between that read (or the
+// pick returning) and the dial consuming the decision is still not captured
+// by decision.fence. The dial-side re-read narrows that window; only a flip
+// between this read and the dial call itself remains. A live group's empty
+// decision has no fence and still dials the fallback unchanged.
 func (a *Vane) dialDecisionFence(decision vanePickDecision) error {
 	switch decision.fence {
 	case vanePickClosedFence:
@@ -808,11 +810,32 @@ func (a *Vane) dialDecisionFence(decision vanePickDecision) error {
 	return nil
 }
 
+// emptyDialPostFence re-checks the fence after an empty decision's dial
+// returned a connection. dialDecisionFence's read ran before the dial; a
+// reload/close that landed while the dial was in flight must not let the
+// connection (or its post-dial bookkeeping) escape through a superseded or
+// dead group. It returns the sentinel the caller must fail with, or nil when
+// the group is still live or the decision was not the empty one.
+func (a *Vane) emptyDialPostFence(decision vanePickDecision) error {
+	if decision.proxy != a.EmptyFallback() {
+		return nil
+	}
+	switch a.pickFence() {
+	case vanePickClosedFence:
+		return errVaneClosed
+	case vanePickStaleFence:
+		return errVaneStaleGroup
+	}
+	return nil
+}
+
 // emptyFenceDecision builds the EmptyFallback decision for a pick that has no
-// usable candidate, tagging it with the current fence reason. The very early
-// returns run before the pick lock is taken, so a generation flip in that
-// window must still be reported here instead of yielding a plain empty
-// decision a dial would happily turn into the direct fallback.
+// usable candidate, tagging it with the current fence reason. Both the very
+// early returns (disableUDP / empty member list, before the pick lock is
+// taken) and the ranked-empty degrade (after the pick locks are released) can
+// race a generation flip or close, so the fence is re-read here instead of
+// yielding a plain empty decision a dial would happily turn into the direct
+// fallback.
 func (a *Vane) emptyFenceDecision() vanePickDecision {
 	return vanePickDecision{proxy: a.EmptyFallback(), fence: a.pickFence()}
 }
@@ -853,6 +876,19 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			_ = conn.Close()
 		}
 		return nil, errVaneClosed
+	}
+	if err == nil {
+		if postErr := a.emptyDialPostFence(decision); postErr != nil {
+			// LINEARIZE-EMPTY: the empty decision's dial-side fence read ran
+			// before the dial; a reload/close that landed in flight must not
+			// leak the connection or its post-dial bookkeeping.
+			grayAttempt.settle("neutral")
+			exploration.settle("exploration-neutral", "empty-post-dial-fenced")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, postErr
+		}
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
@@ -1031,6 +1067,18 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 			_ = packetConn.Close()
 		}
 		return nil, errVaneClosed
+	}
+	if err == nil {
+		if postErr := a.emptyDialPostFence(decision); postErr != nil {
+			// Same mid-listen reload/close race as DialContext: an empty
+			// decision must not hand out a packet conn after its fence flipped.
+			grayAttempt.settle("neutral")
+			exploration.settle("exploration-neutral", "empty-post-dial-fenced")
+			if packetConn != nil {
+				_ = packetConn.Close()
+			}
+			return nil, postErr
+		}
 	}
 	if err != nil {
 		neutral := vaneNeutralDialError(ctx, err)
