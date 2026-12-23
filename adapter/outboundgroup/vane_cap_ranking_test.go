@@ -111,13 +111,14 @@ func TestVaneTargetCapDemotedProbeDoesNotVetoCap(t *testing.T) {
 		"a demoted probe must not veto the older per-target cap record")
 }
 
-// FRESHNESS: a cap record older than the node's latest probe must not
-// overwrite that probe — 10 seconds of fresh probe evidence (50 Mbps, capHit
-// lower bound) outweighs a settlement from four minutes ago (300 kbps), which
-// may just have been a paused player draining a 2 MB window. Without the
-// freshness gate the cap would bench a healthy node for the rest of its TTL.
-func TestVaneTargetCapDoesNotOverrideFresherProbe(t *testing.T) {
-	group, clock, _, beta, metadata := newTargetGroupForTest(t)
+// FRESHNESS (#307 P2-6): a still-fresh cap record now OUTRANKS a newer probe.
+// The cap is the real throughput this flow got on this target (300 kbps — a
+// pause/drain or a risk-control throttle); the probe is a generic steady-rate
+// sample that cannot see the target, so a later 50 Mbps probe must NOT restore
+// the node while the cap record is still fresh. "Fresh" is
+// targetCapabilityLocked's own gate, so an EXPIRED cap still yields to a probe.
+func TestVaneTargetCapOverridesFresherProbe(t *testing.T) {
+	group, clock, alpha, beta, metadata := newTargetGroupForTest(t)
 	chain01ProductionValues(t, group, 2_000_000)
 
 	// Settle beta at 300 kbps at T0.
@@ -132,20 +133,18 @@ func TestVaneTargetCapDoesNotOverrideFresherProbe(t *testing.T) {
 		Age:           20 * time.Second,
 	}))
 
-	// Four minutes later the racing probe re-measures beta at 50 Mbps —
-	// fresher evidence, and a capHit lower bound that a paused player may
-	// have voted down.
+	// Four minutes later the racing probe re-measures beta at 50 Mbps.
 	clock.Advance(4 * time.Minute)
 	group.mu.Lock()
 	betaLease := group.memberLeaseLocked(beta.Name(), beta.identity)
 	group.mu.Unlock()
 	seedChain01Capability(t, group, betaLease, 50_000_000, clock.Now())
 
-	// Step past the no-gain rest; the probe (T0+4m) is newer than the cap
-	// record (T0), so the cap must not override it.
+	// The cap record is still fresh, so it keeps pricing beta down and alpha
+	// (the healthy alternative) wins.
 	clock.Advance(time.Minute + time.Second)
 	picked := group.pickDecision(t.Context(), metadata, vaneTransportTCP, false, true)
 	require.NotNil(t, picked.proxy)
-	require.Equal(t, beta.Name(), picked.proxy.Name(),
-		"fresher probe evidence must beat an older settlement record: without the freshness gate the 300 kbps cap from four minutes ago would bench beta for the rest of its TTL")
+	require.Equal(t, alpha.Name(), picked.proxy.Name(),
+		"a fresh real-traffic cap must outrank a newer probe (#307 P2-6); the throttled node must not be restored by the probe")
 }

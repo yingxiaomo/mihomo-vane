@@ -779,6 +779,10 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		a.mu.Unlock()
 		return nil, "stale-generation"
 	}
+	// CENSUS: the race's cap fail-open must match pick's pool, not the probe
+	// challenger subset filtered below (#306 P2-1). A capped winner is only
+	// legitimate when every healthy candidate (current included) is capped.
+	capPool := a.vaneCapPoolForLocked(proxies, vaneTransportTCP, now)
 	for _, item := range healthy {
 		proxy := item.proxy
 		identity := vaneProxyPersistentIdentity(proxy)
@@ -932,16 +936,22 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 	// pick would never choose — usually wasted at the claim guard, sometimes
 	// landing the flow on the capped node. Filter capped challengers out of
 	// the final pool, which covers both the probe and capability-cache
-	// winner paths. Fail open when every available challenger is capped,
-	// matching pick's capFallback.
-	uncapped := candidates[:0]
-	for _, candidate := range candidates {
-		if !candidate.hardCapped {
-			uncapped = append(uncapped, candidate)
+	// winner paths. capFallback must match pick's pool: if any healthy
+	// candidate (current included) is uncapped, pick would never choose a
+	// capped winner, so drop the capped ones here and refuse to race rather
+	// than commit a hint pick would reject (#306 P2-1). When capPool.fallback()
+	// is true every candidate is capped, so the fail-open pool stands.
+	if !capPool.fallback() {
+		uncapped := candidates[:0]
+		for _, candidate := range candidates {
+			if !candidate.hardCapped {
+				uncapped = append(uncapped, candidate)
+			}
 		}
-	}
-	if len(uncapped) > 0 {
 		candidates = uncapped
+		if len(candidates) == 0 {
+			return nil, "challengers-capped"
+		}
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return orderRaceCandidatesLess(candidates[i], candidates[j])

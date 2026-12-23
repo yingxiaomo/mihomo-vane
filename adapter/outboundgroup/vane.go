@@ -143,6 +143,16 @@ func vaneFreshness(at, now time.Time) bool {
 	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) < vaneProfileAgeReset
 }
 
+// vaneEvidenceFresh is vaneFreshness with a caller-supplied TTL: a timestamped
+// measurement is usable evidence at now only when it is present, no further in
+// the future than the clock-skew tolerance, and no older than ttl. The future
+// guard matters: a rolled-back or forged stamp would otherwise make
+// now.Sub(at) negative and keep "fresh" forever (targetCapabilityLocked and the
+// latency staleness check both used a bare now.Sub until #307 P2-7).
+func vaneEvidenceFresh(at, now time.Time, ttl time.Duration) bool {
+	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) <= ttl
+}
+
 func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 	// AGE-RESET: counters stamped a full window ago are expired evidence,
 	// exactly as restoreVaneProfile drops them. Folding a new sample onto
@@ -293,7 +303,7 @@ func (s *vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMet
 	// CAP-REHAB: age the latency evidence here, where the clock is known.
 	// vaneLatencyHardCapped has no clock of its own and must not hold a node
 	// capped on a spike that nothing can refresh.
-	snapshot.latencyStale = !s.latencyAt.IsZero() && now.Sub(s.latencyAt) > vaneEvidenceMaxAge
+	snapshot.latencyStale = !s.latencyAt.IsZero() && !vaneEvidenceFresh(s.latencyAt, now, vaneEvidenceMaxAge)
 	snapshot.success = s.successEstimate(now)
 	snapshot.maxRate = s.maxRateEstimate(now)
 	snapshot.duration = s.durationEstimate(now)
@@ -1320,6 +1330,59 @@ func (a *Vane) vaneSnapshotForTransportLocked(transport vaneTransport, name, ide
 	return state.snapshot(transport, now)
 }
 
+// vaneCapPool tallies the hard-cap state of one candidate pool. pick, prepare
+// and the race must all derive capFallback from the SAME pool — every healthy,
+// transport-compatible candidate, including the current node and any candidate
+// parked by cooldown or dropped by evidence admission. Deriving it from a
+// filtered subset let prepare/race call a pool "fully capped" that pick, which
+// ranks the whole pool, would never agree with — committing a hint pick then
+// refused (#306 P2-1).
+type vaneCapPool struct {
+	capped   int
+	uncapped int
+}
+
+func (p *vaneCapPool) add(hardCapped bool) {
+	if hardCapped {
+		p.capped++
+	} else {
+		p.uncapped++
+	}
+}
+
+// fallback is the fail-open verdict: every candidate in the pool is hard-capped
+// and there is at least one such candidate.
+func (p vaneCapPool) fallback() bool {
+	return p.capped > 0 && p.uncapped == 0
+}
+
+// vaneCapPoolForLocked censuses pick's pool for one transport. Callers hold
+// a.mu (and learning.mu where the snapshots need it). It mirrors pick's health
+// rule exactly: when no transport-compatible candidate is alive, pick treats
+// every candidate as healthy, so the census does too.
+func (a *Vane) vaneCapPoolForLocked(proxies []C.Proxy, transport vaneTransport, now time.Time) vaneCapPool {
+	alive := make([]bool, len(proxies))
+	hasAlive := false
+	for i, proxy := range proxies {
+		alive[i] = proxy.AliveForTestUrl(a.testURL)
+		if transport != vaneTransportUDP || proxy.SupportUDP() {
+			hasAlive = hasAlive || alive[i]
+		}
+	}
+	var pool vaneCapPool
+	for i, proxy := range proxies {
+		if transport == vaneTransportUDP && !proxy.SupportUDP() {
+			continue
+		}
+		if hasAlive && !alive[i] {
+			continue
+		}
+		identity := vaneProxyPersistentIdentity(proxy)
+		pool.add(vaneLatencyHardCapped(a.vaneSnapshotForTransportLocked(transport, proxy.Name(), identity, now, false)))
+	}
+	return pool
+}
+
 func (a *Vane) pick(metadata *C.Metadata, transport vaneTransport, touch, commit bool) C.Proxy {
 	return a.pickInternalDecision(context.Background(), metadata, transport, touch, commit, false).proxy
 }
@@ -1400,7 +1463,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	ranked := make([]vaneRankedProxy, 0, len(allProxies))
 	allCandidates := make([]vaneRankedProxy, 0, len(allProxies))
 	var capped []vaneRankedProxy
-	capFallback := false
+	var capPool vaneCapPool
 	for i, proxy := range allProxies {
 		identity := vaneProxyPersistentIdentity(proxy)
 		// SNAPSHOT-UNIFY: identity-checked live state with the learning
@@ -1484,20 +1547,18 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// cannot accidentally clear a node: unlike a probe cap-hit, this is
 		// an observed real throughput, which may legitimately be low.
 		//
-		// FRESHNESS (TARGET-CAP-VS-PROBE): the cap record must not override
-		// a probe measured after it. A probe is the race path's controlled
-		// steady-rate measurement, so a fresh probe (10s old) is stronger
-		// than a settlement from nine minutes ago that may just be a paused
-		// player draining a 2 MB window. When the node's latest probe is
-		// NEWER than the cap record the cap yields: fresh probe = the node
-		// was not recently selected for this target = the risk control did
-		// not bite it = give the healthy reading a chance to restore the
-		// node. When the cap record is the freshest evidence (equal or
-		// newer), the node was recently selected AND measured low — the risk
-		// control signature — so the cap wins. This path has no no-gain
-		// 30-minute cooldown to fall back on (weak/unclaimed settles), and
-		// a paused-player misread heals itself: once playback resumes the
-		// next settlement rewrites capAt.
+		// FRESHNESS (TARGET-CAP-VS-PROBE, #307 P2-6): a FRESH cap record
+		// always outranks the probeHint, even a probe measured after it. The
+		// cap is what this flow actually received on this target; a probe is
+		// the race path's generic steady-rate sample on the node's own line
+		// and cannot observe the target's risk control. The old rule let a
+		// newer probe suppress a still-fresh cap and restored the throttled
+		// node (a recorded 300 kbps stream resurfaced at the 50 Mbps probe).
+		// "Fresh" is targetCapabilityLocked's own gate (capSamples>0, capAt
+		// within vaneTargetEvidenceTTL, identity current), so an EXPIRED cap
+		// record still yields to the probe exactly as before. A paused-player
+		// misread heals itself: once playback resumes the next settlement
+		// rewrites capAt.
 		//
 		// Key alignment with the settle writer: settleTargetHandoff writes
 		// capKey = {target: token.targetKey} (the flow's target-state key,
@@ -1526,19 +1587,18 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				// targetCapabilityLocked already gates the record on fresh
 				// capAt and capSamples>0. The evidence TTL equals the probe
 				// TTL, so a fresh record grades at confidence 1 here (the
-				// fade window never comes into play). Compare capAt against
-				// the node's newest probe observedAt: a cap recorded BEFORE
-				// that probe must not silence it.
-				capAt := a.targetFailures[vaneTargetFailureKey{target: targetCapKey, member: lease}].capAt
-				// A demoted probe is no probe evidence at all (the scoring
-				// branch above already reads it that way): real traffic
-				// came in far below the probe claim, so it must not veto
-				// the older per-target cap record the way a fresh healthy
-				// probe does.
-				if !capFound || latestCap.demoted || !capAt.Before(latestCap.observedAt) {
-					logBPS := vaneLogClamp(capBPS, 8_192, 1_000_000_000)
-					snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
-				}
+				// fade window never comes into play).
+				//
+				// TARGET-CAP-VS-PROBE (#307 P2-6): a fresh per-target
+				// real-traffic cap ALWAYS outranks the probeHint, even one
+				// measured AFTER it. The cap is what this very flow actually
+				// received on this target; a probe is a generic steady-rate
+				// sample that cannot see the target's risk control. The old
+				// rule let a newer probe suppress the cap and restored the
+				// throttled node the cap had demoted. A demoted probe remains
+				// no probe evidence at all, so it still cannot veto the cap.
+				logBPS := vaneLogClamp(capBPS, 8_192, 1_000_000_000)
+				snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
 			}
 		}
 		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}
@@ -1576,6 +1636,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		if transport == vaneTransportUDP && !proxy.SupportUDP() {
 			continue
 		}
+		capPool.add(hardCapped)
 		if hardCapped {
 			capped = append(capped, candidate)
 			continue
@@ -1584,11 +1645,12 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	}
 
 	// The hard cap is fail-open only when every healthy, transport-compatible
-	// candidate is capped. Keep this explicit: ranked/capped lengths are changed
-	// by cooldown ordering and must not be used to infer the fallback state.
+	// candidate is capped. capPool is the single census shared with prepare and
+	// the race (vaneCapPool); ranked/capped lengths are changed by the transport
+	// filter and must not be used to infer the fallback state.
+	capFallback := capPool.fallback()
 	if len(ranked) == 0 {
 		ranked = capped
-		capFallback = len(ranked) > 0
 	}
 	// Without the UDP filter above, every candidate can be skipped (UDP pick,
 	// no UDP-capable node), leaving both queues empty. Degrade instead of

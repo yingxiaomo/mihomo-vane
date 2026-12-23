@@ -137,18 +137,25 @@ func TestVaneLatencyCapRacePoolRefusesCappedChallenger(t *testing.T) {
 		name       string
 		betaMS     float64
 		gammaMS    float64
+		capCurrent bool // the current node is capped too, so the whole pick pool is
 		withTarget bool // both carry target evidence, gamma the better one
 		want       string
 		wantSource string
 	}{
 		{name: "capped node has the fastest cached proof", betaMS: 100, gammaMS: 900, want: "beta", wantSource: "capability-cache"},
 		{name: "capped node has the best target evidence", betaMS: 100, gammaMS: 900, withTarget: true, want: "beta", wantSource: "target-evidence"},
-		{name: "every challenger capped fails open", betaMS: 950, gammaMS: 900, want: "gamma", wantSource: "capability-cache"},
+		{name: "every candidate capped fails open", betaMS: 950, gammaMS: 900, capCurrent: true, want: "gamma", wantSource: "capability-cache"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			group, clock, _, beta, gamma := newVaneRacingEvidenceGroup(t)
+			group, clock, alpha, beta, gamma := newVaneRacingEvidenceGroup(t)
 			request := newVaneRaceRequestForTest(t, group, &C.Metadata{Host: "rr-cap.googlevideo.com", DstPort: 443, NetWork: C.TCP})
+			// The fail-open case needs the CURRENT node capped as well: pick's
+			// capFallback is over the whole pool, so an uncapped current would
+			// (correctly) forbid racing to a capped challenger (#306 P2-1).
+			if test.capCurrent {
+				seedRaceLatency(group, clock, 950, alpha)
+			}
 			var probes atomic.Int32
 			group.racing.probe = func(context.Context, C.Proxy, *url.URL, int64) vaneProbeResult {
 				probes.Add(1)
