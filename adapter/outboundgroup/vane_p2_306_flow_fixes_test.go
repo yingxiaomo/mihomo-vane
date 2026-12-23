@@ -216,12 +216,24 @@ func TestVaneP2SegmentMaxAgeEmptyWindowKeepsRealTrickle(t *testing.T) {
 	require.Equal(t, int64(16*1024), gotBytes,
 		"the stale window reports the segment's own byte count")
 
-	_, _, _, _, _, flow, _, _, _, _ := newValveRig(t, 2_000_000)
+	group, _, _, _, _, flow, _, _, _, _ := newValveRig(t, 2_000_000)
+
+	// From a zero streak the stale trickle must not start one. Under the old
+	// zeroed bytes this window counts as empty and lifts the streak to 1.
+	flow.noteEmptyWindow(gotBytes, gotAge)
+	require.Zero(t, vaneP2ValveStreak(flow),
+		"a real trickle in the stale window must not count toward the valve")
+	require.Zero(t, valveEventCount(t, group), "the valve must not fire on a real trickle")
+
+	// From a pre-existing streak it must clear it via the RATE branch, not by
+	// incrementing to the threshold and firing the valve (which also resets to 0).
 	flow.noteEmptyWindow(0, vaneThroughputWindow)
 	require.Equal(t, 1, vaneP2ValveStreak(flow))
 	flow.noteEmptyWindow(gotBytes, gotAge)
 	require.Zero(t, vaneP2ValveStreak(flow),
 		"a real trickle in the stale window must clear the streak, not count as empty")
+	require.Zero(t, valveEventCount(t, group),
+		"the streak must clear via the rate gate, not by triggering the valve")
 }
 
 // #307 P2-2: an unmeasured capacity verdict must only clear the pending marker.
