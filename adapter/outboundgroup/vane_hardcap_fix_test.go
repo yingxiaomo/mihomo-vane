@@ -267,12 +267,25 @@ func TestVaneHashPinCappedParityWithUnhealthyUncapped(t *testing.T) {
 	require.NotEqual(t, "d", picked.Name())
 
 	proxies := group.GetProxies(false)
-	group.mu.Lock()
-	group.learning.mu.Lock()
-	got := group.hashPinnedCurrentLocked(metadata.Host, metadata.DstPort, picked.Name(), proxies, metadata, now)
-	group.learning.mu.Unlock()
-	group.mu.Unlock()
-	require.True(t, got, "all healthy candidates capped + one unhealthy uncapped must fail open like pick")
+	// Exactly one healthy candidate is the pin: with the fail-open broken
+	// every capped candidate reads unusable and none is pinned; with the
+	// unhealthy node counted as uncapped the same happens. The old form
+	// only checked the pick, which could pass without pinning anyone.
+	pinned := 0
+	for _, name := range []string{"a", "b", "c", "d"} {
+		group.mu.Lock()
+		group.learning.mu.Lock()
+		got := group.hashPinnedCurrentLocked(metadata.Host, metadata.DstPort, name, proxies, metadata, now)
+		group.learning.mu.Unlock()
+		group.mu.Unlock()
+		if name == "d" {
+			require.False(t, got, "the unhealthy node is never the pin")
+		} else if got {
+			pinned++
+		}
+	}
+	require.Equal(t, 1, pinned,
+		"all healthy candidates capped + one unhealthy uncapped must fail open like pick")
 }
 
 // HARD-CAP-HASHPIN-02: hashPinnedCurrentLocked reads the unified snapshot, so
