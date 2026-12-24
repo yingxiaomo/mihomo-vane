@@ -18,6 +18,12 @@ const (
 	vaneChurnMaxDownloadBytes = int64(1024)
 	vaneChurnMaxLifetime      = 30 * time.Second
 	vaneChurnMaxStates        = 4096
+	// vaneChurnPruneInterval throttles the whole-table expiry sweep
+	// (#270 item 84): it ran on every tiny close, O(states) under
+	// churnMu, to delete entries the readers already ignore by cutoff.
+	// Once per interval is plenty for a five-minute window; the state
+	// cap still bounds memory between sweeps.
+	vaneChurnPruneInterval = 30 * time.Second
 )
 
 type vaneChurnKey struct {
@@ -156,6 +162,11 @@ func (a *Vane) observeChurnClose(candidate, identity string, metadata *C.Metadat
 }
 
 func (a *Vane) pruneChurnLocked(now time.Time) {
+	if !a.churnPrunedAt.IsZero() && !now.Before(a.churnPrunedAt) &&
+		now.Sub(a.churnPrunedAt) < vaneChurnPruneInterval {
+		return
+	}
+	a.churnPrunedAt = now
 	cutoff := now.Add(-vaneChurnWindow)
 	for key, state := range a.churn {
 		if state == nil || !state.lastUpdated.After(cutoff) {

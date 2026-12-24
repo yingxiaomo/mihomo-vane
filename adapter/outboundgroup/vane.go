@@ -153,6 +153,17 @@ func vaneEvidenceFresh(at, now time.Time, ttl time.Duration) bool {
 	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) <= ttl
 }
 
+// vaneFutureStamped reports whether at is further in the future than the
+// clock-skew tolerance. Freshness checks written as a bare now.Sub(at) < ttl
+// read a far-future stamp as a negative age and keep it "fresh" until the
+// wall clock catches up (#270 item 22: capability, liveness and paced
+// verdicts all did this, while profile/cumul evidence already went through
+// vaneFreshness). Callers with their own comparison shape add this guard
+// instead of re-deriving the tolerance.
+func vaneFutureStamped(at, now time.Time) bool {
+	return at.After(now.Add(vaneFutureStampTolerance))
+}
+
 func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 	// AGE-RESET: counters stamped a full window ago are expired evidence,
 	// exactly as restoreVaneProfile drops them. Folding a new sample onto
@@ -543,6 +554,8 @@ type Vane struct {
 
 	churnMu sync.Mutex
 	churn   map[vaneChurnKey]*vaneChurnState
+	// churnPrunedAt throttles the O(n) churn table sweep (see pruneChurnLocked).
+	churnPrunedAt time.Time
 
 	// Per-node live flow counts are kept on their own lock —
 	// the counter churns per connection while a.mu guards selection state.
@@ -1374,14 +1387,22 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	}
 	a.racingRuntime.mu.Lock()
 	for _, capability := range a.racingRuntime.capabilities {
-		if !capability.observedAt.IsZero() && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
+		if !capability.observedAt.IsZero() && !vaneFutureStamped(capability.observedAt, now) && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
 			snapshot.Runtime.CapabilityCache++
 		}
 	}
+	// Rollover before reading: a snapshot taken in a new budget hour must
+	// not report last hour's used bytes as this hour's spend just because
+	// no probe has reserved since the boundary (#270 item 24).
+	a.rolloverRaceBudgetLocked(now)
 	snapshot.Runtime.RacingBudgetStartedAt = a.racingRuntime.budget.startedAt
 	snapshot.Runtime.RacingBudgetUsedBytes = a.racingRuntime.budget.used
 	snapshot.Runtime.RacingBudgetReservedBytes = a.racingRuntime.budget.reserved
 	snapshot.Runtime.RacingBudgetResets = a.racingRuntime.budgetResets
+	snapshot.Runtime.RacingCapacityUsedBytes = a.racingRuntime.budget.capacityUsed
+	snapshot.Runtime.RacingCapacityReservedBytes = a.racingRuntime.budget.capacityReserved
+	snapshot.Runtime.RacingReprobeUsedBytes = a.racingRuntime.budget.reprobeUsed
+	snapshot.Runtime.RacingReprobeReservedBytes = a.racingRuntime.budget.reprobeReserved
 	a.racingRuntime.mu.Unlock()
 	snapshot.Runtime.ActiveChurnStates = a.activeChurnStates(now)
 	snapshot.GrayFailure = a.gray.snapshot(snapshot.GrayFailure)
@@ -2715,7 +2736,7 @@ func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS flo
 	// AGE-GUARD: a record older than the fresh TTL is no longer probe
 	// evidence for admission, so real traffic must not rewrite it (that
 	// would keep a stale claim alive under a demoted flag).
-	if ok && !rec.observedAt.IsZero() && now.Sub(rec.observedAt) > vaneRacingCapabilityTTL {
+	if ok && !rec.observedAt.IsZero() && (vaneFutureStamped(rec.observedAt, now) || now.Sub(rec.observedAt) > vaneRacingCapabilityTTL) {
 		return
 	}
 	if ok && rec.lowerBoundBPS > 2*observedBPS {

@@ -434,41 +434,47 @@ func (o *vaneGrayObserver) snapshot(persisted VaneDiagnosticGrayFailure) VaneDia
 	longStart := bucketStart.Add(-vaneGrayLongWindow + vaneGrayBucketWidth)
 	endExclusive := bucketStart.Add(vaneGrayBucketWidth)
 
+	// Aggregate the two windows under the lock instead of deep-copying
+	// every series' bucket map (#270 item 83): the snapshot only needs
+	// per-series sums, so the lock hold is plain addition over the
+	// in-window buckets with no allocation, and the level/sort work
+	// below runs unlocked on the aggregates.
+	type aggregate struct {
+		candidate   string
+		identity    string
+		transport   vaneTransport
+		shortWindow VaneDiagnosticGrayWindow
+		longWindow  VaneDiagnosticGrayWindow
+	}
 	o.mu.Lock()
-	states := make([]vaneGraySeriesState, 0, len(o.series))
+	states := make([]aggregate, 0, len(o.series))
 	for _, state := range o.series {
 		if state == nil {
 			continue
 		}
-		copied := vaneGraySeriesState{
-			candidate: state.candidate,
-			identity:  state.identity,
-			transport: state.transport,
-			buckets:   make(map[int64]*vaneGrayBucket, len(state.buckets)),
+		agg := aggregate{
+			candidate:   state.candidate,
+			identity:    state.identity,
+			transport:   state.transport,
+			shortWindow: VaneDiagnosticGrayWindow{Start: shortStart, EndExclusive: endExclusive},
+			longWindow:  VaneDiagnosticGrayWindow{Start: longStart, EndExclusive: endExclusive},
 		}
-		for timestamp, bucket := range state.buckets {
-			if bucket == nil {
+		for _, bucket := range state.buckets {
+			if bucket == nil || bucket.start.Before(longStart) || !bucket.start.Before(endExclusive) {
 				continue
 			}
-			bucketCopy := *bucket
-			copied.buckets[timestamp] = &bucketCopy
+			addVaneGrayBucket(&agg.longWindow, bucket)
+			if !bucket.start.Before(shortStart) {
+				addVaneGrayBucket(&agg.shortWindow, bucket)
+			}
 		}
-		states = append(states, copied)
+		states = append(states, agg)
 	}
 	o.mu.Unlock()
 
 	for _, state := range states {
-		shortWindow := VaneDiagnosticGrayWindow{Start: shortStart, EndExclusive: endExclusive}
-		longWindow := VaneDiagnosticGrayWindow{Start: longStart, EndExclusive: endExclusive}
-		for _, bucket := range state.buckets {
-			if bucket.start.Before(longStart) || !bucket.start.Before(endExclusive) {
-				continue
-			}
-			addVaneGrayBucket(&longWindow, bucket)
-			if !bucket.start.Before(shortStart) {
-				addVaneGrayBucket(&shortWindow, bucket)
-			}
-		}
+		shortWindow := state.shortWindow
+		longWindow := state.longWindow
 		finishVaneGrayWindow(&shortWindow)
 		finishVaneGrayWindow(&longWindow)
 		if longWindow.Attempt.Denominator == 0 && longWindow.Close.Denominator == 0 {

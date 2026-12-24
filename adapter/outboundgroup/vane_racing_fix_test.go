@@ -346,7 +346,8 @@ func TestVaneRacingProbeCursorIgnoresCanceledRound(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	group.racingRuntime.mu.Lock()
 	require.Equal(t, cursor, group.racingRuntime.probeCursors[request.targetKey])
-	require.Equal(t, int64(2*1024), group.racingRuntime.budget.used, "cancellation still charges actual bytes")
+	require.Equal(t, 2*vaneProbeFailureFloorBytes+2*1024, group.racingRuntime.budget.used,
+		"first round zero-byte failures pay the floor; cancellation still charges actual bytes")
 	group.racingRuntime.mu.Unlock()
 }
 
@@ -385,7 +386,9 @@ func TestVaneRacingProbeCursorStateBoundedAndExpires(t *testing.T) {
 	budget := group.racingRuntime.budget
 	group.racingRuntime.mu.Unlock()
 	require.Equal(t, 1, count, "a new target must also reclaim expired cursors for other targets")
-	require.Zero(t, budget.used)
+	// Every round's two zero-byte failures pay the failure floor
+	// (#270 item 80); reservations all settle.
+	require.Equal(t, int64(vaneTargetStateLimit+18)*2*vaneProbeFailureFloorBytes, budget.used)
 	require.Zero(t, budget.reserved)
 }
 

@@ -283,8 +283,9 @@ func (a *Vane) markReprobeAttempt(member vaneMemberLease, now time.Time) (uint64
 func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, candidate vaneReprobeCandidate, ticket vaneBudgetTicket, attempt uint64) {
 	// No extra timeout wrapper: probeVaneCapability already bounds itself
 	// with vaneRacingProbeTimeout, and ctx carries group Close.
+	startedAt := a.clock.Now()
 	result := a.racing.probe(ctx, candidate.proxy, a.racing.url, ticket.bytes)
-	a.settleReprobeBudget(ticket, result.bytes)
+	a.settleReprobeBudget(ticket, vaneProbeChargeBytes(ticket, result))
 
 	a.racingRuntime.mu.Lock()
 	token, stillOwned := a.racingRuntime.reprobeInFlight[candidate.member]
@@ -347,14 +348,15 @@ func (a *Vane) probeReprobeCandidate(ctx context.Context, generation uint64, can
 				// Deliberately not observeThroughput: a controlled probe is not
 				// passive traffic, and writing both would double-count one
 				// measurement into the learned estimate and the 7-day peak.
-				a.racingRuntime.capabilities[candidate.member] = vaneCapabilityRecord{
+				// Newer-measurement guard (#270 item 23): a race
+				// probe that landed during this re-probe is fresher
+				// evidence; this older window must not overwrite it.
+				recorded = a.recordCapabilityLocked(candidate.member, vaneCapabilityRecord{
 					lowerBoundBPS: result.lowerBoundBPS,
 					bytes:         result.bytes,
 					capHit:        result.capHit,
 					observedAt:    now,
-				}
-				a.pruneCapabilitiesLocked(now)
-				recorded = true
+				}, startedAt)
 			}
 		}
 		a.racingRuntime.mu.Unlock()
