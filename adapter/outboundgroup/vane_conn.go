@@ -430,15 +430,17 @@ func (c *vaneObservedConn) pendingBacklog() int64 {
 	return c.readBytes - c.deliveredBytes
 }
 
-// LAST-READ: the zero value means "nothing has arrived yet", which the flow
-// watchdog reports as such instead of pretending the flow is fresh.
-func (c *vaneObservedConn) lastReadTime() time.Time {
+// LAST-READ: the zero time means "nothing has arrived yet", which the flow
+// watchdog reports as such instead of pretending the flow is fresh. The byte
+// total rides along so a synthetic stall window books the bytes that really
+// arrived instead of the last qualified sample's stale cumulative total.
+func (c *vaneObservedConn) lastReadStats() (time.Time, int64) {
 	if c == nil {
-		return time.Time{}
+		return time.Time{}, 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lastReadAt
+	return c.lastReadAt, c.totalReadBytes
 }
 
 func (c *vaneObservedConn) UnwrapReader() (io.Reader, []N.CountFunc) {
