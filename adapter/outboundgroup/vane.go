@@ -138,7 +138,10 @@ const vaneFutureStampTolerance = 5 * time.Minute
 // vaneFreshness reports whether a profile/cumul stamp is usable evidence at
 // now: present, no further in the future than the clock-skew tolerance, and no
 // older than the profile window. The live paths and the restore paths must use
-// this one predicate — they disagreed before #299.
+// this one predicate — they disagreed before #299. The decay-layer restore
+// gate checks the same tolerance (vaneFutureStampTolerance) without the age
+// window: an old decay layer is harmless because it decays to nothing, but a
+// far-future stamp would freeze it at full weight.
 func vaneFreshness(at, now time.Time) bool {
 	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) < vaneProfileAgeReset
 }

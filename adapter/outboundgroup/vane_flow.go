@@ -2622,6 +2622,14 @@ func (a *Vane) nodeCoolingForIdentityLocked(name, identity string, now time.Time
 // or charge the ledger: its verdict would steer the successor's picks. Same
 // fence the target commit and the racing settlement already apply. Caller
 // holds a.mu and a.learning.mu.
+//
+// OBSERVE-EXEMPT (#270 item 13, verified by design): the pure observation
+// writers (observeConnect/Response/Throughput, recordCumulativeLoss,
+// recordLatency) deliberately do NOT take this fence. A retired generation's
+// in-flight connections still produce real measurements of the shared node,
+// and fencing them would discard that evidence; only verdicts that steer
+// the successor (cooling, ledger, target commit, racing settlement) are
+// fenced. Do not "fix" the asymmetry without revisiting that decision.
 func (a *Vane) sharedStateWritableLocked() bool {
 	return !a.closed && a.learningGeneration == a.learning.generation
 }
