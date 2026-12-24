@@ -132,6 +132,37 @@ func TestVaneLearningSurvivesRealProcessRestart(t *testing.T) {
 			vane := proxy.Adapter().(*outboundgroup.Vane)
 			learning := vane.VaneDiagnostics().LearningPersistence
 			require.Greater(t, learning.RestoredNodes, 0, "the child must load durable node evidence before selection")
+			// Now/Unwrap deliberately show the cheap display view (anchor or
+			// first live member), not a ranked pick (#313 PR-F item 69), so a
+			// fresh process must exercise the real dial path to prove restored
+			// evidence steers the first selection. The listener is local and
+			// both direct members could reach it; the assertion is on the
+			// committed anchor, not on dial success alone.
+			reservation, err := net.Listen("tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			address := reservation.Addr().String()
+			port := uint16(reservation.Addr().(*net.TCPAddr).Port)
+			require.NoError(t, reservation.Close())
+			listener, err := net.Listen("tcp4", address)
+			require.NoError(t, err)
+			defer listener.Close()
+			accepted := make(chan struct{})
+			go func() {
+				conn, acceptErr := listener.Accept()
+				if acceptErr == nil {
+					_ = conn.Close()
+				}
+				close(accepted)
+			}()
+			metadata := &C.Metadata{NetWork: C.TCP, DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: port}
+			conn, err := proxy.DialContext(context.Background(), metadata)
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+			select {
+			case <-accepted:
+			case <-time.After(3 * time.Second):
+				t.Fatal("direct beta connection was not accepted")
+			}
 			require.Equal(t, "beta", proxy.Unwrap(nil, false).Name(), "fresh process must restore evidence before the first selection; diagnostics=%s persistence=%+v", diagnostics, learning)
 			Shutdown()
 		case "cold":
