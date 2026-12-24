@@ -271,9 +271,24 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	// handshake's verdict is cached for the next tick.
 	done := make(chan bool, 1)
 	go func() {
+		// 18: a panicking handshake must still settle the pending mark and
+		// answer the waiter (as not-alive), not crash the process or leave
+		// the mark to expire on its own.
+		alive := false
+		defer func() {
+			if r := recover(); r != nil {
+				vaneLogGoroutinePanic("liveness handshake", r)
+				a.racingRuntime.mu.Lock()
+				if claim, ok := a.racingRuntime.livenessPending[cacheKey]; ok && claim.token == token {
+					delete(a.racingRuntime.livenessPending, cacheKey)
+				}
+				a.racingRuntime.mu.Unlock()
+				done <- false
+			}
+		}()
 		hctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 		defer cancel()
-		alive := proxy != nil && a.racing.liveness(hctx, proxy, f.target, f.port)
+		alive = proxy != nil && a.racing.liveness(hctx, proxy, f.target, f.port)
 		// OWNERSHIP + VERDICT: one critical section. A handshake that still
 		// holds the pending mark clears it and writes its verdict without
 		// dropping racingRuntime.mu, so no new claim can slip in between the
@@ -470,6 +485,9 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 			f.verifying = false
 			f.mu.Unlock()
 		}()
+		// 18: a panic anywhere below (verdict application included) must
+		// not crash the process; verifying still clears via the defer above.
+		defer vaneRecoverGoroutine("capacity collector")
 		probeTimeout := a.racingRuntime.capacityProbeTimeout
 		if probeTimeout <= 0 {
 			probeTimeout = vaneRacingProbeTimeout
@@ -507,7 +525,17 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				// buffered probeDone channel with no collector left to read
 				// it, so it is never booked (no double charge).
 				probeDone := make(chan vaneProbeResult, 1)
-				go func() { probeDone <- a.racing.capacity(ctx, proxy, a.racing.url, ticket.bytes) }()
+				go func() {
+					// 18: a panicking probe answers invalid at once instead
+					// of leaving the collector to wait out the abandon bound.
+					defer func() {
+						if r := recover(); r != nil {
+							vaneLogGoroutinePanic("capacity probe", r)
+							probeDone <- vaneProbeResult{reason: "probe-panic"}
+						}
+					}()
+					probeDone <- a.racing.capacity(ctx, proxy, a.racing.url, ticket.bytes)
+				}()
 				select {
 				case result := <-probeDone:
 					a.settleCapacityBudget(ticket, result.bytes)

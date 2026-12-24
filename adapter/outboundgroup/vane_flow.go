@@ -586,6 +586,15 @@ func (a *Vane) trackFlow(flow *vaneFlow) {
 	}
 	a.flowSet[flow] = struct{}{}
 	a.flowsMu.Unlock()
+	a.startWatchdog()
+}
+
+// startWatchdog launches the group's single stall ticker on first use and
+// publishes its exit channel before the goroutine starts, so Close can
+// always wait for it. Every starter must go through here: registerHandoff
+// used to launch the loop bare, and when it won the Once, watchdogDone
+// stayed nil and Close waited for nothing (16).
+func (a *Vane) startWatchdog() {
 	a.watchdogOnce.Do(func() {
 		done := make(chan struct{})
 		a.watchdogMu.Lock()
@@ -606,6 +615,21 @@ func (a *Vane) forgetFlow(flow *vaneFlow) {
 	a.flowsMu.Lock()
 	delete(a.flowSet, flow)
 	a.flowsMu.Unlock()
+}
+
+// vaneRecoverGoroutine is the deferred panic guard for Vane's background
+// goroutines (18): only the policy action had a recover, so a panic in a
+// watchdog worker or a capacity/liveness probe crashed the whole process.
+// Recover and log; the caller arranges its own cleanup (deferred Done /
+// verifying clear / result send) so state still settles.
+func vaneRecoverGoroutine(name string) {
+	if r := recover(); r != nil {
+		vaneLogGoroutinePanic(name, r)
+	}
+}
+
+func vaneLogGoroutinePanic(name string, r any) {
+	log.Warnln("Vane: %s goroutine panicked (%v); recovered", name, r)
 }
 
 // flowWatchdogLoop is the group's single stall ticker. It stops when the
@@ -670,6 +694,7 @@ func (a *Vane) runFlowWatchdogTick(now time.Time) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer vaneRecoverGoroutine("watchdog worker")
 			for {
 				select {
 				case <-ctx.Done():
@@ -1092,9 +1117,19 @@ func (f *vaneFlow) submitPolicyAction(action vanePolicyAction, delivered bool) {
 	submitter := f.policySubmitter
 	aborted := f.aborted
 	f.mu.Unlock()
-	if !aborted && submitter != nil {
-		submitter(action, delivered)
+	if aborted || submitter == nil {
+		// 54: never discard a decided action silently.
+		reason := "no-submitter"
+		if aborted {
+			reason = "already-aborted"
+		}
+		f.group.diagnostics.record(vaneDiagnosticRecord{
+			kind: "reconnect-rejected", reason: reason, target: f.target,
+			bucket: f.targetKey.target, port: f.port, from: f.candidate,
+		})
+		return
 	}
+	submitter(action, delivered)
 }
 
 // effectiveDemandLocked is the demand the buffer credit is judged against:
@@ -2004,12 +2039,32 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 			})
 			return false
 		}
+		// 89: the closed/aborted read at the top raced the commit — the
+		// flow could close (or commit via a sibling) in between and this
+		// plan would still write a handoff for a dead connection. Recheck
+		// and commit under f.mu so markClosed/abort cannot interleave;
+		// lock order f.mu -> a.mu matches siblingCloseAction.
+		f.mu.Lock()
+		if f.closed || f.aborted {
+			f.mu.Unlock()
+			f.group.diagnostics.record(vaneDiagnosticRecord{
+				kind: "reconnect-rejected", reason: "closed-before-commit", handoffID: plan.raceID,
+				leaseID: vaneRaceLeaseID(plan.generation, plan.raceID), target: f.target,
+				bucket: f.targetKey.target, port: f.port, from: f.candidate, to: plan.challenger,
+				bps: sample.BitsPerSecond,
+			})
+			return false
+		}
 		commitReason := ""
 		if targetCommit {
 			commitReason = f.group.commitTargetHandoff(plan)
 		} else {
 			commitReason = f.group.commitReconnectDetailed(plan)
 		}
+		if commitReason == "" {
+			f.abortLocked()
+		}
+		f.mu.Unlock()
 		if commitReason != "" {
 			f.group.diagnostics.record(vaneDiagnosticRecord{
 				kind: "reconnect-rejected", reason: commitReason, handoffID: plan.raceID,
@@ -2019,9 +2074,6 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 			})
 			return false
 		}
-		f.mu.Lock()
-		f.abortLocked()
-		f.mu.Unlock()
 		// FANOUT: also close degraded siblings on the node we just left, so
 		// parallel streams do not stay stalled after a switch. Each sibling
 		// rechecks its own evidence; healthy or unmeasured flows stay open.
