@@ -240,7 +240,10 @@ func vaneDiagnosticTransportProfile(p *vaneThroughputProfile, now time.Time) Van
 	}
 	if peak, ok := p.peak(now); ok {
 		transport.PeakBPS = peak
-		transport.PeakAt = p.peakAt
+		if !p.peakAt.IsZero() {
+			peakAt := p.peakAt
+			transport.PeakAt = &peakAt
+		}
 	}
 	profile := p.hourProfile()
 	transport.Hours = profile[:]

@@ -395,6 +395,26 @@ type vaneRacingRuntime struct {
 	capacityFailAt map[vaneCapNameIdentity]time.Time
 }
 
+// vaneRacingURLForDiagnostics renders the racing endpoint for the diagnostics
+// payload without its query string: a user-supplied endpoint may carry a
+// token in the query, and the payload is served over the controller API.
+// The path stays, plus a marker that a query exists, so the endpoint is
+// still identifiable.
+func vaneRacingURLForDiagnostics(endpoint *url.URL) string {
+	if endpoint == nil {
+		return ""
+	}
+	redacted := *endpoint
+	if redacted.RawQuery != "" {
+		redacted.RawQuery = ""
+		redacted.ForceQuery = true
+	}
+	redacted.Fragment = ""
+	redacted.RawFragment = ""
+	redacted.User = nil
+	return redacted.String()
+}
+
 func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 	config := vaneRacingConfig{budgetBytesHour: vaneDefaultRacingBudgetMBHour * 1024 * 1024}
 	rawURL := strings.TrimSpace(option.RacingURL)
@@ -402,11 +422,34 @@ func newVaneRacingConfig(option VaneOption) (vaneRacingConfig, error) {
 		rawURL = vaneDefaultRacingURL
 	}
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Hostname() == "" {
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" || parsed.User != nil || parsed.Hostname() == "" || parsed.Opaque != "" {
 		return vaneRacingConfig{}, fmt.Errorf("racing-url must be a complete HTTPS URL without userinfo")
 	}
-	if parsed.Fragment != "" {
+	parsed.Scheme = "https"
+	if parsed.Fragment != "" || strings.Contains(rawURL, "#") {
 		return vaneRacingConfig{}, fmt.Errorf("racing-url must not contain a fragment")
+	}
+	// The host must be a name or address a TLS dial can actually reach: an
+	// out-of-range port, an underscore/space host or a malformed IP literal
+	// used to load fine and then fail every probe as if the nodes were bad.
+	if port := parsed.Port(); port != "" {
+		number, err := strconv.Atoi(port)
+		if err != nil || number < 1 || number > 65535 {
+			return vaneRacingConfig{}, fmt.Errorf("racing-url port %q is out of range", port)
+		}
+	}
+	if host := parsed.Hostname(); net.ParseIP(host) == nil {
+		if _, valid := normalizeVaneDomain(host); !valid || strings.Contains(host, "_") {
+			return vaneRacingConfig{}, fmt.Errorf("racing-url host %q is not a valid domain or IP address", host)
+		}
+	}
+	if _, err := url.ParseQuery(parsed.RawQuery); err != nil {
+		return vaneRacingConfig{}, fmt.Errorf("racing-url query is malformed: %w", err)
+	}
+	if raw := parsed.Query().Get("bytes"); raw != "" {
+		if size, err := strconv.ParseInt(raw, 10, 64); err != nil || size <= 0 {
+			return vaneRacingConfig{}, fmt.Errorf("racing-url bytes=%q must be a positive integer", raw)
+		}
 	}
 	config.url = parsed
 	// A short body caps what a probe can measure however fast the line is:

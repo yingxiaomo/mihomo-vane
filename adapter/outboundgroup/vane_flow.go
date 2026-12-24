@@ -324,7 +324,7 @@ func (a *Vane) flowKeyForTarget(target string, port uint16) vaneFlowKey {
 	if key := a.targetScopeKey(target, port); key.target != "" {
 		return key
 	}
-	return vaneFlowKey{target: target, port: port}
+	return vaneFlowKey{target: vaneHostScope(target), port: port}
 }
 
 // budgetKeyForTarget keys the switch quota by the raw host, not the family
@@ -332,7 +332,7 @@ func (a *Vane) flowKeyForTarget(target string, port uint16) vaneFlowKey {
 // shard cannot spend the budget its siblings need. Hints and sibling matching
 // stay bucket-scoped; only the quota is per host.
 func budgetKeyForTarget(host string, port uint16) vaneFlowKey {
-	return vaneFlowKey{target: host, port: port}
+	return vaneFlowKey{target: vaneHostScope(host), port: port}
 }
 
 // reconnectFloorLocked is the absolute floor a rescue candidate must clear.
@@ -542,7 +542,7 @@ func newVaneFlowWithIdentity(group *Vane, candidate string, metadata *C.Metadata
 	targetScoped := scopeKey.target != ""
 	targetKey := scopeKey
 	if !targetScoped {
-		targetKey = vaneFlowKey{target: target, port: port}
+		targetKey = vaneFlowKey{target: vaneHostScope(target), port: port}
 	}
 	targetStateKey := group.flowStateKeyForTarget(target, port)
 	flow := &vaneFlow{group: group, candidate: candidate, target: target, port: port, targetKey: targetKey, targetStateKey: targetStateKey, targetScoped: targetScoped, createdAt: group.clock.Now(), identity: identity, nodeEpoch: nodeEpoch}
@@ -3603,7 +3603,7 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 	host := normalizeVaneTarget(target)
 	for _, domain := range a.flow.domains {
 		if host == domain || strings.HasSuffix(host, "."+domain) {
-			return vaneFlowKey{target: domain, port: port}
+			return vaneFlowKey{target: vaneScopeDomainSuffixPrefix + domain, port: port}
 		}
 	}
 	// Match metadata is built lazily: plain-domain and GEOSITE scopes never
@@ -3622,7 +3622,7 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 			metadata = vaneScopeMetadata(host, target)
 		}
 		if provider.Match(metadata, C.RuleMatchHelper{}) {
-			return vaneFlowKey{target: name, port: port}
+			return vaneFlowKey{target: vaneScopeRuleSetPrefix + name, port: port}
 		}
 	}
 	// Round8.5: GEOSITE entries resolve against the shared GeoSite database —
@@ -3638,7 +3638,7 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 			continue
 		}
 		if matcher.ApplyDomain(host) {
-			return vaneFlowKey{target: category, port: port}
+			return vaneFlowKey{target: vaneScopeGeoSitePrefix + category, port: port}
 		}
 	}
 	// A flow that matches a family rule resolves to that family as its scope;

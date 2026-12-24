@@ -101,5 +101,5 @@ func TestVaneGeoRuleNegativeCacheTargetScope(t *testing.T) {
 	require.False(t, still, "a successful prewarm clears the entry")
 
 	scope := group.targetScopeKey("warmed."+category+".example", 443)
-	require.Equal(t, category, scope.target, "a cleared entry resolves the GEOSITE scope")
+	require.Equal(t, "geosite:"+category, scope.target, "a cleared entry resolves the GEOSITE scope")
 }

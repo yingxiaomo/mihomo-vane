@@ -12,7 +12,9 @@ import (
 const (
 	vaneDefaultExplorationInterval = 32
 	vaneMaximumExplorationInterval = 1_000_000
-	vaneExplorationScopeCount      = 8
+	// Only tcp and udp scopes exist; the count was 8, so diagnostics listed
+	// six phantom tcp scopes that could never accumulate a selection.
+	vaneExplorationScopeCount = 2
 )
 
 type vaneExplorationConfig struct {

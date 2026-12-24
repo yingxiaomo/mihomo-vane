@@ -140,7 +140,7 @@ func TestVane270PRCWeakDebtMaterializesBeforePrepareAndRace(t *testing.T) {
 		require.NotNil(t, token)
 		group.discardTargetHandoff(token)
 		group.mu.Lock()
-		_, debtRecorded := group.weakHandoffDebts[alpha.Name()]
+		_, debtRecorded := group.weakHandoffDebts[vaneWeakHandoffDebtKey{name: alpha.Name(), identity: alpha.identity}]
 		group.mu.Unlock()
 		require.True(t, debtRecorded, "the discard records the debt without materializing it")
 		return group, clock, alpha, beta, metadata
@@ -148,7 +148,7 @@ func TestVane270PRCWeakDebtMaterializesBeforePrepareAndRace(t *testing.T) {
 	assertMaterialized := func(t *testing.T, group *Vane, clock *vaneConnTestClock, alpha *vaneTestProxy) {
 		t.Helper()
 		group.mu.Lock()
-		_, debtLeft := group.weakHandoffDebts[alpha.Name()]
+		_, debtLeft := group.weakHandoffDebts[vaneWeakHandoffDebtKey{name: alpha.Name(), identity: alpha.identity}]
 		rest := group.nodes[alpha.Name()].cooldown.Sub(clock.Now())
 		debt := group.nodes[alpha.Name()].switchAway
 		group.mu.Unlock()

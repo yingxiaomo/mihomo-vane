@@ -159,7 +159,7 @@ func (a *Vane) flowStateKeyForTarget(target string, port uint16) vaneTargetKey {
 	if key, ok := a.targetScopeForKey(target, port); ok {
 		return key
 	}
-	return vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
+	return vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(target), port: port}
 }
 
 // vaneStickyTTL is how long a host stays on one exit after a pick.
@@ -179,7 +179,7 @@ const vaneStickySweepInterval = time.Minute
 // claims the host: every such TCP host gets its own 60s slot instead of sharing
 // one with unrelated sites. Family hosts share their family's slot (stickyKeyFor).
 func vaneStickyKeyFor(target string, port uint16) vaneTargetKey {
-	return vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
+	return vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(target), port: port}
 }
 
 // stickyKeyFor scopes the sticky choice by the family rule set that claims the

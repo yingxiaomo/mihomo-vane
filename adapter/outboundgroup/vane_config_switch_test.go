@@ -40,6 +40,12 @@ func TestVaneConfigSwitchRunsActualRace(t *testing.T) {
 			parsed, err := ParseProxyGroup(config, map[string]C.Proxy{
 				"COMPATIBLE": newVaneTestProxy("COMPATIBLE", true, false), "alpha": alpha, "beta": beta,
 			}, map[string]P.ProxyProvider{}, nil, nil)
+			if setting == "null" {
+				// An explicit null is no longer silently the default: it
+				// fails fast so a half-written line cannot run unnoticed.
+				require.Error(t, err)
+				return
+			}
 			require.NoError(t, err)
 			group := parsed.(*Vane)
 			installVaneEventRecorder(group)

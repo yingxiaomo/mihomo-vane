@@ -49,6 +49,9 @@ func parseVaneBandwidth(text string) (float64, error) {
 		}
 		trimmed = strings.TrimSpace(upper[:len(upper)-1])
 	}
+	if !isVaneDecimalNumber(trimmed) {
+		return 0, fmt.Errorf("invalid bandwidth value %q: must be a non-negative number with an optional K/M/G suffix", text)
+	}
 	number, err := strconv.ParseFloat(trimmed, 64)
 	// P2 (audit 2026-11-22): ParseFloat accepts "NaN"/"Inf" with err == nil
 	// and neither is < 0; the float→int64 conversion downstream is

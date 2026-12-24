@@ -120,7 +120,7 @@ type VaneDiagnosticCounters struct {
 	CapacityBytes  uint64 `json:"capacityBytes"`
 	// ProbeInvalidReasons splits ProbeInvalid by probe failure reason, so a
 	// rotated event ring can no longer erase why probes failed.
-	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons,omitempty"`
+	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons"`
 }
 
 type VaneDiagnosticConfig struct {
@@ -150,6 +150,18 @@ type VaneDiagnosticConfig struct {
 	SwitchMode                    string   `json:"switchMode"`
 	RacingURL                     string   `json:"racingUrl,omitempty"`
 	RacingBudgetBytesHour         int64    `json:"racingBudgetBytesHour"`
+	// The knobs below were missing from the payload, so a reader could not
+	// tell which margin/cooldown/TTL/archive cap or family rules a group
+	// actually ran with. Additive; schema version stays 3.
+	SwitchMargin     float64  `json:"switchMargin"`
+	TargetCooldownMS int64    `json:"targetCooldownMs"`
+	StateTTLMS       int64    `json:"stateTtlMs"`
+	MaxStates        int      `json:"maxStates"`
+	DisableUDP       bool     `json:"disableUdp"`
+	Families         []string `json:"families"`
+	HashRules        []string `json:"hashRules"`
+	FlowRuleSets     []string `json:"flowRuleSets"`
+	FlowGeoSites     []string `json:"flowGeoSites"`
 }
 
 type VaneDiagnosticExplorationScope struct {
@@ -165,15 +177,15 @@ type VaneDiagnosticRuntime struct {
 	// was judged at. It is captured before the counters snapshot is loaded,
 	// so it is never newer than the load — but it may be newer than
 	// UpdatedAt, which is the counters' last publish instant.
-	RuntimeAt                 time.Time `json:"runtimeAt"`
-	ActiveHints               int       `json:"activeHints"`
-	ActiveSlowCooldowns       int       `json:"activeSlowCooldowns"`
-	ActiveBudgets             int       `json:"activeBudgets"`
-	ActiveChurnStates         int       `json:"activeChurnStates"`
-	RacingBudgetStartedAt     time.Time `json:"racingBudgetStartedAt,omitempty"`
-	RacingBudgetUsedBytes     int64     `json:"racingBudgetUsedBytes"`
-	RacingBudgetReservedBytes int64     `json:"racingBudgetReservedBytes"`
-	RacingBudgetResets        int64     `json:"racingBudgetResets"`
+	RuntimeAt                 time.Time  `json:"runtimeAt"`
+	ActiveHints               int        `json:"activeHints"`
+	ActiveSlowCooldowns       int        `json:"activeSlowCooldowns"`
+	ActiveBudgets             int        `json:"activeBudgets"`
+	ActiveChurnStates         int        `json:"activeChurnStates"`
+	RacingBudgetStartedAt     *time.Time `json:"racingBudgetStartedAt,omitempty"`
+	RacingBudgetUsedBytes     int64      `json:"racingBudgetUsedBytes"`
+	RacingBudgetReservedBytes int64      `json:"racingBudgetReservedBytes"`
+	RacingBudgetResets        int64      `json:"racingBudgetResets"`
 	// Sub-quota slices of the same hourly pool (#270 item 24): without
 	// these, a capacity/re-probe budget denial was indistinguishable from
 	// the main pool running dry.
@@ -181,7 +193,7 @@ type VaneDiagnosticRuntime struct {
 	RacingCapacityReservedBytes int64                            `json:"racingCapacityReservedBytes"`
 	RacingReprobeUsedBytes      int64                            `json:"racingReprobeUsedBytes"`
 	RacingReprobeReservedBytes  int64                            `json:"racingReprobeReservedBytes"`
-	ExplorationSince            time.Time                        `json:"explorationSince,omitempty"`
+	ExplorationSince            *time.Time                       `json:"explorationSince,omitempty"`
 	ExplorationScopes           []VaneDiagnosticExplorationScope `json:"explorationScopes,omitempty"`
 	CapabilityCache             int                              `json:"capabilityCache"`
 	ActiveHandoffLeases         int                              `json:"activeHandoffLeases"`
@@ -199,8 +211,16 @@ type VaneDiagnosticRuntime struct {
 	// Samples is the total count. Record-only — no selection path reads them.
 	TargetCapabilities      int                                        `json:"targetCapabilities"`
 	TargetCapabilitySamples int64                                      `json:"targetCapabilitySamples"`
-	ActiveFlows             map[string]int                             `json:"activeFlows,omitempty"`
-	ThroughputProfiles      map[string]VaneDiagnosticThroughputProfile `json:"throughputProfiles,omitempty"`
+	ActiveFlows             map[string]int                             `json:"activeFlows"`
+	ThroughputProfiles      map[string]VaneDiagnosticThroughputProfile `json:"throughputProfiles"`
+	// Additive runtime identity: whether this group is the live one, which
+	// learning generation it serves, and the pool it currently sees.
+	Closed             bool   `json:"closed"`
+	LearningGeneration uint64 `json:"learningGeneration"`
+	MemberCount        int    `json:"memberCount"`
+	AliveMembers       int    `json:"aliveMembers"`
+	Now                string `json:"now"`
+	InFlightRaces      int    `json:"inFlightRaces"`
 }
 
 // VaneDiagnosticThroughputProfile is the passive per-node throughput profile (round6
@@ -211,10 +231,10 @@ type VaneDiagnosticThroughputProfile struct {
 }
 
 type VaneDiagnosticTransportProfile struct {
-	P10BPS  float64   `json:"p10Bps,omitempty"`
-	PeakBPS float64   `json:"peakBps,omitempty"`
-	PeakAt  time.Time `json:"peakAt,omitempty"`
-	Hours   []float64 `json:"hours,omitempty"`
+	P10BPS  float64    `json:"p10Bps,omitempty"`
+	PeakBPS float64    `json:"peakBps,omitempty"`
+	PeakAt  *time.Time `json:"peakAt,omitempty"`
+	Hours   []float64  `json:"hours,omitempty"`
 }
 
 // VaneDiagnosticDistribution is the node-pool distribution of one scoring
@@ -258,9 +278,9 @@ type VaneDiagnosticsSnapshot struct {
 	// connect/response/latency/jitter, bits per second for throughput/
 	// maxRate, bytes for downloadTotal, seconds for duration, 0-1 rates
 	// for failure/loss/success. A dimension with no measured node is
-	// absent, never zero-filled. Additive and omitempty, so the schema
+	// absent, never zero-filled. Additive, so the schema
 	// version stays 3: older readers ignore the unknown field.
-	Distributions map[string]VaneDiagnosticDistribution `json:"distributions,omitempty"`
+	Distributions map[string]VaneDiagnosticDistribution `json:"distributions"`
 }
 
 // VaneDiagnosticsProvider is the read-only Controller capability exposed by

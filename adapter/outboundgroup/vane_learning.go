@@ -101,13 +101,13 @@ func (vaneCacheLearningStore) Save(key string, expectedToken, payload []byte) ([
 // VaneLearningPersistence describes the durable node-metric owner. It is
 // diagnostic only; reading it never loads, saves, prunes, or refreshes state.
 type VaneLearningPersistence struct {
-	Available         bool      `json:"available"`
-	RestoredNodes     int       `json:"restoredNodes"`
-	ActiveNodes       int       `json:"activeNodes"`
-	Revision          uint64    `json:"revision"`
-	PersistedRevision uint64    `json:"persistedRevision"`
-	LastSuccessAt     time.Time `json:"lastSuccessAt,omitempty"`
-	LastError         string    `json:"lastError,omitempty"`
+	Available         bool       `json:"available"`
+	RestoredNodes     int        `json:"restoredNodes"`
+	ActiveNodes       int        `json:"activeNodes"`
+	Revision          uint64     `json:"revision"`
+	PersistedRevision uint64     `json:"persistedRevision"`
+	LastSuccessAt     *time.Time `json:"lastSuccessAt,omitempty"`
+	LastError         string     `json:"lastError,omitempty"`
 }
 
 type vanePersistedDecayLayer struct {
@@ -1273,7 +1273,24 @@ func (s *vaneLearningState) seedTarget(transport vaneTransport, targetScope stri
 	defer s.mu.Unlock()
 	target, ok := s.targets[vaneLearningTargetKey(transport, targetScope, port, candidate, identity)]
 	if !ok {
-		return vanePersistedTarget{}, false
+		// Scope namespacing: rows persisted by older builds carry the bare
+		// value as the whole scope. Adopt such a row once for the first
+		// namespaced scope that asks — deleting it so a second rule kind
+		// with the same bare value cannot inherit the same record — and
+		// the next push writes it back under the namespaced scope. The
+		// schema is unchanged, so a downgrade still reads every row; it
+		// just sees the namespaced scopes as distinct buckets.
+		legacy, namespaced := vaneLegacyScopeValue(targetScope)
+		if !namespaced {
+			return vanePersistedTarget{}, false
+		}
+		legacyKey := vaneLearningTargetKey(transport, legacy, port, candidate, identity)
+		target, ok = s.targets[legacyKey]
+		if !ok {
+			return vanePersistedTarget{}, false
+		}
+		delete(s.targets, legacyKey)
+		s.markDirtyLocked(s.clock.Now().UTC())
 	}
 	// EXPIRE: the in-memory store ages too — a record pushed weeks ago and
 	// never refreshed must not seed a fresh live record.
@@ -1667,13 +1684,17 @@ func (s *vaneLearningState) status() VaneLearningPersistence {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return VaneLearningPersistence{
+	status := VaneLearningPersistence{
 		Available:         s.available,
 		RestoredNodes:     s.restoredNodes,
 		ActiveNodes:       len(s.nodes),
 		Revision:          s.revision,
 		PersistedRevision: s.processedRevision,
-		LastSuccessAt:     s.lastSuccessAt,
 		LastError:         s.lastError,
 	}
+	if !s.lastSuccessAt.IsZero() {
+		lastSuccessAt := s.lastSuccessAt
+		status.LastSuccessAt = &lastSuccessAt
+	}
+	return status
 }
