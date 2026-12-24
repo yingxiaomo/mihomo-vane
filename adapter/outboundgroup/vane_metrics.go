@@ -781,8 +781,15 @@ func vaneLogClamp(value, minimum, maximum float64) float64 {
 	return math.Log(vaneClamp(value, minimum, maximum))
 }
 
+// vaneClamp bounds value to [minimum, maximum]. NaN has no order against
+// either bound, so both comparisons below are false and it would pass
+// through untouched into score totals and coverage micros, where the
+// float-to-int conversion is architecture-dependent. Treat NaN as the
+// minimum: every caller reads the low end as "no evidence" (confidence,
+// coverage, score) or the slowest rate (log clamp), never as a good result
+// worth fabricating (#270 item 12).
 func vaneClamp(value, minimum, maximum float64) float64 {
-	if value < minimum {
+	if math.IsNaN(value) || value < minimum {
 		return minimum
 	}
 	if value > maximum {

@@ -351,19 +351,24 @@ func TestVaneExplorationCloseBeforePositiveTrafficSettlesNeutral(t *testing.T) {
 }
 
 func TestVaneEvidenceCoverageMatchesTransportObservability(t *testing.T) {
+	// Coverage is weighted like the score over every dimension the score
+	// reads (#270 items 10/48): throughput alone is its 0.30 weight of the
+	// full TCP denominator, and the profile dimensions count on both
+	// transports, so EMA-only evidence no longer reads as full coverage.
 	throughputOnly := vaneMetricsSnapshot{
 		throughput: vaneMetricEstimate{valid: true, confidence: 1},
 	}
 	require.Zero(t, vaneEvidenceCoverageMicros(throughputOnly, vaneTransportUDP), "UDP cannot observe throughput")
-	require.Equal(t, int64(555_556), vaneEvidenceCoverageMicros(throughputOnly, vaneTransportTCP))
+	require.Equal(t, int64(300_000), vaneEvidenceCoverageMicros(throughputOnly, vaneTransportTCP))
 
 	udpObservable := vaneMetricsSnapshot{
 		failure: vaneMetricEstimate{valid: true, confidence: 1},
 		connect: vaneMetricEstimate{valid: true, confidence: 1},
 	}
-	require.Equal(t, int64(722_222), vaneEvidenceCoverageMicros(udpObservable, vaneTransportUDP))
+	require.Equal(t, int64(203_125), vaneEvidenceCoverageMicros(udpObservable, vaneTransportUDP))
 	udpObservable.jitter = vaneMetricEstimate{valid: true, confidence: 1}
-	require.Equal(t, int64(1_000_000), vaneEvidenceCoverageMicros(udpObservable, vaneTransportUDP))
+	require.Equal(t, int64(281_250), vaneEvidenceCoverageMicros(udpObservable, vaneTransportUDP),
+		"profile dimensions are still missing, so UDP coverage is not full")
 }
 
 func TestVaneExplorationRespectsHealthProtocolAndCooldownBoundaries(t *testing.T) {
