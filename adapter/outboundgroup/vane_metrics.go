@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/metacubex/mihomo/component/geodata"
 	_ "github.com/metacubex/mihomo/component/geodata/memconservative"
@@ -130,11 +131,30 @@ func parseVaneTransport(value string) (vaneTransport, bool) {
 	return vaneTransportTCP, false
 }
 
+// normalizeVaneDomain validates and canonicalizes a configured domain (and a
+// runtime host). The old check only rejected empty/leading-dot/double-dot
+// spellings, so never-matching entries loaded silently: "*.example.com",
+// "example.com:443", "https://example.com", "DOMAIN-SUFFIX,example.com" in
+// reconnect-domains, embedded spaces, and over-long labels all became scopes
+// no host could ever equal. Labels must now be LDH-ish: letters (unicode
+// included, so an IDN host spelled in unicode still matches), digits,
+// hyphens not at a label edge, and underscores (some real hosts carry them).
+// A single trailing root dot is still accepted and stripped.
 func normalizeVaneDomain(value string) (string, bool) {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	normalized = strings.TrimSuffix(normalized, ".")
-	if normalized == "" || strings.HasPrefix(normalized, ".") || strings.HasSuffix(normalized, ".") || strings.Contains(normalized, "..") {
+	if normalized == "" || len(normalized) > 253 {
 		return "", false
+	}
+	for _, label := range strings.Split(normalized, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", false
+		}
+		for _, r := range label {
+			if r != '-' && r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+				return "", false
+			}
+		}
 	}
 	return normalized, true
 }
@@ -389,6 +409,48 @@ func parseVaneUintRanges(payload string, maximum uint64) ([]vaneUintRange, error
 	return ranges, nil
 }
 
+// String renders the rule back to its TYPE,payload config spelling for the
+// diagnostics payload. Values/ranges join with "/" as configured.
+func (r vaneFamilyRule) String() string {
+	name := map[vaneRuleKind]string{
+		vaneRuleDomain: "DOMAIN", vaneRuleDomainSuffix: "DOMAIN-SUFFIX",
+		vaneRuleNetwork: "NETWORK", vaneRuleDstPort: "DST-PORT",
+		vaneRuleInName: "IN-NAME", vaneRuleInUser: "IN-USER",
+		vaneRuleProcess: "PROCESS", vaneRuleProcessPath: "PROCESS-PATH",
+		vaneRuleDSCP: "DSCP", vaneRuleRuleSet: "RULE-SET",
+		vaneRuleGeoSite: "GEOSITE", vaneRuleGeoIP: "GEOIP",
+	}[r.kind]
+	if name == "" {
+		return ""
+	}
+	payload := r.value
+	switch {
+	case len(r.values) > 0:
+		payload = strings.Join(r.values, "/")
+	case len(r.ranges) > 0:
+		parts := make([]string, 0, len(r.ranges))
+		for _, r := range r.ranges {
+			if r.first == r.last {
+				parts = append(parts, strconv.FormatUint(r.first, 10))
+			} else {
+				parts = append(parts, strconv.FormatUint(r.first, 10)+"-"+strconv.FormatUint(r.last, 10))
+			}
+		}
+		payload = strings.Join(parts, "/")
+	case r.kind == vaneRuleNetwork:
+		payload = strings.ToLower(r.network.String())
+	}
+	return name + "," + payload
+}
+
+func vaneRenderRules(rules []vaneFamilyRule) []string {
+	rendered := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		rendered = append(rendered, rule.String())
+	}
+	return rendered
+}
+
 func matchVaneFamilyRule(metadata *C.Metadata, rules []vaneFamilyRule) (vaneFamilyRule, bool) {
 	if metadata == nil {
 		return vaneFamilyRule{}, false
@@ -401,15 +463,60 @@ func matchVaneFamilyRule(metadata *C.Metadata, rules []vaneFamilyRule) (vaneFami
 	return vaneFamilyRule{}, false
 }
 
-// scope returns the gate scope this rule carries: the domain for DOMAIN /
-// DOMAIN-SUFFIX, the provider name for
-// RULE-SET, the category name for GEOSITE / GEOIP. Rules that match on
-// something other than a target identity (NETWORK, DST-PORT, IN-NAME,
-// IN-USER, PROCESS, PROCESS-PATH, DSCP) carry no scope and return "".
+// Scope keys are namespaced by the kind of rule that produced them. The
+// bare value used to be the whole key, so a reconnect domain "youtube", a
+// GEOSITE,youtube category, a RULE-SET provider named youtube and a raw
+// host youtube all shared hints, sticky choices, target evidence and the
+// persisted target record. Spellings that denote the same set share a
+// prefix on purpose: a reconnect domain is a suffix match, so it shares
+// "domain-suffix:" with a family DOMAIN-SUFFIX of the same value, and
+// reconnect GEOSITE/RULE-SET entries share with the family forms.
+const (
+	vaneScopeDomainPrefix       = "domain:"
+	vaneScopeDomainSuffixPrefix = "domain-suffix:"
+	vaneScopeRuleSetPrefix      = "ruleset:"
+	vaneScopeGeoSitePrefix      = "geosite:"
+	vaneScopeGeoIPPrefix        = "geoip:"
+	vaneScopeHostPrefix         = "host:"
+)
+
+var vaneScopePrefixes = []string{
+	vaneScopeDomainSuffixPrefix, vaneScopeDomainPrefix, vaneScopeRuleSetPrefix,
+	vaneScopeGeoSitePrefix, vaneScopeGeoIPPrefix, vaneScopeHostPrefix,
+}
+
+// vaneLegacyScopeValue strips one scope prefix, returning the bare value
+// older builds persisted as the whole target scope.
+func vaneLegacyScopeValue(scope string) (string, bool) {
+	for _, prefix := range vaneScopePrefixes {
+		if strings.HasPrefix(scope, prefix) {
+			return scope[len(prefix):], true
+		}
+	}
+	return "", false
+}
+
+func vaneHostScope(target string) string {
+	return vaneScopeHostPrefix + target
+}
+
+// scope returns the gate scope this rule carries, namespaced by rule kind:
+// the domain for DOMAIN / DOMAIN-SUFFIX, the provider name for RULE-SET,
+// the category name for GEOSITE / GEOIP. Rules that match on something
+// other than a target identity (NETWORK, DST-PORT, IN-NAME, IN-USER,
+// PROCESS, PROCESS-PATH, DSCP) carry no scope and return "".
 func (r vaneFamilyRule) scope() string {
 	switch r.kind {
-	case vaneRuleDomain, vaneRuleDomainSuffix, vaneRuleRuleSet, vaneRuleGeoSite, vaneRuleGeoIP:
-		return r.value
+	case vaneRuleDomain:
+		return vaneScopeDomainPrefix + r.value
+	case vaneRuleDomainSuffix:
+		return vaneScopeDomainSuffixPrefix + r.value
+	case vaneRuleRuleSet:
+		return vaneScopeRuleSetPrefix + r.value
+	case vaneRuleGeoSite:
+		return vaneScopeGeoSitePrefix + r.value
+	case vaneRuleGeoIP:
+		return vaneScopeGeoIPPrefix + r.value
 	default:
 		return ""
 	}

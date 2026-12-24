@@ -122,11 +122,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	loadProvider(cfg.RuleProviders)
 	runtime.GC()
 	tunnel.OnRunning()
-	for _, proxy := range oldProxies {
-		if vane, ok := proxy.Adapter().(*outboundgroup.Vane); ok {
-			_ = vane.Close()
-		}
-	}
+	closeReplacedVaneGroups(oldProxies, cfg.Proxies)
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
@@ -316,6 +312,33 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 	resolver.DefaultHosts = resolver.NewHosts(tree)
+}
+
+// closeReplacedVaneGroups closes vane groups the new config replaced. A
+// group still present in the new proxy map is the live one — re-applying
+// the same config object (or a config sharing group instances) used to
+// close the very groups it had just published, because they appeared in
+// both the old and the new map.
+func closeReplacedVaneGroups(oldProxies, currentProxies map[string]C.Proxy) {
+	current := make(map[C.Proxy]struct{}, len(currentProxies))
+	for _, proxy := range currentProxies {
+		current[proxy] = struct{}{}
+	}
+	closed := make(map[*outboundgroup.Vane]struct{})
+	for _, proxy := range oldProxies {
+		if _, live := current[proxy]; live {
+			continue
+		}
+		vane, ok := proxy.Adapter().(*outboundgroup.Vane)
+		if !ok {
+			continue
+		}
+		if _, done := closed[vane]; done {
+			continue
+		}
+		closed[vane] = struct{}{}
+		_ = vane.Close()
+	}
 }
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, activation *outboundgroup.VaneLearningActivation) map[string]C.Proxy {

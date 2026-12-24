@@ -344,7 +344,7 @@ func TestVaneUntargetedFlowWatchedAndCanSwitch(t *testing.T) {
 	require.NotNil(t, flow, "PHASE2: every TCP flow is watched")
 	t.Cleanup(flow.releaseActiveFlowCount)
 	require.False(t, flow.targetScoped, "a plain host is not a flow")
-	require.Equal(t, "rr.example.com", flow.targetKey.target, "a untargeted host gets its own target scope")
+	require.Equal(t, "host:rr.example.com", flow.targetKey.target, "a untargeted host gets its own target scope")
 	require.False(t, flow.counted, "a non-flow holds no media count")
 
 	for i := 0; i < 3; i++ {

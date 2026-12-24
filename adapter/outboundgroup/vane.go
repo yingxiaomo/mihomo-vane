@@ -32,6 +32,11 @@ const (
 	vaneDefaultMaxStates     = 1024
 	vaneDefaultMaxCooldowns  = 4096
 	vaneMaximumConfigSeconds = int((365 * 24 * time.Hour) / time.Second)
+	// vaneMaximumMaxStates bounds the learning archive a config can ask for.
+	// Every other numeric knob already had a ceiling; max-states alone could
+	// be set to billions and turn the archive cap into no cap at all on a
+	// small-memory router. 65536 node records is far beyond any real pool.
+	vaneMaximumMaxStates = 65536
 )
 
 type VaneOption struct {
@@ -561,6 +566,18 @@ type Vane struct {
 	// watchdog tick. It is shared by the tick's worker pool, so it is an
 	// atomic instead of a plain counter.
 	livenessThisTick atomic.Int32
+	// identityMu serializes refreshNodeIdentities installs. The pick path
+	// re-reads the current pool under it, so a snapshot taken before a
+	// provider reload can never install over the newer one. Lock order:
+	// identityMu -> getProxiesMutex / a.mu; nothing takes it under a.mu.
+	identityMu       sync.Mutex
+	identitySnapshot []C.Proxy
+	identityValues   []string
+	identityCount    int
+	// beforeDeliverHook, when set by tests, runs just before a dialed
+	// connection is handed to the caller, so the close-during-delivery
+	// window can be exercised deterministically. Nil in production.
+	beforeDeliverHook func()
 }
 
 func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Vane, error) {
@@ -603,8 +620,8 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 	if vaneOption.MaxStates != nil {
 		maxStates = *vaneOption.MaxStates
 	}
-	if maxStates < 0 {
-		return nil, fmt.Errorf("max-states must not be negative")
+	if maxStates < 0 || maxStates > vaneMaximumMaxStates {
+		return nil, fmt.Errorf("max-states must be between 0 and %d", vaneMaximumMaxStates)
 	}
 	exploration, err := newVaneExplorationConfig(vaneOption.Exploration, vaneOption.ExplorationInterval)
 	if err != nil {
@@ -725,8 +742,9 @@ func PrepareVaneLearningStates(proxies map[string]C.Proxy) *VaneLearningActivati
 		if vane, ok := proxy.Adapter().(*Vane); ok {
 			vane.activationMu.Lock()
 			activated := vane.learningActivated
+			closed := vane.isClosed()
 			vane.activationMu.Unlock()
-			if !activated {
+			if !activated && !closed {
 				owner := acquireVaneLearningState(vane.Name(), vane.clock, vane.stateTTL, vane.maxStates)
 				batch.entries = append(batch.entries, vaneLearningActivationEntry{group: vane, owner: owner})
 			}
@@ -744,7 +762,12 @@ func (b *VaneLearningActivation) Commit() {
 	for _, entry := range b.entries {
 		a := entry.group
 		a.activationMu.Lock()
-		if !a.learningActivated {
+		// A group closed between Prepare and Commit must not be mounted:
+		// activating would bump the shared learning generation and fence
+		// the live successor group that already owns it, for a group that
+		// will never serve. Close sets closed under activationMu, so this
+		// check is serialized against it.
+		if !a.learningActivated && !a.isClosed() {
 			generation := activateVaneLearningState(entry.owner, a.stateTTL, a.maxStates)
 			a.mu.Lock()
 			a.attachLearningState(entry.owner, generation)
@@ -958,6 +981,7 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 		return nil, err
 	}
 
+	rawConn := conn
 	deferredAvailability := N.NeedHandshake(conn)
 	a.observeConnectEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportTCP, finished, vaneElapsed(start, finished))
 	conn.AppendToChains(a)
@@ -1071,6 +1095,28 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			observed.setOnEmptyWindow(activeFlow.noteEmptyWindow)
 		}
 	}
+	if a.beforeDeliverHook != nil {
+		a.beforeDeliverHook()
+	}
+	if a.isClosed() {
+		// The group closed during post-dial bookkeeping, after the
+		// mid-dial check. This final check is the delivery linearization
+		// point: a Close after it races a delivered connection (which
+		// stays usable, as in-flight connections always have), a Close
+		// before it must not hand out a connection through a dead group
+		// with a flow registered on a stopped watchdog. Close the raw
+		// conn directly so no close observation is booked for a
+		// connection that was never delivered.
+		if activeFlow != nil {
+			activeFlow.markClosed()
+			activeFlow.cancelHandoff("group-closed")
+			activeFlow.releaseActiveFlowCount()
+		}
+		if rawConn != nil {
+			_ = rawConn.Close()
+		}
+		return nil, errVaneClosed
+	}
 	return controlled, nil
 }
 
@@ -1133,6 +1179,16 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 
 	a.observeConnectEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportUDP, finished, vaneElapsed(start, finished))
 	packetConn.AppendToChains(a)
+	if a.beforeDeliverHook != nil {
+		a.beforeDeliverHook()
+	}
+	if a.isClosed() {
+		// Same delivery linearization point as DialContext.
+		if packetConn != nil {
+			_ = packetConn.Close()
+		}
+		return nil, errVaneClosed
+	}
 	return newFirstPacketWriteVaneCallbackConn(packetConn, func(writeErr error) {
 		now := a.clock.Now()
 		if writeErr == nil {
@@ -1153,18 +1209,66 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	}), nil
 }
 
+// displayProxy is the cheap read-only view behind Now/Unwrap/MarshalJSON.
+// Those callers run per connection (the tunnel unwraps under its config
+// read lock while matching rules) and per API listing, so they must not run
+// the full ranking pick: that took a.mu + learning.mu, snapshotted every
+// candidate's evidence and geo-matched the target, all while blocking a
+// config reload behind the tunnel lock. The anchor is the node selection
+// last committed to for the transport, which is what "now" means for the
+// other group types; before any pick, or when the anchor left the pool or
+// died, the first live compatible member stands in. The real dial path
+// still ranks in full.
+func (a *Vane) displayProxy(transport vaneTransport, touch bool) C.Proxy {
+	if transport == vaneTransportUDP && a.disableUDP {
+		return a.EmptyFallback()
+	}
+	proxies := a.GetProxies(touch)
+	if len(proxies) == 0 {
+		return a.EmptyFallback()
+	}
+	a.mu.Lock()
+	anchorName := a.anchors[vaneAnchorKey{transport: transport}].name
+	a.mu.Unlock()
+	var firstCompatible, firstAlive C.Proxy
+	for _, proxy := range proxies {
+		if transport == vaneTransportUDP && !proxy.SupportUDP() {
+			continue
+		}
+		if firstCompatible == nil {
+			firstCompatible = proxy
+		}
+		if proxy.AliveForTestUrl(a.testURL) {
+			if firstAlive == nil {
+				firstAlive = proxy
+			}
+			if proxy.Name() == anchorName {
+				return proxy
+			}
+		}
+	}
+	if firstAlive != nil {
+		return firstAlive
+	}
+	if firstCompatible != nil {
+		return firstCompatible
+	}
+	return a.EmptyFallback()
+}
+
 func (a *Vane) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	transport := vaneTransportTCP
 	if metadata != nil && metadata.NetWork == C.UDP {
 		transport = vaneTransportUDP
 	}
-	// Unwrap is used by rule and protocol inspection. It must not mutate anchors,
-	// evidence, cooldowns or candidate freshness.
-	return a.pick(metadata, transport, touch, false)
+	// Unwrap is used by rule and protocol inspection. It must not mutate
+	// anchors, evidence, cooldowns or candidate freshness, and it runs
+	// under the tunnel config read lock: the cheap display view only.
+	return a.displayProxy(transport, touch)
 }
 
 func (a *Vane) Now() string {
-	return a.pick(nil, vaneTransportTCP, false, false).Name()
+	return a.displayProxy(vaneTransportTCP, false).Name()
 }
 
 func (a *Vane) SupportUDP() bool {
@@ -1184,7 +1288,21 @@ func (a *Vane) IsL3Protocol(metadata *C.Metadata) bool {
 	if metadata != nil && metadata.NetWork == C.UDP {
 		transport = vaneTransportUDP
 	}
-	return a.pick(metadata, transport, false, false).IsL3Protocol(metadata)
+	if transport == vaneTransportUDP && a.disableUDP {
+		return a.EmptyFallback().IsL3Protocol(metadata)
+	}
+	// Selection is dynamic, so any compatible member may carry the dial:
+	// answering from one ranked pick was both expensive and racy. The DNS
+	// caller only needs the conservative answer.
+	for _, proxy := range a.GetProxies(false) {
+		if transport == vaneTransportUDP && !proxy.SupportUDP() {
+			continue
+		}
+		if proxy.IsL3Protocol(metadata) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Vane) MarshalJSON() ([]byte, error) {
@@ -1214,13 +1332,36 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	now := a.clock.Now()
 	snapshot := a.diagnostics.snapshot()
 	snapshot.Runtime.RuntimeAt = now
-	racingURL := ""
-	if a.racing.url != nil {
-		racingURL = a.racing.url.String()
+	racingURL := vaneRacingURLForDiagnostics(a.racing.url)
+	// JSON shape: empty collections render as []/{} , never null, so a
+	// reader needs no null case per field.
+	if snapshot.Suppressions == nil {
+		snapshot.Suppressions = make(map[string]uint64)
 	}
+	if snapshot.Rejections == nil {
+		snapshot.Rejections = make(map[string]uint64)
+	}
+	if snapshot.ChurnSuppressions == nil {
+		snapshot.ChurnSuppressions = make(map[string]uint64)
+	}
+	if snapshot.Counters.ProbeInvalidReasons == nil {
+		snapshot.Counters.ProbeInvalidReasons = make(map[string]uint64)
+	}
+	snapshot.Runtime.ActiveFlows = make(map[string]int)
+	snapshot.Runtime.ThroughputProfiles = make(map[string]VaneDiagnosticThroughputProfile)
+	snapshot.Distributions = make(map[string]VaneDiagnosticDistribution)
 	snapshot.Config = VaneDiagnosticConfig{
 		FlowEnabled:                   a.flow.enabled,
-		FlowDomains:                   append([]string(nil), a.flow.domains...),
+		FlowDomains:                   append([]string{}, a.flow.domains...),
+		SwitchMargin:                  float64(a.switchMargin) / 1_000_000,
+		TargetCooldownMS:              a.targetCooldown.Milliseconds(),
+		StateTTLMS:                    a.stateTTL.Milliseconds(),
+		MaxStates:                     a.maxStates,
+		DisableUDP:                    a.disableUDP,
+		Families:                      vaneRenderRules(a.rules),
+		HashRules:                     vaneRenderRules(a.hashRules),
+		FlowRuleSets:                  append([]string{}, a.flow.ruleSets...),
+		FlowGeoSites:                  append([]string{}, a.flow.geoSites...),
 		LowThroughputBPS:              a.flow.lowThroughputBPS,
 		LowWindows:                    a.flow.lowWindows,
 		MaxLowWindows:                 a.flow.maxLowWindows,
@@ -1250,6 +1391,8 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	a.mu.Lock()
 	// Reload generations share canonical node profiles and cooldowns.
 	a.learning.mu.Lock()
+	snapshot.Runtime.Closed = a.closed
+	snapshot.Runtime.LearningGeneration = a.learningGeneration
 	for _, hint := range a.hints {
 		if hint.expiresAt.After(now) {
 			snapshot.Runtime.ActiveHints++
@@ -1302,14 +1445,10 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 		}
 	}
 	// Copy the live per-node flow counts — never expose the
-	// internal map's reference. An empty counter set keeps the zero Runtime
-	// value (nil map), matching the diagnostics read contract.
+	// internal map's reference.
 	a.flowsMu.Lock()
-	if len(a.activeFlows) > 0 {
-		snapshot.Runtime.ActiveFlows = make(map[string]int, len(a.activeFlows))
-		for name, count := range a.activeFlows {
-			snapshot.Runtime.ActiveFlows[name] = count
-		}
+	for name, count := range a.activeFlows {
+		snapshot.Runtime.ActiveFlows[name] = count
 	}
 	a.flowsMu.Unlock()
 	// The passive throughput profile per node. Reads are pure — the
@@ -1333,9 +1472,7 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			throughputProfiles[name] = node
 		}
 	}
-	if len(throughputProfiles) > 0 {
-		snapshot.Runtime.ThroughputProfiles = throughputProfiles
-	}
+	snapshot.Runtime.ThroughputProfiles = throughputProfiles
 	// The node-pool distribution per scoring dimension. Values are gathered
 	// here, under the same locks as the throughput profiles; the sort and
 	// the percentile math run after the unlocks below, so the read never
@@ -1348,7 +1485,10 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 		distributionSnapshots = append(distributionSnapshots, vaneMergedNodeSnapshot(state, now))
 	}
 	if a.exploration.enabled {
-		snapshot.Runtime.ExplorationSince = a.explorationSince
+		if !a.explorationSince.IsZero() {
+			since := a.explorationSince
+			snapshot.Runtime.ExplorationSince = &since
+		}
 		snapshot.Runtime.ExplorationScopes = make([]VaneDiagnosticExplorationScope, 0, vaneExplorationScopeCount)
 		for index, state := range a.explorationScopes {
 			transport := vaneExplorationScopeValues(index)
@@ -1378,13 +1518,31 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.CapabilityCache++
 		}
 	}
-	snapshot.Runtime.RacingBudgetStartedAt = a.racingRuntime.budget.startedAt
+	if !a.racingRuntime.budget.startedAt.IsZero() {
+		startedAt := a.racingRuntime.budget.startedAt
+		snapshot.Runtime.RacingBudgetStartedAt = &startedAt
+	}
+	snapshot.Runtime.InFlightRaces = len(a.racingRuntime.inFlightTargets)
 	snapshot.Runtime.RacingBudgetUsedBytes = a.racingRuntime.budget.used
 	snapshot.Runtime.RacingBudgetReservedBytes = a.racingRuntime.budget.reserved
 	snapshot.Runtime.RacingBudgetResets = a.racingRuntime.budgetResets
 	a.racingRuntime.mu.Unlock()
 	snapshot.Runtime.ActiveChurnStates = a.activeChurnStates(now)
+	members := a.GetProxies(false)
+	snapshot.Runtime.MemberCount = len(members)
+	for _, member := range members {
+		if member.AliveForTestUrl(a.testURL) {
+			snapshot.Runtime.AliveMembers++
+		}
+	}
+	snapshot.Runtime.Now = a.Now()
+	if snapshot.GrayFailure.Series == nil {
+		snapshot.GrayFailure.Series = []VaneDiagnosticGraySeries{}
+	}
 	snapshot.GrayFailure = a.gray.snapshot(snapshot.GrayFailure)
+	if snapshot.GrayFailure.Series == nil {
+		snapshot.GrayFailure.Series = []VaneDiagnosticGraySeries{}
+	}
 	if learningState != nil {
 		snapshot.LearningPersistence = learningState.status()
 	}
@@ -1566,7 +1724,7 @@ func (a *Vane) pickDecision(ctx context.Context, metadata *C.Metadata, transport
 func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, transport vaneTransport, touch, commit, claimHandoff bool) vanePickDecision {
 	proxies := a.GetProxies(touch)
 	if commit {
-		a.refreshNodeIdentities(proxies)
+		a.refreshNodeIdentitiesCurrent()
 	}
 	// disableUDP can no longer be folded into the compatible filter: the hash
 	// pool below must be transport-independent, so UDP-incompatible nodes stay
@@ -1600,7 +1758,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// with the writer. Non-family hosts take part too: their cap records are
 	// keyed (rawHost, member), isolated per host, and only a host with an
 	// actual settlement record ever reads one.
-	targetCapKey := vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
+	targetCapKey := vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(target), port: port}
 	if scoped, ok := a.targetScopeForKey(target, port); ok {
 		targetCapKey = scoped
 	}
@@ -2741,40 +2899,47 @@ func vaneProxyPersistentIdentity(proxy C.Proxy) string {
 	return ""
 }
 
+// refreshNodeIdentitiesCurrent re-reads the live pool and installs its
+// identities. The pick path uses this instead of refreshing from the
+// snapshot it ranked: two concurrent picks could otherwise install in
+// snapshot order reversed, the older pool deleting the newer pool's node
+// state and resurrecting stale identities.
+func (a *Vane) refreshNodeIdentitiesCurrent() {
+	a.identityMu.Lock()
+	defer a.identityMu.Unlock()
+	a.installNodeIdentitiesLocked(a.GetProxies(false))
+}
+
 func (a *Vane) refreshNodeIdentities(proxies []C.Proxy) {
-	// Fast path: same pool, same identities (the steady state on every
-	// dial). The rebuild below allocates a map per pick to discover that
-	// nothing changed.
-	a.mu.Lock()
-	unchanged := len(a.nodeIdentities) == len(proxies)
-	if unchanged {
-		for _, proxy := range proxies {
-			if a.nodeIdentities[proxy.Name()] != vaneProxyPersistentIdentity(proxy) {
+	a.identityMu.Lock()
+	defer a.identityMu.Unlock()
+	a.installNodeIdentitiesLocked(proxies)
+}
+
+// installNodeIdentitiesLocked runs under identityMu. The steady state on
+// every dial is an unchanged pool: an element-wise compare against the
+// installed snapshot copy proves it in O(n) without holding a.mu (the old
+// fast path held a.mu for an O(n^2) duplicate-name scan on every dial).
+// Duplicate names are safe here because the snapshot is the exact list the
+// identity map was built from; the count check catches entries another
+// path added to or removed from the map since.
+func (a *Vane) installNodeIdentitiesLocked(proxies []C.Proxy) {
+	if len(proxies) == len(a.identitySnapshot) {
+		unchanged := true
+		for i, proxy := range proxies {
+			if proxy != a.identitySnapshot[i] || vaneProxyPersistentIdentity(proxy) != a.identityValues[i] {
 				unchanged = false
 				break
 			}
 		}
-	}
-	if unchanged {
-		// Duplicate names in proxies could mask a stale entry: equal
-		// lengths plus per-proxy matches do not prove the sets are equal.
-		for name := range a.nodeIdentities {
-			found := false
-			for _, proxy := range proxies {
-				if proxy.Name() == name {
-					found = true
-					break
-				}
-			}
-			if !found {
-				unchanged = false
-				break
+		if unchanged {
+			a.mu.Lock()
+			unchanged = len(a.nodeIdentities) == a.identityCount
+			a.mu.Unlock()
+			if unchanged {
+				return
 			}
 		}
-	}
-	a.mu.Unlock()
-	if unchanged {
-		return
 	}
 	identities := make(map[string]string, len(proxies))
 	for _, proxy := range proxies {
@@ -2796,6 +2961,12 @@ func (a *Vane) refreshNodeIdentities(proxies []C.Proxy) {
 		a.nodeIdentities[name] = identity
 	}
 	a.mu.Unlock()
+	a.identitySnapshot = append([]C.Proxy(nil), proxies...)
+	a.identityValues = make([]string, len(proxies))
+	for i, proxy := range proxies {
+		a.identityValues[i] = vaneProxyPersistentIdentity(proxy)
+	}
+	a.identityCount = len(identities)
 }
 
 func (a *Vane) ensureProxyNodeLocked(proxy C.Proxy, now time.Time) *vaneNodeState {

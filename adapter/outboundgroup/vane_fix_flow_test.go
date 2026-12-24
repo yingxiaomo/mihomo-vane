@@ -270,7 +270,7 @@ func TestVaneFixFlowNonFamilyHintIsRead(t *testing.T) {
 	require.NotNil(t, flow)
 	t.Cleanup(flow.releaseActiveFlowCount)
 	require.False(t, flow.targetScoped)
-	require.Equal(t, vaneFlowKey{target: "plain.example", port: 443}, flow.targetKey)
+	require.Equal(t, vaneFlowKey{target: "host:plain.example", port: 443}, flow.targetKey)
 
 	plan, reason := group.prepareReconnectForNodeDetailed(flow.targetKey, flow.target, flow.port, alpha.Name(), identity, epoch, 1_600_000)
 	require.Empty(t, reason)

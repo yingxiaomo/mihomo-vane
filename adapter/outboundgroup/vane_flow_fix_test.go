@@ -90,7 +90,7 @@ func TestVaneFlowRescueFamilyOrHostEndToEnd(t *testing.T) {
 			second, err := group.DialContext(context.Background(), metadata)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, second.Close()) })
-			key := vaneTargetKey{transport: vaneTransportTCP, targetScope: tc.host, port: 443}
+			key := vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(tc.host), port: 443}
 			if scoped, ok := group.targetScopeForKey(tc.host, 443); ok {
 				key = scoped
 			}
