@@ -76,7 +76,14 @@ const (
 	// Range request tells "reachable and starting fast" for a few hundred KB,
 	// so a dead or slow-handshake candidate never reaches the full probe.
 	vaneRacingPreflightCandidates = 8
-	vaneRacingPreflightRangeBytes = int64(512 * 1024)
+	// vaneRacingPreflightMaxConcurrent bounds simultaneous preflight
+	// dials. The pool stays eight wide for fairness, but firing all eight
+	// dial+TLS handshakes at once bursts connection setup on the router
+	// and the nodes for a filter whose whole point is being cheap
+	// (#270 item 82); four at a time halves the burst and the second
+	// wave still lands well inside the round deadline.
+	vaneRacingPreflightMaxConcurrent = 4
+	vaneRacingPreflightRangeBytes    = int64(512 * 1024)
 	// vaneRacingPreflightSlowHandshake: a slow TLS handshake usually means a
 	// long RTT, whose slow start needs more window than a fast link; halve the
 	// start-rate floor for those instead of dropping steady-fast nodes.
@@ -380,6 +387,12 @@ type vaneRacingRuntime struct {
 	// flow's verification flag forever. Overridable in tests.
 	capacityProbeTimeout time.Duration
 	capacityAbandonGrace time.Duration
+	// capacityFailAt is the per-node cooldown after an invalid capacity
+	// probe (#270 item 80): without it every low flow on the same node
+	// re-probed a node that just failed to answer, each time for free
+	// when the failure read zero bytes. Keyed by name+identity like the
+	// scoring capability index; entries expire with the cooldown.
+	capacityFailAt map[vaneCapNameIdentity]time.Time
 }
 
 // vaneRacingURLForDiagnostics renders the racing endpoint for the diagnostics
@@ -466,6 +479,7 @@ func newVaneRacingRuntime() vaneRacingRuntime {
 		livenessPending:      make(map[vaneLivenessKey]vaneLivenessClaim),
 		reprobeLastAttempt:   make(map[vaneMemberLease]time.Time),
 		reprobeInFlight:      make(map[vaneMemberLease]uint64),
+		capacityFailAt:       make(map[vaneCapNameIdentity]time.Time),
 		reprobeBatchTimeout:  vaneReprobeBatchTimeout,
 		capacityProbeTimeout: vaneRacingProbeTimeout,
 		capacityAbandonGrace: vaneCapacityAbandonGrace,
@@ -697,6 +711,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		candidate vaneRaceCandidate
 		result    vaneProbeResult
 		ticket    vaneBudgetTicket
+		startedAt time.Time
 	}
 	outcomes := make(chan outcome, len(probeCandidates))
 	probeCtx, probeCancel := context.WithCancel(ctx)
@@ -708,9 +723,10 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 			if probe == nil {
 				probe = probeVaneCapability
 			}
+			startedAt := a.clock.Now()
 			result := probe(probeCtx, candidate.proxy, a.racing.url, ticket.bytes)
-			a.settleRaceBudget(ticket, result.bytes)
-			outcomes <- outcome{candidate: candidate, result: result, ticket: ticket}
+			a.settleRaceBudget(ticket, vaneProbeChargeBytes(ticket, result))
+			outcomes <- outcome{candidate: candidate, result: result, ticket: ticket, startedAt: startedAt}
 		}(candidate, ticket)
 	}
 
@@ -726,12 +742,14 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 	var compare *time.Timer
 	var compareC <-chan time.Time
 	decide := false
-	// absorb books one finished probe and reports whether the race can decide.
-	absorb := func(probed outcome) bool {
+	// bank books one finished probe's diagnostic and, when valid, its
+	// capability record. validKind distinguishes a deciding probe
+	// (race-probe-success) from a surplus one banked after the decision.
+	bank := func(probed outcome, validKind string) {
 		result := probed.result
 		kind := "race-probe-invalid"
 		if result.valid {
-			kind = "race-probe-success"
+			kind = validKind
 		} else if errors.Is(probeCtx.Err(), context.Canceled) && result.reason == "canceled" {
 			kind = "race-probe-canceled"
 		}
@@ -750,12 +768,32 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		})
 		if result.valid && a.validateRaceWinner(request, probed.candidate.member) {
 			a.racingRuntime.mu.Lock()
-			a.racingRuntime.capabilities[probed.candidate.member] = vaneCapabilityRecord{
+			a.recordCapabilityLocked(probed.candidate.member, vaneCapabilityRecord{
 				lowerBoundBPS: result.lowerBoundBPS, bytes: result.bytes, capHit: result.capHit, observedAt: a.clock.Now(),
-			}
-			a.pruneCapabilitiesLocked(a.clock.Now())
+			}, probed.startedAt)
 			a.racingRuntime.mu.Unlock()
 		}
+	}
+	// bankCompleted drains probes that already finished into the channel
+	// when the round ctx gives up. Their measurements were paid for;
+	// dropping them unbanked re-probed the same nodes next round
+	// (#270 item 26). Non-blocking: a probe still running is abandoned
+	// as before, and no winner is decided here.
+	bankCompleted := func() {
+		for {
+			select {
+			case probed := <-outcomes:
+				remaining--
+				bank(probed, "race-probe-surplus")
+			default:
+				return
+			}
+		}
+	}
+	// absorb books one finished probe and reports whether the race can decide.
+	absorb := func(probed outcome) bool {
+		result := probed.result
+		bank(probed, "race-probe-success")
 		// The last outcome to land closes the race on whatever qualified before
 		// it: an invalid peer arriving after a valid time-hit must not turn
 		// that winner into "no qualified challenger".
@@ -781,6 +819,7 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 		select {
 		case <-ctx.Done():
 			a.diagnostics.record(vaneDiagnosticRecord{kind: "race-canceled", reason: "group-canceled", handoffID: taskID, target: request.target, bucket: request.targetKey.targetScope, port: request.port, from: request.current.name})
+			bankCompleted()
 			a.abandonReservations(tickets)
 			return
 		case <-compareC:
@@ -820,35 +859,16 @@ func (a *Vane) runReconnectRace(ctx context.Context, cancel context.CancelFunc, 
 			var drained outcome
 			select {
 			case <-ctx.Done():
+				bankCompleted()
 				a.abandonReservations(tickets)
 				return
 			case drained = <-outcomes:
 			}
 			remaining--
-			drainedKind := "race-probe-invalid"
-			if drained.result.valid {
-				// A probe that completed (cap-hit) before the winner fired
-				// is a paid measurement: bank its capability instead of
-				// re-probing the same node next round.
-				drainedKind = "race-probe-surplus"
-			} else if errors.Is(probeCtx.Err(), context.Canceled) && drained.result.reason == "canceled" {
-				drainedKind = "race-probe-canceled"
-			}
-			a.diagnostics.record(vaneDiagnosticRecord{
-				kind: drainedKind, reason: drained.result.reason, handoffID: taskID,
-				target: request.target, bucket: request.targetKey.targetScope, port: request.port,
-				from: request.current.name, to: drained.candidate.member.name,
-				bps:        drained.result.lowerBoundBPS,
-				totalBytes: drained.result.bytes, age: drained.result.duration,
-			})
-			if drained.result.valid && a.validateRaceWinner(request, drained.candidate.member) {
-				a.racingRuntime.mu.Lock()
-				a.racingRuntime.capabilities[drained.candidate.member] = vaneCapabilityRecord{
-					lowerBoundBPS: drained.result.lowerBoundBPS, bytes: drained.result.bytes, capHit: drained.result.capHit, observedAt: a.clock.Now(),
-				}
-				a.pruneCapabilitiesLocked(a.clock.Now())
-				a.racingRuntime.mu.Unlock()
-			}
+			// A probe that completed (cap-hit) before the winner fired
+			// is a paid measurement: bank its capability instead of
+			// re-probing the same node next round.
+			bank(drained, "race-probe-surplus")
 		}
 		return
 	}
@@ -917,6 +937,13 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		a.learning.mu.Unlock()
 		a.mu.Unlock()
 		return nil, "stale-generation"
+	}
+	// WEAK-HANDOFF-DEBT: materialize any deferred weak-handoff debt before
+	// ranking race candidates, or the race could probe and crown the
+	// unrested old node until the next pick or watchdog tick applied it.
+	// Live only: an observe-mode race never steers shared state.
+	if a.switchMode == vaneSwitchLive {
+		a.applyWeakHandoffDebtsLocked()
 	}
 	// CENSUS: the race's cap fail-open must match pick's pool, not the probe
 	// challenger subset filtered below (#306 P2-1). A capped winner is only
@@ -1007,7 +1034,7 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 			zeroEpoch.epoch = 0
 			capability, ok = a.racingRuntime.capabilities[zeroEpoch]
 		}
-		if ok && !capability.observedAt.IsZero() && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
+		if ok && !capability.observedAt.IsZero() && !vaneFutureStamped(capability.observedAt, now) && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
 			candidates[index].capDemoted = capability.demoted
 			if !capability.demoted {
 				candidates[index].capFresh = true
@@ -1160,7 +1187,7 @@ func (a *Vane) snapshotFreshCapabilities(now time.Time) map[vaneMemberLease]vane
 	defer a.racingRuntime.mu.Unlock()
 	fresh := vaneFreshCapabilityPool.Get().(map[vaneMemberLease]vaneFreshCapability)
 	for member, record := range a.racingRuntime.capabilities {
-		if record.observedAt.IsZero() || now.Sub(record.observedAt) > vaneRacingCapabilityTTL {
+		if record.observedAt.IsZero() || vaneFutureStamped(record.observedAt, now) || now.Sub(record.observedAt) > vaneRacingCapabilityTTL {
 			continue
 		}
 		fresh[member] = vaneFreshCapability{bps: record.lowerBoundBPS, capHit: record.capHit, observedAt: record.observedAt, demoted: record.demoted}
@@ -1210,7 +1237,7 @@ func (a *Vane) snapshotCapabilitiesForScoring(now time.Time) map[vaneCapNameIden
 	defer a.racingRuntime.mu.Unlock()
 	fresh := vaneScoringCapabilityPool.Get().(map[vaneCapNameIdentity]vaneScoringCapability)
 	for member, record := range a.racingRuntime.capabilities {
-		if record.observedAt.IsZero() || now.Sub(record.observedAt) > 2*vaneRacingCapabilityTTL {
+		if record.observedAt.IsZero() || vaneFutureStamped(record.observedAt, now) || now.Sub(record.observedAt) > 2*vaneRacingCapabilityTTL {
 			continue
 		}
 		key := vaneCapNameIdentity{name: member.name, identity: member.identity}
@@ -1232,6 +1259,9 @@ func (a *Vane) snapshotCapabilitiesForScoring(now time.Time) map[vaneCapNameIden
 // as the estimate confidence so a proven node's advantage decays instead of
 // vanishing at the TTL edge.
 func vaneProbeEvidenceFreshness(now, observedAt time.Time) float64 {
+	if vaneFutureStamped(observedAt, now) {
+		return 0
+	}
 	age := now.Sub(observedAt)
 	if age <= 0 {
 		return 1
@@ -1433,11 +1463,34 @@ func (a *Vane) preflightRaceCandidatesWithCursor(ctx context.Context, candidates
 		ok    bool
 	}
 	outcomes := make(chan outcome, len(pool))
+	// Bounded dial concurrency (#270 item 82): the pool is eight wide,
+	// but only vaneRacingPreflightMaxConcurrent handshakes run at once.
+	sem := make(chan struct{}, vaneRacingPreflightMaxConcurrent)
 	for index, candidate := range pool {
 		ticket := tickets[index]
 		go func(index int, c vaneRaceCandidate, ticket vaneBudgetTicket) {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				// Never dialed: no charge, no diagnostic, just report
+				// not-passed so the collector can finish.
+				a.settleRaceBudget(ticket, 0)
+				outcomes <- outcome{index: index, ok: false}
+				return
+			}
+			defer func() { <-sem }()
 			result := preflight(ctx, c.proxy, a.racing.url, ticket.bytes)
-			a.settleRaceBudget(ticket, result.bytes)
+			charge := result.bytes
+			if !result.ok && result.bytes == 0 && result.reason != "canceled" {
+				// Zero-byte failure floor, same rule as full probes
+				// (#270 item 80).
+				charge = vaneProbeChargeBytes(ticket, vaneProbeResult{reason: result.reason})
+			}
+			a.settleRaceBudget(ticket, charge)
+			a.diagnostics.record(vaneDiagnosticRecord{
+				kind: "preflight-probe", reason: result.reason,
+				to: c.member.name, totalBytes: result.bytes,
+			})
 			outcomes <- outcome{index: index, ok: result.ok}
 		}(index, candidate, ticket)
 	}
@@ -1689,6 +1742,50 @@ func auxiliaryHeadroomLocked(limit, divisor, reserved, used, outstanding int64) 
 	return headroom
 }
 
+// recordCapabilityLocked banks one probe measurement unless a newer
+// measurement already landed while this probe was running. A probe's
+// result describes the window starting at measuredFrom, so a record
+// observed after that instant is fresher evidence and must not be
+// overwritten by the older window finishing late (#270 item 23: a
+// background re-probe used to clobber a race measurement taken during
+// its run, restamping the stale value as now). A future-stamped
+// incumbent is corrupt evidence (item 22) and never blocks the write.
+// Caller holds racingRuntime.mu; returns whether the record landed.
+func (a *Vane) recordCapabilityLocked(member vaneMemberLease, record vaneCapabilityRecord, measuredFrom time.Time) bool {
+	if existing, ok := a.racingRuntime.capabilities[member]; ok &&
+		!existing.observedAt.IsZero() && existing.observedAt.After(measuredFrom) &&
+		!vaneFutureStamped(existing.observedAt, record.observedAt) {
+		return false
+	}
+	a.racingRuntime.capabilities[member] = record
+	a.pruneCapabilitiesLocked(record.observedAt)
+	return true
+}
+
+// vaneProbeFailureFloorBytes is the minimum charge for a failed probe
+// that read no body bytes: roughly the dial + TLS handshake + headers it
+// did move, which body-only accounting never sees. Sized so a dead node
+// is bounded by the budget (a two-probe race round of pure failures
+// costs 32KiB, ~2000 such rounds per 64MiB hour) without letting the
+// floor itself distort the pool the way a 64KiB minimum would.
+const vaneProbeFailureFloorBytes = int64(16 * 1024)
+
+// vaneProbeChargeBytes is what a finished probe books against the budget:
+// the bytes actually read, except that a failed probe that read nothing
+// still pays vaneProbeFailureFloorBytes. Booking it at zero let a dead
+// node be re-probed without bound (#270 item 80). The floor is capped by
+// the ticket so a small endpoint never overpays. Canceled probes are
+// exempt: the round was abandoned, not measured.
+func vaneProbeChargeBytes(ticket vaneBudgetTicket, result vaneProbeResult) int64 {
+	if result.valid || result.bytes > 0 || result.reason == "canceled" {
+		return result.bytes
+	}
+	if ticket.bytes < vaneProbeFailureFloorBytes {
+		return ticket.bytes
+	}
+	return vaneProbeFailureFloorBytes
+}
+
 func (a *Vane) pruneCapabilitiesLocked(now time.Time) {
 	// CAPABILITY-FADE-WINDOW: records are kept for two TTLs so the pick
 	// scorer can fade probe evidence gradually instead of dropping it at the
@@ -1697,7 +1794,7 @@ func (a *Vane) pruneCapabilitiesLocked(now time.Time) {
 	// preflight unknown filtering do — so keeping fade-window records here
 	// changes memory only, not freshness decisions.
 	for key, record := range a.racingRuntime.capabilities {
-		if record.observedAt.IsZero() || now.Sub(record.observedAt) > 2*vaneRacingCapabilityTTL {
+		if record.observedAt.IsZero() || vaneFutureStamped(record.observedAt, now) || now.Sub(record.observedAt) > 2*vaneRacingCapabilityTTL {
 			delete(a.racingRuntime.capabilities, key)
 		}
 	}

@@ -205,6 +205,30 @@ func TestVaneCapacityVerdictStaysInItsEpisode(t *testing.T) {
 		}, time.Second, time.Millisecond, "the discarded measured verdict lands in CapacityStale")
 	})
 
+	// An unmeasured (probe-invalid) outcome on an aborted flow was never a
+	// verdict: it files under CapacityUnmeasured, not CapacityStale. Only a
+	// measured verdict discarded by the epoch is stale.
+	t.Run("an aborted flow files an invalid probe as unmeasured, not stale", func(t *testing.T) {
+		release := make(chan struct{})
+		_, clock, flow := newVaneCapacityEpisodeRig(t, release,
+			vaneProbeResult{valid: false, reason: "probe-invalid"})
+		require.Nil(t, flow.observe(vaneCapacityEpisodeWindow()))
+		require.True(t, vaneFlowVerifying(flow), "the pending low armed the check")
+		vaneAbortFlowAsSiblingClose(t, flow, clock.Now())
+		close(release)
+		require.Eventually(t, func() bool {
+			counters := flow.group.VaneDiagnostics().Counters
+			return counters.CapacityChecks == 1
+		}, time.Second, time.Millisecond)
+		counters := flow.group.VaneDiagnostics().Counters
+		require.Equal(t, uint64(1), counters.CapacityUnmeasured,
+			"an invalid probe never measured the node")
+		require.Zero(t, counters.CapacityStale,
+			"only a discarded measured verdict is stale")
+		require.Zero(t, counters.CapacityLimited)
+		require.Zero(t, counters.CapacityPaced)
+	})
+
 	t.Run("an aborted flow keeps the streak a paced verdict would drop", func(t *testing.T) {
 		release := make(chan struct{})
 		_, clock, flow := newVaneCapacityEpisodeRig(t, release, vanePacedProbeResult(vaneVerifyProbeBytes))

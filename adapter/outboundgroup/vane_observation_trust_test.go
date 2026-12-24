@@ -170,7 +170,15 @@ func TestVaneStallWatchdogSkipsInactiveFlows(t *testing.T) {
 				} else {
 					require.Equal(t, want, count)
 				}
-				require.Zero(t, countVaneEvents(group, "race-scheduled", ""))
+				if state == "zero-clock" {
+					// With the synthetic window booking the flow's real age
+					// (#270 item 55) instead of an age inflated by the zero
+					// last-sample clock, the judged stall legitimately
+					// schedules its race.
+					require.Equal(t, 1, countVaneEvents(group, "race-scheduled", ""))
+				} else {
+					require.Zero(t, countVaneEvents(group, "race-scheduled", ""))
+				}
 			})
 		}
 	}
@@ -588,7 +596,7 @@ func TestVanePartialSilenceJudgesStalledRead(t *testing.T) {
 	flow.createdAt = now.Add(-3 * time.Minute)
 	flow.lowWindows = 2
 	flow.mu.Unlock()
-	flow.setLastReadFunc(func() time.Time { return now.Add(-vaneLowVolumeAge - time.Second) })
+	flow.setLastReadFunc(func() (time.Time, int64) { return now.Add(-vaneLowVolumeAge - time.Second), 0 })
 
 	group.runFlowWatchdogTick(now)
 
@@ -630,7 +638,7 @@ func TestVanePartialSilenceWaitsForLowVolumeAge(t *testing.T) {
 			flow.targetScoped = true
 			flow.mu.Unlock()
 			flow.setPolicySubmitter(func(vanePolicyAction, bool) { submitted++ })
-			flow.setLastReadFunc(func() time.Time { return now.Add(-tc.silence) })
+			flow.setLastReadFunc(func() (time.Time, int64) { return now.Add(-tc.silence), 0 })
 
 			flow.observeSyntheticStall(now)
 

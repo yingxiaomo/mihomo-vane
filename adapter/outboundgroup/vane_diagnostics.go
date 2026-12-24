@@ -109,6 +109,15 @@ type VaneDiagnosticCounters struct {
 	ReprobeCanceled     uint64 `json:"reprobeCanceled"`
 	ReprobeBytes        uint64 `json:"reprobeBytes"`
 	ReprobeBudgetDenied uint64 `json:"reprobeBudgetDenied"`
+	// Preflight and capacity probes spend from the same hourly pool as the
+	// race probe, so their bytes are counted beside ProbeBytes/ReprobeBytes
+	// instead of vanishing from the spend picture (#270 item 24): total
+	// probe spend is ProbeBytes + ReprobeBytes + PreflightBytes +
+	// CapacityBytes. CapacityBytes is booked on the capacity-check record
+	// (the settled, clamped byte count), PreflightBytes on preflight-probe.
+	PreflightCount uint64 `json:"preflightCount"`
+	PreflightBytes uint64 `json:"preflightBytes"`
+	CapacityBytes  uint64 `json:"capacityBytes"`
 	// ProbeInvalidReasons splits ProbeInvalid by probe failure reason, so a
 	// rotated event ring can no longer erase why probes failed.
 	ProbeInvalidReasons map[string]uint64 `json:"probeInvalidReasons"`
@@ -168,23 +177,30 @@ type VaneDiagnosticRuntime struct {
 	// was judged at. It is captured before the counters snapshot is loaded,
 	// so it is never newer than the load — but it may be newer than
 	// UpdatedAt, which is the counters' last publish instant.
-	RuntimeAt                 time.Time                        `json:"runtimeAt"`
-	ActiveHints               int                              `json:"activeHints"`
-	ActiveSlowCooldowns       int                              `json:"activeSlowCooldowns"`
-	ActiveBudgets             int                              `json:"activeBudgets"`
-	ActiveChurnStates         int                              `json:"activeChurnStates"`
-	RacingBudgetStartedAt     *time.Time                       `json:"racingBudgetStartedAt,omitempty"`
-	RacingBudgetUsedBytes     int64                            `json:"racingBudgetUsedBytes"`
-	RacingBudgetReservedBytes int64                            `json:"racingBudgetReservedBytes"`
-	RacingBudgetResets        int64                            `json:"racingBudgetResets"`
-	ExplorationSince          *time.Time                       `json:"explorationSince,omitempty"`
-	ExplorationScopes         []VaneDiagnosticExplorationScope `json:"explorationScopes,omitempty"`
-	CapabilityCache           int                              `json:"capabilityCache"`
-	ActiveHandoffLeases       int                              `json:"activeHandoffLeases"`
-	ActiveTargetPreferences   int                              `json:"activeTargetPreferences"`
-	ActiveTargetCooldowns     int                              `json:"activeTargetCooldowns"`
-	LossTargets               int                              `json:"lossTargets"`
-	StallTargets              int                              `json:"stallTargets"`
+	RuntimeAt                 time.Time  `json:"runtimeAt"`
+	ActiveHints               int        `json:"activeHints"`
+	ActiveSlowCooldowns       int        `json:"activeSlowCooldowns"`
+	ActiveBudgets             int        `json:"activeBudgets"`
+	ActiveChurnStates         int        `json:"activeChurnStates"`
+	RacingBudgetStartedAt     *time.Time `json:"racingBudgetStartedAt,omitempty"`
+	RacingBudgetUsedBytes     int64      `json:"racingBudgetUsedBytes"`
+	RacingBudgetReservedBytes int64      `json:"racingBudgetReservedBytes"`
+	RacingBudgetResets        int64      `json:"racingBudgetResets"`
+	// Sub-quota slices of the same hourly pool (#270 item 24): without
+	// these, a capacity/re-probe budget denial was indistinguishable from
+	// the main pool running dry.
+	RacingCapacityUsedBytes     int64                            `json:"racingCapacityUsedBytes"`
+	RacingCapacityReservedBytes int64                            `json:"racingCapacityReservedBytes"`
+	RacingReprobeUsedBytes      int64                            `json:"racingReprobeUsedBytes"`
+	RacingReprobeReservedBytes  int64                            `json:"racingReprobeReservedBytes"`
+	ExplorationSince            *time.Time                       `json:"explorationSince,omitempty"`
+	ExplorationScopes           []VaneDiagnosticExplorationScope `json:"explorationScopes,omitempty"`
+	CapabilityCache             int                              `json:"capabilityCache"`
+	ActiveHandoffLeases         int                              `json:"activeHandoffLeases"`
+	ActiveTargetPreferences     int                              `json:"activeTargetPreferences"`
+	ActiveTargetCooldowns       int                              `json:"activeTargetCooldowns"`
+	LossTargets                 int                              `json:"lossTargets"`
+	StallTargets                int                              `json:"stallTargets"`
 	// Step 3 guard-rail tallies: how many target/member pairs actually cross
 	// the loss and stall lines. All pairs over the line means the line is
 	// drawn wrong, which the two raw tallies above cannot answer.
@@ -736,6 +752,9 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		next.Counters.ReprobeCount++
 		next.Counters.ReprobeCanceled++
 		next.Counters.ReprobeBytes += vaneDiagnosticBytes(record.totalBytes)
+	case "preflight-probe":
+		next.Counters.PreflightCount++
+		next.Counters.PreflightBytes += vaneDiagnosticBytes(record.totalBytes)
 	case "reprobe-budget-denied":
 		next.Counters.ReprobeBudgetDenied++
 	case "handoff-would-commit":
@@ -794,6 +813,7 @@ func (d *vaneDiagnostics) recordLocked(next *VaneDiagnosticsSnapshot, record van
 		}
 	case "capacity-check":
 		next.Counters.CapacityChecks++
+		next.Counters.CapacityBytes += vaneDiagnosticBytes(record.totalBytes)
 		// Only a measured outcome is a verdict. An unmeasured check means
 		// the node was never actually tested, so filing it as Limited
 		// blamed the node for a check that produced no evidence — during

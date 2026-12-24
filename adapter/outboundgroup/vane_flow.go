@@ -437,6 +437,14 @@ type vaneFlow struct {
 	closed            bool
 	handoff           *vaneHandoffToken
 	handoffStallTried bool
+	// handoffStallClaim is the in-flight unmeasured-recovery claim (0 = none),
+	// mirroring longStallPending: scheduling the valve only claims the one
+	// shot, and only a commit that actually lands spends it
+	// (settleHandoffStall). A valve that found no challenger, a dropped
+	// action, or a rejected commit releases the claim so a later tick can
+	// retry while the handoff token is still claimable.
+	handoffStallClaim uint64
+	handoffStallSeq   uint64
 	// longStallEscalated: the one budgeted race a target-scoped flow gets when a
 	// live path keeps it silent past vaneLongStallSilence. One shot per flow so
 	// repeated watchdog ticks cannot re-spend the hourly budget.
@@ -471,9 +479,10 @@ type vaneFlow struct {
 	// the client, not the node, was the bottleneck.
 	backloggedAt time.Time
 	backlogFunc  func() int64
-	// LAST-READ: the connection's last non-zero read, so a silent window ages
-	// on data arrival instead of on qualified samples.
-	lastReadFunc func() time.Time
+	// LAST-READ: the connection's last non-zero read and cumulative read
+	// bytes, so a silent window ages on data arrival instead of on qualified
+	// samples and books the bytes that really arrived.
+	lastReadFunc func() (time.Time, int64)
 }
 
 // flowStarted and flowEnded maintain the per-node live flow
@@ -586,6 +595,15 @@ func (a *Vane) trackFlow(flow *vaneFlow) {
 	}
 	a.flowSet[flow] = struct{}{}
 	a.flowsMu.Unlock()
+	a.startWatchdog()
+}
+
+// startWatchdog launches the group's single stall ticker on first use and
+// publishes its exit channel before the goroutine starts, so Close can
+// always wait for it. Every starter must go through here: registerHandoff
+// used to launch the loop bare, and when it won the Once, watchdogDone
+// stayed nil and Close waited for nothing (16).
+func (a *Vane) startWatchdog() {
 	a.watchdogOnce.Do(func() {
 		done := make(chan struct{})
 		a.watchdogMu.Lock()
@@ -606,6 +624,21 @@ func (a *Vane) forgetFlow(flow *vaneFlow) {
 	a.flowsMu.Lock()
 	delete(a.flowSet, flow)
 	a.flowsMu.Unlock()
+}
+
+// vaneRecoverGoroutine is the deferred panic guard for Vane's background
+// goroutines (18): only the policy action had a recover, so a panic in a
+// watchdog worker or a capacity/liveness probe crashed the whole process.
+// Recover and log; the caller arranges its own cleanup (deferred Done /
+// verifying clear / result send) so state still settles.
+func vaneRecoverGoroutine(name string) {
+	if r := recover(); r != nil {
+		vaneLogGoroutinePanic(name, r)
+	}
+}
+
+func vaneLogGoroutinePanic(name string, r any) {
+	log.Warnln("Vane: %s goroutine panicked (%v); recovered", name, r)
 }
 
 // flowWatchdogLoop is the group's single stall ticker. It stops when the
@@ -670,6 +703,7 @@ func (a *Vane) runFlowWatchdogTick(now time.Time) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer vaneRecoverGoroutine("watchdog worker")
 			for {
 				select {
 				case <-ctx.Done():
@@ -736,8 +770,11 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		// be shorter.
 		threshold := vaneZeroSampleSilence
 		since := started
+		var totalBytes int64
 		if probe != nil {
-			if at := probe(); !at.IsZero() && !at.Before(since) {
+			at, bytes := probe()
+			totalBytes = bytes
+			if !at.IsZero() && !at.Before(since) {
 				since = at
 				threshold = vanePartialSilence
 			}
@@ -756,7 +793,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		// evidence about the client, not the node. The synthetic window still
 		// goes through observe() so the backlog branch clears the streak.
 		if backlogGraceActive(backloggedAt, now) {
-			f.observeBackloggedStall(now.Sub(since), now.Sub(started), 0)
+			f.observeBackloggedStall(now.Sub(since), now.Sub(started), totalBytes)
 			return
 		}
 		dead, verified := f.group.nodePathDead(f, now)
@@ -781,7 +818,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 			untrusted:     true,
 			synthetic:     true,
 			silence:       now.Sub(since),
-			TotalBytes:    0,
+			TotalBytes:    totalBytes,
 			Age:           now.Sub(started),
 		}
 		if action := f.observe(synthetic); action != nil {
@@ -801,10 +838,25 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 	verdictAt := f.stallVerdictAt
 	backloggedAt := f.backloggedAt
 	f.mu.Unlock()
+	totalBytes := last.TotalBytes
 	if probe != nil {
-		if at := probe(); at.After(lastRead) {
+		at, bytes := probe()
+		if at.After(lastRead) {
 			lastRead = at
 		}
+		if bytes > totalBytes {
+			totalBytes = bytes
+		}
+	}
+	// The synthetic window books truth: the cumulative bytes the connection
+	// really read (bytes after the last qualified sample included) and the
+	// flow's real age. last.Age+silence undercounted the age whenever bytes
+	// arrived after the last sample, and last.TotalBytes froze the byte
+	// total at that sample, skewing the min-bytes, credit and small-flow
+	// gates that read them.
+	age := last.Age + now.Sub(lastRead)
+	if !started.IsZero() {
+		age = now.Sub(started)
 	}
 	silence := now.Sub(lastRead)
 	tolerance = f.group.handoffSilenceThreshold(token, started, tolerance, true)
@@ -819,7 +871,7 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 	// and the long-stall escalation; the graced window carries the backlog
 	// reason into observe().
 	if backlogGraceActive(backloggedAt, now) {
-		f.observeBackloggedStall(silence, last.Age+silence, last.TotalBytes)
+		f.observeBackloggedStall(silence, age, totalBytes)
 		return
 	}
 	dead, verified := f.group.nodePathDead(f, now)
@@ -832,22 +884,20 @@ func (f *vaneFlow) observeSyntheticStall(now time.Time) {
 		// AND stayed silent past the long line: below the line a small keep-alive
 		// is still rescued by its score, and a delivered-then-idle flow is a
 		// plausible idle client — neither escalates.
-		if !f.escalateLongStall(smallFlow(last, f.group.flow), now, silence) {
+		if !f.escalateLongStall(totalBytes < f.group.flow.minBytes, now, silence) {
 			return
 		}
 	} else if verified {
 		f.markPathDead(now)
 	}
-	// BPS must stay positive: observe() treats <= 0 as "no sample". The byte
-	// total is the last real cumulative total (nothing arrived since), and
-	// the age advances by the silence so the age/min-bytes gates see truth.
+	// BPS must stay positive: observe() treats <= 0 as "no sample".
 	synthetic := vaneThroughputObservation{
 		BitsPerSecond: 1,
 		untrusted:     true,
 		synthetic:     true,
 		silence:       silence,
-		TotalBytes:    last.TotalBytes,
-		Age:           last.Age + silence,
+		TotalBytes:    totalBytes,
+		Age:           age,
 	}
 	// The watchdog used to drop the action observe() returned, so a stalled
 	// flow's immediate plan (knownGood baseline) never ran at all.
@@ -949,26 +999,36 @@ func (a *Vane) siblingDelivering(exclude *vaneFlow, now time.Time) bool {
 }
 
 // weakTrigger reports whether the flow has no trusted low real window behind
-// its silence. Only such a switch is charged lightly at commit.
+// its silence. Only such a switch is charged lightly at commit. A dead-path
+// verdict is evidence with the same shelf life as a trusted low window: once
+// it ages past vaneEvidenceMaxAge it no longer makes the trigger strong, or
+// one failed handshake early in a long-lived flow would charge every later
+// silence in full forever.
 func (f *vaneFlow) weakTrigger() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.pathDeadAt.After(f.lastTrustedLowAt) {
+	now := f.group.clock.Now()
+	if f.pathDeadAt.After(f.lastTrustedLowAt) && now.Sub(f.pathDeadAt) <= vaneEvidenceMaxAge {
 		return false
 	}
-	return f.lastTrustedLowAt.IsZero() || f.group.clock.Now().Sub(f.lastTrustedLowAt) > vaneEvidenceMaxAge
+	return f.lastTrustedLowAt.IsZero() || now.Sub(f.lastTrustedLowAt) > vaneEvidenceMaxAge
 }
 
 // stallToleranceLocked is how long this flow may stay silent before the
-// watchdog treats the silence as a stall: the playback time its already-read
-// bytes cover, clamped so a tiny flow is not switched on a whim and a huge
-// flow is not left stalled for minutes.
+// watchdog treats the silence as a stall: the playback time its buffer
+// credit covers, clamped so a tiny flow is not switched on a whim and a huge
+// flow is not left stalled for minutes. The credit is what is left after
+// playback consumed its share — cumulative bytes minus demand over the
+// sample's age, the same ledger observe() judges — not the cumulative byte
+// count itself: a flow that read 500 MB over an hour has no buffer left,
+// however large its lifetime total looks.
 func (f *vaneFlow) stallToleranceLocked() time.Duration {
-	demand := f.group.flow.demandBPS
+	demand := f.effectiveDemandLocked()
 	if demand <= 0 {
 		return vaneStallSilence
 	}
-	buffered := time.Duration(float64(f.lastSample.TotalBytes) * 8 / demand * float64(time.Second))
+	creditSeconds := float64(f.lastSample.TotalBytes)*8/demand - f.lastSample.Age.Seconds()
+	buffered := time.Duration(creditSeconds * float64(time.Second))
 	if buffered < vaneStallToleranceMin {
 		return vaneStallToleranceMin
 	}
@@ -1028,7 +1088,7 @@ func (f *vaneFlow) setBacklogFunc(probe func() int64) {
 
 // LAST-READ: registered post-construction for the same reason as the backlog
 // probe — the flow is already inside the watchdog set by then.
-func (f *vaneFlow) setLastReadFunc(probe func() time.Time) {
+func (f *vaneFlow) setLastReadFunc(probe func() (time.Time, int64)) {
 	if f == nil {
 		return
 	}
@@ -1092,9 +1152,19 @@ func (f *vaneFlow) submitPolicyAction(action vanePolicyAction, delivered bool) {
 	submitter := f.policySubmitter
 	aborted := f.aborted
 	f.mu.Unlock()
-	if !aborted && submitter != nil {
-		submitter(action, delivered)
+	if aborted || submitter == nil {
+		// 54: never discard a decided action silently.
+		reason := "no-submitter"
+		if aborted {
+			reason = "already-aborted"
+		}
+		f.group.diagnostics.record(vaneDiagnosticRecord{
+			kind: "reconnect-rejected", reason: reason, target: f.target,
+			bucket: f.targetKey.target, port: f.port, from: f.candidate,
+		})
+		return
 	}
+	submitter(action, delivered)
 }
 
 // effectiveDemandLocked is the demand the buffer credit is judged against:
@@ -1205,7 +1275,11 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 	// while the flow keeps running at that rate (pacedVouchHoldsLocked),
 	// so a steady voice call is never re-probed and never rebuilds a
 	// streak for the same rate.
-	low := belowGlobal || lowLoss || lowLatency
+	// A synthetic window is a stall verdict, so it is low by construction —
+	// with the throughput line disabled (lowThroughputBPS == 0) its 1 bps
+	// cleared the line and the recovery branch cleared the race token of
+	// the race an earlier synthetic window had scheduled.
+	low := belowGlobal || lowLoss || lowLatency || sample.synthetic
 	pendingLow := low && !countedThroughput && !sample.synthetic
 	lowSignal := ""
 	if belowGlobal {
@@ -1296,28 +1370,34 @@ func (f *vaneFlow) observe(sample vaneThroughputObservation) vanePolicyAction {
 			f.lowWindows++
 		}
 	} else {
-		// STALL-STREAK: decay instead of reset. A throughput pulse between
-		// two silent windows is not a recovery; zeroing the streak let a
-		// bursty node hold the flow indefinitely. A healthy flow never
-		// accumulates a low window, so decay only changes degraded paths.
-		if f.lowWindows > 0 {
-			f.lowWindows--
-		}
-		f.lastNonLowAt = now
-		f.resetCapacityVerdictLocked()
-		// A healthy real window ends the long-stall episode too: the next
-		// silence is a new stall and may fund its own race, or a node that
-		// recovered once could never be rescued again.
+		// A synthetic window is silence, never a recovery. It only reaches
+		// this branch when the low line is disabled (lowThroughputBPS == 0,
+		// so its 1 bps is not "below the line"); treating it as healthy
+		// stamped lastNonLowAt and cleared the race token of the very race
+		// an earlier synthetic window scheduled, so the stall path disabled
+		// itself. Recovery bookkeeping is for real windows only.
 		if !sample.synthetic {
+			// STALL-STREAK: decay instead of reset. A throughput pulse between
+			// two silent windows is not a recovery; zeroing the streak let a
+			// bursty node hold the flow indefinitely. A healthy flow never
+			// accumulates a low window, so decay only changes degraded paths.
+			if f.lowWindows > 0 {
+				f.lowWindows--
+			}
+			f.lastNonLowAt = now
+			f.resetCapacityVerdictLocked()
+			// A healthy real window ends the long-stall episode too: the next
+			// silence is a new stall and may fund its own race, or a node that
+			// recovered once could never be rescued again.
 			f.longStallPending = 0
 			f.longStallEscalated = false
+			// A healthy window ends the pending episode: the lows it waited on
+			// were the client's, not the node's.
+			f.pendingSignalLows = 0
+			// A recovered flow invalidates any in-flight race: its result belongs
+			// to the previous low-window streak, not the next one (RACE-06).
+			f.raceToken = 0
 		}
-		// A healthy window ends the pending episode: the lows it waited on
-		// were the client's, not the node's.
-		f.pendingSignalLows = 0
-		// A recovered flow invalidates any in-flight race: its result belongs
-		// to the previous low-window streak, not the next one (RACE-06).
-		f.raceToken = 0
 	}
 	// STEADY-RATE: a real window that was not degraded against the flow
 	// itself is the flow's own rate. Synthetic windows carry no rate. The
@@ -2004,12 +2084,32 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 			})
 			return false
 		}
+		// 89: the closed/aborted read at the top raced the commit — the
+		// flow could close (or commit via a sibling) in between and this
+		// plan would still write a handoff for a dead connection. Recheck
+		// and commit under f.mu so markClosed/abort cannot interleave;
+		// lock order f.mu -> a.mu matches siblingCloseAction.
+		f.mu.Lock()
+		if f.closed || f.aborted {
+			f.mu.Unlock()
+			f.group.diagnostics.record(vaneDiagnosticRecord{
+				kind: "reconnect-rejected", reason: "closed-before-commit", handoffID: plan.raceID,
+				leaseID: vaneRaceLeaseID(plan.generation, plan.raceID), target: f.target,
+				bucket: f.targetKey.target, port: f.port, from: f.candidate, to: plan.challenger,
+				bps: sample.BitsPerSecond,
+			})
+			return false
+		}
 		commitReason := ""
 		if targetCommit {
 			commitReason = f.group.commitTargetHandoff(plan)
 		} else {
 			commitReason = f.group.commitReconnectDetailed(plan)
 		}
+		if commitReason == "" {
+			f.abortLocked()
+		}
+		f.mu.Unlock()
 		if commitReason != "" {
 			f.group.diagnostics.record(vaneDiagnosticRecord{
 				kind: "reconnect-rejected", reason: commitReason, handoffID: plan.raceID,
@@ -2019,9 +2119,6 @@ func (f *vaneFlow) policyActionForPlan(plan vaneReconnectPlan, sample vaneThroug
 			})
 			return false
 		}
-		f.mu.Lock()
-		f.abortLocked()
-		f.mu.Unlock()
 		// FANOUT: also close degraded siblings on the node we just left, so
 		// parallel streams do not stay stalled after a switch. Each sibling
 		// rechecks its own evidence; healthy or unmeasured flows stay open.
@@ -2250,6 +2347,17 @@ func (f *vaneFlow) runReconnectValve() {
 }
 
 func (f *vaneFlow) reconnectValve(stalled bool) bool {
+	return f.reconnectValveSettle(stalled, nil)
+}
+
+// reconnectValveSettle is reconnectValve with an outcome hook: settle reports
+// whether the submitted action actually committed, so a caller holding a
+// one-shot claim (recoverUnmeasuredHandoff) can release it when the valve
+// found no challenger, the action was dropped, or the commit was rejected.
+// On the stalled path the valve throttle stamp is likewise only a
+// reservation until a commit lands: a failed recovery releases its own
+// stamp instead of blocking the ordinary valve for a whole throttle window.
+func (f *vaneFlow) reconnectValveSettle(stalled bool, settle func(committed bool)) bool {
 	f.mu.Lock()
 	currentBPS, token := f.valveCurrentBPS, f.handoff
 	blocked := f.closed || f.aborted || backlogGraceActive(f.backloggedAt, f.group.clock.Now())
@@ -2265,6 +2373,21 @@ func (f *vaneFlow) reconnectValve(stalled bool) bool {
 	}
 	f.group.valveLastRun[f.targetStateKey] = now
 	f.group.mu.Unlock()
+	// Only the stalled (unmeasured-recovery) path releases its stamp on
+	// failure: it bypasses the throttle check, so stamping first would
+	// block the ordinary valve for a whole window over a run that never
+	// committed. The ordinary valve keeps its stamp even when it finds
+	// nothing — one prepare re-run per target per window is its design.
+	releaseThrottle := func() {
+		if !stalled {
+			return
+		}
+		f.group.mu.Lock()
+		if until, ok := f.group.valveLastRun[f.targetStateKey]; ok && until.Equal(now) {
+			delete(f.group.valveLastRun, f.targetStateKey)
+		}
+		f.group.mu.Unlock()
+	}
 
 	plan, reason := f.group.prepareReconnectForNodeDetailedSkipCooldown(
 		f.targetKey, f.target, f.port, f.candidate, f.identity, f.nodeEpoch, currentBPS, true, f.metadata)
@@ -2275,6 +2398,7 @@ func (f *vaneFlow) reconnectValve(stalled bool) bool {
 		bps: currentBPS,
 	})
 	if reason != "" {
+		releaseThrottle()
 		return false
 	}
 	// §E-BAR: a valve re-run has no new samples from the landing — the flow
@@ -2292,6 +2416,7 @@ func (f *vaneFlow) reconnectValve(stalled bool) bool {
 			from: f.candidate, to: plan.challenger,
 			bps: currentBPS,
 		})
+		releaseThrottle()
 		return false
 	}
 	// The early close rides the normal commit path with the §E skip flag; the
@@ -2302,9 +2427,28 @@ func (f *vaneFlow) reconnectValve(stalled bool) bool {
 	plan.valvePlan = true
 	sample := vaneThroughputObservation{BitsPerSecond: currentBPS, Age: f.group.clock.Now().Sub(now)}
 	action := f.policyActionForPlan(plan, sample, 0, false)
+	executed := false
 	f.submitPolicyAction(func() bool {
-		return f.group.handoffPending(token) && action()
+		executed = true
+		committed := f.group.handoffPending(token) && action()
+		if !committed {
+			releaseThrottle()
+		}
+		if settle != nil {
+			settle(committed)
+		}
+		return committed
 	}, true)
+	if !executed {
+		// The submitter dropped the action (aborted flow, nil submitter,
+		// observe mode): nothing committed, so neither the throttle stamp
+		// nor the caller's one-shot claim may stay spent.
+		releaseThrottle()
+		if settle != nil {
+			settle(false)
+		}
+		return false
+	}
 	return true
 }
 
@@ -2605,13 +2749,19 @@ func (a *Vane) nodeCoolingLocked(name string, now time.Time) bool {
 // incarnation they are gating. A cooldown recorded on the endpoint a provider
 // rebind replaced must not park the new one (pick's
 // candidateCoolingLockedWithCleanup is identity-checked; these commit-side
-// gates were not). An empty identity keeps the name-wide read.
+// gates were not). An empty identity keeps the name-wide read, and an
+// identity-less state row — a rest recorded before the node's identity was
+// known — cools by name for every incarnation until adoptCooledOrphanLocked
+// merges it. That is the same reading pick's cooldownUntilLockedWithCleanup
+// and candidateCoolingLockedWithCleanup already used; this gate required an
+// exact identity match, so the commit side could switch onto a node pick
+// considered cooling (#270 item 49).
 func (a *Vane) nodeCoolingForIdentityLocked(name, identity string, now time.Time) bool {
 	if identity == "" {
 		return a.nodeCoolingLocked(name, now)
 	}
 	state := a.nodes[name]
-	return state != nil && state.identity == identity && state.cooldown.After(now)
+	return state != nil && (state.identity == "" || state.identity == identity) && state.cooldown.After(now)
 }
 
 // sharedStateWritableLocked reports whether this group may still write node
@@ -2622,6 +2772,14 @@ func (a *Vane) nodeCoolingForIdentityLocked(name, identity string, now time.Time
 // or charge the ledger: its verdict would steer the successor's picks. Same
 // fence the target commit and the racing settlement already apply. Caller
 // holds a.mu and a.learning.mu.
+//
+// OBSERVE-EXEMPT (#270 item 13, verified by design): the pure observation
+// writers (observeConnect/Response/Throughput, recordCumulativeLoss,
+// recordLatency) deliberately do NOT take this fence. A retired generation's
+// in-flight connections still produce real measurements of the shared node,
+// and fencing them would discard that evidence; only verdicts that steer
+// the successor (cooling, ledger, target commit, racing settlement) are
+// fenced. Do not "fix" the asymmetry without revisiting that decision.
 func (a *Vane) sharedStateWritableLocked() bool {
 	return !a.closed && a.learningGeneration == a.learning.generation
 }
@@ -2955,6 +3113,13 @@ func (a *Vane) prepareReconnectForNodeDetailedSkipCooldown(targetKey vaneFlowKey
 		}
 	}
 	a.pruneFlowStateLocked(now)
+	// WEAK-HANDOFF-DEBT: materialize any deferred weak-handoff debt (the
+	// prune above may have just recorded one) before ranking challengers,
+	// or prepare could re-select the unrested old node until the next pick
+	// or watchdog tick applied it. Live only: observe mode never steers.
+	if a.switchMode == vaneSwitchLive {
+		a.applyWeakHandoffDebtsLocked()
+	}
 	// §E: the valve's re-run carries its own skip flag — the observation window
 	// it would hit was armed by the very commit being re-evaluated.
 	// SWITCH-LEDGER: throttle and budget are the only target-wide gates left.

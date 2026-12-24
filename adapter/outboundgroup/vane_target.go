@@ -230,10 +230,17 @@ func (a *Vane) rememberStickyLocked(target string, port uint16, name string, now
 	}
 	key := a.stickyKeyFor(target, port)
 	choice := a.stickiness[key]
-	if choice.name != name || choice.identity != identity {
-		// STICKY-RENEW: only a real change of exit renews the window. Renewing
-		// on every hit pinned the host forever — each new connection pushed
-		// expiresAt out another 60s, so a slow node was never re-evaluated.
+	if choice.name != name || choice.identity != identity || !choice.expiresAt.After(now) {
+		// STICKY-RENEW: only a real change of exit renews a live window.
+		// Renewing on every hit pinned the host forever — each new connection
+		// pushed expiresAt out another 60s, so a slow node was never
+		// re-evaluated. An EXPIRED window is different: when the same node
+		// wins again after expiry, this pick is a fresh decision and must
+		// start a fresh window. Without it the dead entry sat in the map
+		// until the next sweep (up to vaneStickySweepInterval later) while
+		// stickyChoiceLocked kept reporting no choice — a protection vacuum
+		// of up to ~60s after every expiry the incumbent survived (#270
+		// item 11).
 		choice.expiresAt = now.Add(vaneStickyTTL)
 	}
 	choice.name = name

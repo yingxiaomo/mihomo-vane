@@ -23,7 +23,6 @@ const (
 	VaneLearningSchemaVersion      = 3
 	vaneLearningRegistryLimit      = 256
 	vaneLearningPersistInterval    = 30 * time.Second
-	vaneLearningFutureSkew         = 5 * time.Minute
 	vaneLearningMaximumJitterValue = 1e12 // raw milliseconds and squared milliseconds, not logs
 	vaneLearningPayloadLimit       = 2 * 1024 * 1024
 	// vaneLearningMaximumCounter bounds every durable sample counter
@@ -683,7 +682,7 @@ func (s *vaneLearningState) restore(payload []byte) error {
 	// restoreNow with their own tolerances, so a genuinely bad field is still
 	// dropped.
 	restoreNow := now
-	if updatedAt.After(now.Add(vaneLearningFutureSkew)) {
+	if updatedAt.After(now.Add(vaneFutureStampTolerance)) {
 		rollback := updatedAt.Sub(now)
 		if rollback > vaneLearningMaxClockRollback {
 			rollback = vaneLearningMaxClockRollback
@@ -827,7 +826,7 @@ func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time
 }
 
 func (s *vaneLearningState) adoptRestoredNodeLocked(node vanePersistedNode, now time.Time, invalid *int) {
-	if node.Name == "" || len(node.Name) > 4096 || node.Identity == "" || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneLearningFutureSkew)) {
+	if node.Name == "" || len(node.Name) > 4096 || node.Identity == "" || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneFutureStampTolerance)) {
 		*invalid++
 		return
 	}
@@ -900,7 +899,7 @@ func (s *vaneLearningState) adoptRestoredTargetLocked(target vanePersistedTarget
 		target.SuspectedStallCount < 0 || target.SuspectedStallCount > vaneLearningMaximumCounter ||
 		target.LossSamples == 0 && target.AttemptCount == 0 ||
 		math.IsNaN(target.LossEMA) || math.IsInf(target.LossEMA, 0) || target.LossEMA < 0 || target.LossEMA > 1 ||
-		target.LastObservedAt.IsZero() || target.LastObservedAt.After(now.Add(vaneLearningFutureSkew)) {
+		target.LastObservedAt.IsZero() || target.LastObservedAt.After(now.Add(vaneFutureStampTolerance)) {
 		*invalid++
 		return
 	}
@@ -1132,7 +1131,7 @@ func restoreVaneDecayLayer(layer vanePersistedDecayLayer, now time.Time, maxAver
 	}
 	if layer.Weight <= 0 || layer.Weight > vaneLearningMaximumWeight || math.IsNaN(layer.Weight) || math.IsInf(layer.Weight, 0) ||
 		layer.Sum < 0 || math.IsNaN(layer.Sum) || math.IsInf(layer.Sum, 0) || layer.UpdatedAt.IsZero() ||
-		layer.UpdatedAt.After(now.Add(vaneLearningFutureSkew)) || layer.Sum/layer.Weight > maxAverage+vaneLearningAverageSlack {
+		layer.UpdatedAt.After(now.Add(vaneFutureStampTolerance)) || layer.Sum/layer.Weight > maxAverage+vaneLearningAverageSlack {
 		return vaneDecayLayer{}, false, true
 	}
 	return vaneDecayLayer{weight: layer.Weight, sum: layer.Sum, updatedAt: layer.UpdatedAt, valid: true}, true, false

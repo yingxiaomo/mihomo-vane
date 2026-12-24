@@ -94,6 +94,9 @@ func TestVaneRestoreCapsCounters(t *testing.T) {
 	_, invalidSwitch := restoreVaneProfile(&switchAway, vanePersistedNode{
 		SuccessCount: 1, CountersAt: now, SwitchAway: int64(vaneLearningMaximumCounterInt()) + 1,
 	}, now)
+	// int64(ceiling)+1: on 64-bit the ceiling is 1<<40, on 32-bit it is
+	// math.MaxInt — either way this is one past the durable ceiling in the
+	// int64 domain, not a wrapped negative.
 	require.True(t, invalidSwitch, "a switch-away debt above the ceiling is corruption")
 	require.Zero(t, switchAway.switchAway)
 
@@ -144,6 +147,16 @@ func TestVaneRestoreKeepsNearFutureProfileFields(t *testing.T) {
 			CumulSent:       1000,
 			CumulRetrans:    10,
 			CumulObservedAt: future,
+			TCP: vanePersistedMetrics{
+				Throughput: vanePersistedDualMetric{
+					Fast: vanePersistedDecayLayer{Weight: 2, Sum: 30, UpdatedAt: future, Valid: true},
+				},
+				Jitter: &vanePersistedJitter{
+					Mean:      vanePersistedDualMetric{Fast: vanePersistedDecayLayer{Weight: 1, Sum: 5, UpdatedAt: future, Valid: true}},
+					Deviation: vanePersistedDualMetric{Fast: vanePersistedDecayLayer{Weight: 1, Sum: 2, UpdatedAt: future, Valid: true}},
+					Samples:   9,
+				},
+			},
 		}},
 	}
 	payload, err := json.Marshal(snapshot)
@@ -163,6 +176,12 @@ func TestVaneRestoreKeepsNearFutureProfileFields(t *testing.T) {
 	require.Equal(t, uint64(1000), state.cumulSent)
 	require.Equal(t, uint64(10), state.cumulRetrans)
 	require.True(t, state.cumulAt.Equal(now), "the cumulative pair is re-stamped to now with a zero interval")
+	require.True(t, state.tcp.throughput.fast.valid,
+		"a near-future decay layer stamp is skew, not corruption")
+	require.InDelta(t, 15.0, state.tcp.throughput.fast.sum/state.tcp.throughput.fast.weight, 1e-12)
+	require.Equal(t, 9, state.tcp.jitter.samples,
+		"near-future jitter layer stamps keep the jitter tracker")
+	require.True(t, state.tcp.jitter.mean.fast.valid)
 
 	// Beyond the tolerance the stamp is still corruption: the fields stay dropped.
 	require.False(t, vaneFreshness(now.Add(vaneFutureStampTolerance+time.Minute), now))
@@ -294,13 +313,32 @@ func TestVanePushTargetTrimStaysOnePass(t *testing.T) {
 	})
 }
 
-// #14/#15 sanity: the average caps sit exactly where the live domains clamp.
+// #14/#15: the restore average caps must sit exactly at the top of the
+// domains the live observers clamp to, or restore would reject (or admit)
+// means the live path itself can produce. Drive the live clamp/observer
+// instead of restating the constants, so moving either side turns this red.
 func TestVaneDimensionAverageCapsMatchLiveDomains(t *testing.T) {
-	require.InDelta(t, 1.0, vaneLearningMaximumFailureAverage, 1e-12)
-	require.InDelta(t, math.Log(30000), vaneLearningMaximumConnectAverage, 1e-12)
-	require.InDelta(t, math.Log(60000), vaneLearningMaximumResponseAverage, 1e-12)
-	require.InDelta(t, math.Log(1e9), vaneLearningMaximumThroughputAverage, 1e-12)
-	require.InDelta(t, 20.723265836946411, math.Log(1e9), 1e-9)
+	require.InDelta(t, 1.0, vaneLearningMaximumFailureAverage, 1e-12,
+		"failure is a 0..1 probability")
+	require.InDelta(t, vaneLearningMaximumConnectAverage,
+		vaneLogClamp(1e18, 1, 30_000), 1e-12,
+		"connect cap must equal the live connect clamp top (observeConnect)")
+	require.InDelta(t, vaneLearningMaximumResponseAverage,
+		vaneLogClamp(1e18, 1, 60_000), 1e-12,
+		"response cap must equal the live response clamp top (observeResponse)")
+	require.InDelta(t, vaneLearningMaximumThroughputAverage,
+		vaneLogClamp(1e18, 8_192, 1_000_000_000), 1e-12,
+		"throughput cap must equal the live throughput clamp top (observeThroughput)")
+
+	// End to end: a restored mean exactly at each cap is adopted, one step
+	// above is corruption. (Covered per-dimension in
+	// TestVaneRestoreRejectsForgedDimensionAverages; here the caps are tied
+	// to the live clamp tops above.)
+	now := time.Now().UTC()
+	atCap := vanePersistedDecayLayer{Weight: 1, Sum: vaneLearningMaximumThroughputAverage, UpdatedAt: now, Valid: true}
+	_, valid, invalid := restoreVaneDualMetric(vanePersistedDualMetric{Fast: atCap}, now, vaneLearningMaximumThroughputAverage)
+	require.True(t, valid)
+	require.False(t, invalid)
 }
 
 // #14 (review 304): the target table's three counters share the durable-counter
@@ -465,7 +503,9 @@ func TestVaneLiveCountersSaturate(t *testing.T) {
 
 // #304 review nit: the hour-profile bucket count is a durable sample counter
 // too, so restore rejects a bucket above the ceiling and the live increment
-// saturates instead of freezing the bucket EMA at alpha ~ 0.
+// saturates instead of wrapping. (The bucket EMA alpha already decays as
+// base/(1+decay*samples), so a huge count makes alpha tiny either way; the
+// ceiling is about the durable counter domain, not about alpha.)
 func TestVaneProfileBucketCountersCapped(t *testing.T) {
 	now := time.Now().UTC()
 	over := &vanePersistedProfile{
@@ -482,4 +522,39 @@ func TestVaneProfileBucketCountersCapped(t *testing.T) {
 	profile.observe(now, 1_000_000)
 	require.Equal(t, int64(vaneLearningMaximumCounter), profile.buckets[index].samples,
 		"the live bucket sample count must saturate at the ceiling")
+}
+
+// #307 P3: a dual metric with one corrupt layer and one legal layer keeps
+// the legal layer and reports invalid — the partial-corruption gate must
+// neither drop the whole dimension nor silently swallow the corruption.
+func TestVaneRestoreDualMetricPartialCorruption(t *testing.T) {
+	now := time.Now().UTC()
+	legal := vanePersistedDecayLayer{Weight: 2, Sum: 20, UpdatedAt: now, Valid: true}
+	forged := vanePersistedDecayLayer{Weight: 1, Sum: vaneLearningMaximumThroughputAverage + 1, UpdatedAt: now, Valid: true}
+
+	dual, valid, invalid := restoreVaneDualMetric(
+		vanePersistedDualMetric{Fast: forged, Slow: legal}, now, vaneLearningMaximumThroughputAverage)
+	require.True(t, valid, "the legal slow layer survives")
+	require.True(t, invalid, "the forged fast layer is reported, not swallowed")
+	require.False(t, dual.fast.valid, "the forged layer is dropped")
+	require.True(t, dual.slow.valid)
+	require.InDelta(t, 10.0, dual.slow.sum/dual.slow.weight, 1e-12)
+
+	dual, valid, invalid = restoreVaneDualMetric(
+		vanePersistedDualMetric{Fast: legal, Slow: forged}, now, vaneLearningMaximumThroughputAverage)
+	require.True(t, valid)
+	require.True(t, invalid)
+	require.True(t, dual.fast.valid)
+	require.False(t, dual.slow.valid)
+
+	// A far-future layer stamp is corruption for that layer only, under the
+	// same tolerance vaneFreshness uses.
+	future := legal
+	future.UpdatedAt = now.Add(vaneFutureStampTolerance + time.Minute)
+	dual, valid, invalid = restoreVaneDualMetric(
+		vanePersistedDualMetric{Fast: future, Slow: legal}, now, vaneLearningMaximumThroughputAverage)
+	require.True(t, valid)
+	require.True(t, invalid)
+	require.False(t, dual.fast.valid)
+	require.True(t, dual.slow.valid)
 }

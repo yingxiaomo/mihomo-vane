@@ -103,15 +103,40 @@ func vaneExplorationScopeValues(index int) vaneTransport {
 	return vaneTransport(index)
 }
 
+// vaneEvidenceCoverageMicros grades how much of the scoring evidence a
+// candidate already carries, weighted exactly like the score itself. Every
+// dimension the score reads counts: the per-transport EMA dimensions plus
+// the six node-profile dimensions (loss/latency/success/maxRate/duration/
+// downloadTotal), which the snapshot fills for both transports. The old
+// tally counted only failure/connect/jitter (+response/throughput on TCP),
+// so a candidate with a rich profile but thin EMA looked unexplored and
+// kept winning exploration slots it did not need, while a profile-empty
+// candidate could read as fully covered (#270 items 10/48).
+//
+// The probeHint (a racing probe, or a fresh target-cap settlement folded
+// into the same slot) is throughput evidence too: it blends into the
+// throughput dimension by confidence, so the dimension's coverage is the
+// union of the learned estimate's and the hint's confidence. Response and
+// throughput stay TCP-only, matching what a UDP flow can observe.
 func vaneEvidenceCoverageMicros(snapshot vaneMetricsSnapshot, transport vaneTransport) int64 {
 	weights := vaneScoringFlat()
 	weighted := weights.failureWeight*vaneEstimateConfidence(snapshot.failure) +
 		weights.connectWeight*vaneEstimateConfidence(snapshot.connect) +
-		weights.jitterWeight*vaneEstimateConfidence(snapshot.jitter)
-	denominator := weights.failureWeight + weights.connectWeight + weights.jitterWeight
+		weights.jitterWeight*vaneEstimateConfidence(snapshot.jitter) +
+		weights.lossWeight*vaneEstimateConfidence(snapshot.loss) +
+		weights.latencyWeight*vaneEstimateConfidence(snapshot.latency) +
+		weights.successWeight*vaneEstimateConfidence(snapshot.success) +
+		weights.maxRateWeight*vaneEstimateConfidence(snapshot.maxRate) +
+		weights.durationWeight*vaneEstimateConfidence(snapshot.duration) +
+		weights.downloadTotalWeight*vaneEstimateConfidence(snapshot.downloadTotal)
+	denominator := weights.failureWeight + weights.connectWeight + weights.jitterWeight +
+		weights.lossWeight + weights.latencyWeight + weights.successWeight +
+		weights.maxRateWeight + weights.durationWeight + weights.downloadTotalWeight
 	if transport == vaneTransportTCP {
+		throughput := vaneEstimateConfidence(snapshot.throughput)
+		hint := vaneEstimateConfidence(snapshot.probeHint)
 		weighted += weights.responseWeight*vaneEstimateConfidence(snapshot.response) +
-			weights.throughputWeight*vaneEstimateConfidence(snapshot.throughput)
+			weights.throughputWeight*(1-(1-throughput)*(1-hint))
 		denominator += weights.responseWeight + weights.throughputWeight
 	}
 	if denominator <= 0 {
@@ -147,7 +172,8 @@ func (a *Vane) maybeSelectExplorationLocked(
 		return nil
 	}
 	if !a.exploration.enabled || metadata == nil || metadata.Type == C.INNER || target == "" || port == 0 ||
-		!hasAlive || anchor.name == "" || anchorCoolingAnywhere || baseline.name != anchor.name ||
+		!hasAlive || anchor.name == "" || anchorCoolingAnywhere ||
+		!anchor.matches(baseline.name, baseline.identity) ||
 		baseline.cooldownUntil.After(now) {
 		return nil
 	}
@@ -157,7 +183,7 @@ func (a *Vane) maybeSelectExplorationLocked(
 	var selectedLastOrdinal uint64
 	for i := range ranked {
 		candidate := &ranked[i]
-		if candidate.name == anchor.name || candidate.cooldownUntil.After(now) {
+		if anchor.matches(candidate.name, candidate.identity) || candidate.cooldownUntil.After(now) {
 			continue
 		}
 		lastOrdinal := uint64(0)
@@ -176,6 +202,15 @@ func (a *Vane) maybeSelectExplorationLocked(
 		}
 	}
 	if selected == nil {
+		return nil
+	}
+	// FULL-COVERAGE: exploration exists to buy missing evidence. When even
+	// the least-covered candidate is fully covered there is nothing to buy,
+	// and rotating picks anyway just churns exits on a timer (#270 items
+	// 10/48). The pick is not eligible, so the cadence counters do not
+	// advance either: when evidence later decays below full, exploration
+	// resumes from the current cadence instead of bursting on debt.
+	if selected.evidenceCoverageMicros >= 1_000_000 {
 		return nil
 	}
 

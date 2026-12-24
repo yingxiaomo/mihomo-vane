@@ -204,7 +204,7 @@ func restoreVaneThroughputProfile(persisted *vanePersistedProfile, now time.Time
 	}
 	for _, sample := range persisted.Ring {
 		if math.IsNaN(sample.BPS) || math.IsInf(sample.BPS, 0) || sample.BPS <= 0 ||
-			sample.At.IsZero() || sample.At.After(now.Add(vaneLearningFutureSkew)) {
+			sample.At.IsZero() || sample.At.After(now.Add(vaneFutureStampTolerance)) {
 			continue
 		}
 		p.ring[p.ringAt] = vaneThroughputProfileSample{bps: sample.BPS, at: sample.At}

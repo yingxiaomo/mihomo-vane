@@ -197,7 +197,7 @@ func TestVaneFlowSyntheticKeepsRealSampleClock(t *testing.T) {
 		group.diagnostics.writeMu.Unlock()
 		require.Equal(t, float64(1), event.bps, "watchdog must still feed a near-zero policy window")
 		require.Equal(t, original.TotalBytes, event.totalBytes)
-		require.Equal(t, original.Age+silence, event.age, "synthetic age must advance from the real sample, not from the previous tick")
+		require.Equal(t, clock.Now().Sub(flow.createdAt), event.age, "synthetic age is the flow's real age, not the last sample's age plus silence (#270 item 55)")
 	}
 }
 
@@ -379,7 +379,7 @@ func TestVaneFlowLandingSmallSilenceDoesNotPenalizeEarly(t *testing.T) {
 	observed := newVaneControlledConnWithNative(&vaneConnTestConn{}, clock, nil, nil, flow.observe,
 		func(vaneConnectionCloseObservation) { flow.releaseActiveFlowCount() }, flow.markClosed).(*vaneObservedConn)
 	observed.enableDirectPolicy()
-	flow.setLastReadFunc(observed.lastReadTime)
+	flow.setLastReadFunc(observed.lastReadStats)
 	t.Cleanup(func() { require.NoError(t, observed.Close()) })
 	clock.Advance(time.Second)
 	observed.observeRead(clock.Now(), 64, true)
