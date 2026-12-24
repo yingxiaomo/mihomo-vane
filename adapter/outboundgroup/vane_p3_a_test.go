@@ -118,7 +118,7 @@ func TestVaneP3A_WeakHandoffDebtAppliesOnUDPPick(t *testing.T) {
 	group.discardTargetHandoff(token)
 	now := clock.Now()
 	group.mu.Lock()
-	_, debtRecorded := group.weakHandoffDebts[alpha.Name()]
+	_, debtRecorded := group.weakHandoffDebts[vaneWeakHandoffDebtKey{name: alpha.Name(), identity: alpha.identity}]
 	weakRest := group.nodes[alpha.Name()].cooldown.Sub(now)
 	weakDebt := group.nodes[alpha.Name()].switchAway
 	group.mu.Unlock()

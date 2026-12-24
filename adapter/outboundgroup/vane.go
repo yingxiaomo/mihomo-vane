@@ -30,10 +30,13 @@ const (
 	vaneDefaultCooldown     = 30 * time.Second
 	vaneDefaultStateTTL     = 24 * time.Hour
 	vaneDefaultMaxStates    = 1024
-	// vaneMaximumMaxStates bounds max-states (#313 PR-E 34/58): each state
-	// is a full node profile, and the 2 MiB payload cannot persist more
-	// than a few thousand anyway. 16x the default leaves real headroom
-	// while keeping a typo from parking unbounded profiles in memory.
+	// vaneMaximumMaxStates bounds max-states (#313 PR-E 34/58, PR-F 76):
+	// each state is a full node profile, and the 2 MiB payload cannot
+	// persist more than a few thousand anyway. 16x the default leaves real
+	// headroom while keeping a typo from parking unbounded profiles in
+	// memory; 65536 was the looser alternate ceiling for the archive, but
+	// the stricter profile bound is the one that actually protects a
+	// small-memory router.
 	vaneMaximumMaxStates     = 16384
 	vaneDefaultMaxCooldowns  = 4096
 	vaneMaximumConfigSeconds = int((365 * 24 * time.Hour) / time.Second)
@@ -150,7 +153,10 @@ const vaneFutureStampTolerance = 5 * time.Minute
 // vaneFreshness reports whether a profile/cumul stamp is usable evidence at
 // now: present, no further in the future than the clock-skew tolerance, and no
 // older than the profile window. The live paths and the restore paths must use
-// this one predicate — they disagreed before #299.
+// this one predicate — they disagreed before #299. The decay-layer restore
+// gate checks the same tolerance (vaneFutureStampTolerance) without the age
+// window: an old decay layer is harmless because it decays to nothing, but a
+// far-future stamp would freeze it at full weight.
 func vaneFreshness(at, now time.Time) bool {
 	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) < vaneProfileAgeReset
 }
@@ -163,6 +169,17 @@ func vaneFreshness(at, now time.Time) bool {
 // latency staleness check both used a bare now.Sub until #307 P2-7).
 func vaneEvidenceFresh(at, now time.Time, ttl time.Duration) bool {
 	return !at.IsZero() && !at.After(now.Add(vaneFutureStampTolerance)) && now.Sub(at) <= ttl
+}
+
+// vaneFutureStamped reports whether at is further in the future than the
+// clock-skew tolerance. Freshness checks written as a bare now.Sub(at) < ttl
+// read a far-future stamp as a negative age and keep it "fresh" until the
+// wall clock catches up (#270 item 22: capability, liveness and paced
+// verdicts all did this, while profile/cumul evidence already went through
+// vaneFreshness). Callers with their own comparison shape add this guard
+// instead of re-deriving the tolerance.
+func vaneFutureStamped(at, now time.Time) bool {
+	return at.After(now.Add(vaneFutureStampTolerance))
 }
 
 func (s *vaneNodeState) recordSample(now time.Time, success bool) {
@@ -194,18 +211,32 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 }
 
 // switchAwayOfLocked reports a node's switch-away debt (SWITCH-SCORE).
-// Callers hold a.mu, which is where every mutation of a.nodes happens.
+// Callers hold a.mu and a.learning.mu (pick's ranking loop holds both).
 // The identity guard keeps the debt with the exact endpoint that earned it:
 // when a provider reload swaps in a new endpoint under the same name, a.nodes
 // may still hold the previous identity's state, and its debt must not count
 // against the new endpoint (#258).
 func (a *Vane) switchAwayOfLocked(name, identity string, now time.Time) int {
+	state := a.nodes[name]
+	if state == nil || state.identity != identity {
+		// LEARNING-ONLY (#270 item 50): a restored node that has not served
+		// this generation yet lives only in the learning store. A committing
+		// pick binds it into a.nodes through the snapshot read, but a
+		// read-only pick (Now/Unwrap/UI) must not mutate state, so it never
+		// binds — and the tie-break read a debt of zero for exactly the
+		// nodes whose metrics it could see through the learning fallback.
+		// Read the same row the snapshot read would, under the same
+		// stateTTL/future-stamp guards, without binding or deleting it.
+		state = a.learning.nodes[vaneLearningNodeKey(name, identity)]
+		if state == nil || state.identity != identity ||
+			state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) ||
+			now.Sub(state.lastObservedAt) >= a.stateTTL {
+			return 0
+		}
+	}
 	// AGE (#313 PR-E 28/85): the debt is reputation with a 7-day window from
 	// its own stamp; lastObservedAt restamps must not renew it.
-	if state := a.nodes[name]; state != nil && state.identity == identity {
-		return state.switchAwayDebt(now)
-	}
-	return 0
+	return state.switchAwayDebt(now)
 }
 
 // switchAwayStamp is the instant the debt's age runs from: its own stamp, or
@@ -481,8 +512,22 @@ type vaneAnchorKey struct {
 	transport vaneTransport
 }
 
+// vaneAnchor is the transport's stable baseline exit. It records the
+// incarnation (name + persistent identity), not just the name: a provider
+// rebind that reuses the name for a different endpoint must not inherit
+// the anchor — the new endpoint has not earned the baseline, exploration
+// must not treat it as the stable choice, and its cooldown must not block
+// the anchor from moving (#270 item 47). An empty identity is the
+// identity-less convention used across the group (sticky, cooldowns): it
+// matches by name alone.
 type vaneAnchor struct {
-	name string
+	name     string
+	identity string
+}
+
+// matches reports whether (name, identity) is the anchor's incarnation.
+func (anchor vaneAnchor) matches(name, identity string) bool {
+	return anchor.name == name && (anchor.identity == "" || anchor.identity == identity)
 }
 
 // vaneStickyChoice is the single per-target state of the simplified kernel
@@ -579,12 +624,12 @@ type Vane struct {
 	budget          map[vaneFlowKey]vaneSwitchBudget
 	targetHandoffs  map[vaneTargetKey]vaneHandoffLease
 	pendingHandoffs map[uint64]*vanePendingHandoff
-	// weakHandoffDebts holds old-node names whose weak commit terminated without
-	// a confirming claim, so the full switch-away rest is still owed
+	// weakHandoffDebts holds old-node incarnations whose weak commit terminated
+	// without a confirming claim, so the full switch-away rest is still owed
 	// (IDLE-SOCKET). The deletion paths run under heterogeneous lock contexts, so
 	// the debt is only recorded under a.mu here and materialized later, under
 	// a.mu + a.learning.mu, by applyWeakHandoffDebtsLocked. Guarded by a.mu.
-	weakHandoffDebts  map[string]int
+	weakHandoffDebts  map[vaneWeakHandoffDebtKey]int
 	targetPreferences map[vaneTargetKey]vaneTargetPreference
 	targetEvidence    map[vaneTargetEvidenceKey]vaneTargetEvidence
 	targetFailures    map[vaneTargetFailureKey]vaneTargetFailureState
@@ -602,6 +647,8 @@ type Vane struct {
 
 	churnMu sync.Mutex
 	churn   map[vaneChurnKey]*vaneChurnState
+	// churnPrunedAt throttles the O(n) churn table sweep (see pruneChurnLocked).
+	churnPrunedAt time.Time
 
 	// Per-node live flow counts are kept on their own lock —
 	// the counter churns per connection while a.mu guards selection state.
@@ -620,6 +667,18 @@ type Vane struct {
 	// watchdog tick. It is shared by the tick's worker pool, so it is an
 	// atomic instead of a plain counter.
 	livenessThisTick atomic.Int32
+	// identityMu serializes refreshNodeIdentities installs. The pick path
+	// re-reads the current pool under it, so a snapshot taken before a
+	// provider reload can never install over the newer one. Lock order:
+	// identityMu -> getProxiesMutex / a.mu; nothing takes it under a.mu.
+	identityMu       sync.Mutex
+	identitySnapshot []C.Proxy
+	identityValues   []string
+	identityCount    int
+	// beforeDeliverHook, when set by tests, runs just before a dialed
+	// connection is handed to the caller, so the close-during-delivery
+	// window can be exercised deterministically. Nil in production.
+	beforeDeliverHook func()
 }
 
 func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Vane, error) {
@@ -784,8 +843,9 @@ func PrepareVaneLearningStates(proxies map[string]C.Proxy) *VaneLearningActivati
 		if vane, ok := proxy.Adapter().(*Vane); ok {
 			vane.activationMu.Lock()
 			activated := vane.learningActivated
+			closed := vane.isClosed()
 			vane.activationMu.Unlock()
-			if !activated {
+			if !activated && !closed {
 				owner := acquireVaneLearningState(vane.Name(), vane.clock, vane.stateTTL, vane.maxStates)
 				batch.entries = append(batch.entries, vaneLearningActivationEntry{group: vane, owner: owner})
 			}
@@ -803,7 +863,12 @@ func (b *VaneLearningActivation) Commit() {
 	for _, entry := range b.entries {
 		a := entry.group
 		a.activationMu.Lock()
-		if !a.learningActivated {
+		// A group closed between Prepare and Commit must not be mounted:
+		// activating would bump the shared learning generation and fence
+		// the live successor group that already owns it, for a group that
+		// will never serve. Close sets closed under activationMu, so this
+		// check is serialized against it.
+		if !a.learningActivated && !a.isClosed() {
 			generation := activateVaneLearningState(entry.owner, a.stateTTL, a.maxStates)
 			a.mu.Lock()
 			a.attachLearningState(entry.owner, generation)
@@ -1017,6 +1082,7 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 		return nil, err
 	}
 
+	rawConn := conn
 	deferredAvailability := N.NeedHandshake(conn)
 	a.observeConnectEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportTCP, finished, vaneElapsed(start, finished))
 	conn.AppendToChains(a)
@@ -1124,11 +1190,33 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			activeFlow.setBacklogFunc(observed.pendingBacklog)
 			// LAST-READ: the watchdog ages a silent window on the last byte
 			// that arrived, not on the last qualified sample.
-			activeFlow.setLastReadFunc(observed.lastReadTime)
+			activeFlow.setLastReadFunc(observed.lastReadStats)
 			// §E: the switched-to flow counts empty windows on its own
 			// connection; other connections on the same hint never arm it.
 			observed.setOnEmptyWindow(activeFlow.noteEmptyWindow)
 		}
+	}
+	if a.beforeDeliverHook != nil {
+		a.beforeDeliverHook()
+	}
+	if a.isClosed() {
+		// The group closed during post-dial bookkeeping, after the
+		// mid-dial check. This final check is the delivery linearization
+		// point: a Close after it races a delivered connection (which
+		// stays usable, as in-flight connections always have), a Close
+		// before it must not hand out a connection through a dead group
+		// with a flow registered on a stopped watchdog. Close the raw
+		// conn directly so no close observation is booked for a
+		// connection that was never delivered.
+		if activeFlow != nil {
+			activeFlow.markClosed()
+			activeFlow.cancelHandoff("group-closed")
+			activeFlow.releaseActiveFlowCount()
+		}
+		if rawConn != nil {
+			_ = rawConn.Close()
+		}
+		return nil, errVaneClosed
 	}
 	return controlled, nil
 }
@@ -1192,6 +1280,16 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 
 	a.observeConnectEpochIdentity(proxy.Name(), identity, nodeEpoch, vaneTransportUDP, finished, vaneElapsed(start, finished))
 	packetConn.AppendToChains(a)
+	if a.beforeDeliverHook != nil {
+		a.beforeDeliverHook()
+	}
+	if a.isClosed() {
+		// Same delivery linearization point as DialContext.
+		if packetConn != nil {
+			_ = packetConn.Close()
+		}
+		return nil, errVaneClosed
+	}
 	return newFirstPacketWriteVaneCallbackConn(packetConn, func(writeErr error) {
 		now := a.clock.Now()
 		if writeErr == nil {
@@ -1212,18 +1310,66 @@ func (a *Vane) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	}), nil
 }
 
+// displayProxy is the cheap read-only view behind Now/Unwrap/MarshalJSON.
+// Those callers run per connection (the tunnel unwraps under its config
+// read lock while matching rules) and per API listing, so they must not run
+// the full ranking pick: that took a.mu + learning.mu, snapshotted every
+// candidate's evidence and geo-matched the target, all while blocking a
+// config reload behind the tunnel lock. The anchor is the node selection
+// last committed to for the transport, which is what "now" means for the
+// other group types; before any pick, or when the anchor left the pool or
+// died, the first live compatible member stands in. The real dial path
+// still ranks in full.
+func (a *Vane) displayProxy(transport vaneTransport, touch bool) C.Proxy {
+	if transport == vaneTransportUDP && a.disableUDP {
+		return a.EmptyFallback()
+	}
+	proxies := a.GetProxies(touch)
+	if len(proxies) == 0 {
+		return a.EmptyFallback()
+	}
+	a.mu.Lock()
+	anchorName := a.anchors[vaneAnchorKey{transport: transport}].name
+	a.mu.Unlock()
+	var firstCompatible, firstAlive C.Proxy
+	for _, proxy := range proxies {
+		if transport == vaneTransportUDP && !proxy.SupportUDP() {
+			continue
+		}
+		if firstCompatible == nil {
+			firstCompatible = proxy
+		}
+		if proxy.AliveForTestUrl(a.testURL) {
+			if firstAlive == nil {
+				firstAlive = proxy
+			}
+			if proxy.Name() == anchorName {
+				return proxy
+			}
+		}
+	}
+	if firstAlive != nil {
+		return firstAlive
+	}
+	if firstCompatible != nil {
+		return firstCompatible
+	}
+	return a.EmptyFallback()
+}
+
 func (a *Vane) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	transport := vaneTransportTCP
 	if metadata != nil && metadata.NetWork == C.UDP {
 		transport = vaneTransportUDP
 	}
-	// Unwrap is used by rule and protocol inspection. It must not mutate anchors,
-	// evidence, cooldowns or candidate freshness.
-	return a.pick(metadata, transport, touch, false)
+	// Unwrap is used by rule and protocol inspection. It must not mutate
+	// anchors, evidence, cooldowns or candidate freshness, and it runs
+	// under the tunnel config read lock: the cheap display view only.
+	return a.displayProxy(transport, touch)
 }
 
 func (a *Vane) Now() string {
-	return a.pick(nil, vaneTransportTCP, false, false).Name()
+	return a.displayProxy(vaneTransportTCP, false).Name()
 }
 
 func (a *Vane) SupportUDP() bool {
@@ -1243,7 +1389,21 @@ func (a *Vane) IsL3Protocol(metadata *C.Metadata) bool {
 	if metadata != nil && metadata.NetWork == C.UDP {
 		transport = vaneTransportUDP
 	}
-	return a.pick(metadata, transport, false, false).IsL3Protocol(metadata)
+	if transport == vaneTransportUDP && a.disableUDP {
+		return a.EmptyFallback().IsL3Protocol(metadata)
+	}
+	// Selection is dynamic, so any compatible member may carry the dial:
+	// answering from one ranked pick was both expensive and racy. The DNS
+	// caller only needs the conservative answer.
+	for _, proxy := range a.GetProxies(false) {
+		if transport == vaneTransportUDP && !proxy.SupportUDP() {
+			continue
+		}
+		if proxy.IsL3Protocol(metadata) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Vane) MarshalJSON() ([]byte, error) {
@@ -1273,13 +1433,36 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	now := a.clock.Now()
 	snapshot := a.diagnostics.snapshot()
 	snapshot.Runtime.RuntimeAt = now
-	racingURL := ""
-	if a.racing.url != nil {
-		racingURL = a.racing.url.String()
+	racingURL := vaneRacingURLForDiagnostics(a.racing.url)
+	// JSON shape: empty collections render as []/{} , never null, so a
+	// reader needs no null case per field.
+	if snapshot.Suppressions == nil {
+		snapshot.Suppressions = make(map[string]uint64)
 	}
+	if snapshot.Rejections == nil {
+		snapshot.Rejections = make(map[string]uint64)
+	}
+	if snapshot.ChurnSuppressions == nil {
+		snapshot.ChurnSuppressions = make(map[string]uint64)
+	}
+	if snapshot.Counters.ProbeInvalidReasons == nil {
+		snapshot.Counters.ProbeInvalidReasons = make(map[string]uint64)
+	}
+	snapshot.Runtime.ActiveFlows = make(map[string]int)
+	snapshot.Runtime.ThroughputProfiles = make(map[string]VaneDiagnosticThroughputProfile)
+	snapshot.Distributions = make(map[string]VaneDiagnosticDistribution)
 	snapshot.Config = VaneDiagnosticConfig{
 		FlowEnabled:                   a.flow.enabled,
-		FlowDomains:                   append([]string(nil), a.flow.domains...),
+		FlowDomains:                   append([]string{}, a.flow.domains...),
+		SwitchMargin:                  float64(a.switchMargin) / 1_000_000,
+		TargetCooldownMS:              a.targetCooldown.Milliseconds(),
+		StateTTLMS:                    a.stateTTL.Milliseconds(),
+		MaxStates:                     a.maxStates,
+		DisableUDP:                    a.disableUDP,
+		Families:                      vaneRenderRules(a.rules),
+		HashRules:                     vaneRenderRules(a.hashRules),
+		FlowRuleSets:                  append([]string{}, a.flow.ruleSets...),
+		FlowGeoSites:                  append([]string{}, a.flow.geoSites...),
 		LowThroughputBPS:              a.flow.lowThroughputBPS,
 		LowWindows:                    a.flow.lowWindows,
 		MaxLowWindows:                 a.flow.maxLowWindows,
@@ -1309,6 +1492,8 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	a.mu.Lock()
 	// Reload generations share canonical node profiles and cooldowns.
 	a.learning.mu.Lock()
+	snapshot.Runtime.Closed = a.closed
+	snapshot.Runtime.LearningGeneration = a.learningGeneration
 	for _, hint := range a.hints {
 		if hint.expiresAt.After(now) {
 			snapshot.Runtime.ActiveHints++
@@ -1368,14 +1553,10 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 		}
 	}
 	// Copy the live per-node flow counts — never expose the
-	// internal map's reference. An empty counter set keeps the zero Runtime
-	// value (nil map), matching the diagnostics read contract.
+	// internal map's reference.
 	a.flowsMu.Lock()
-	if len(a.activeFlows) > 0 {
-		snapshot.Runtime.ActiveFlows = make(map[string]int, len(a.activeFlows))
-		for name, count := range a.activeFlows {
-			snapshot.Runtime.ActiveFlows[name] = count
-		}
+	for name, count := range a.activeFlows {
+		snapshot.Runtime.ActiveFlows[name] = count
 	}
 	a.flowsMu.Unlock()
 	// The passive throughput profile per node. Reads are pure — the
@@ -1399,9 +1580,7 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			throughputProfiles[name] = node
 		}
 	}
-	if len(throughputProfiles) > 0 {
-		snapshot.Runtime.ThroughputProfiles = throughputProfiles
-	}
+	snapshot.Runtime.ThroughputProfiles = throughputProfiles
 	// The node-pool distribution per scoring dimension. Values are gathered
 	// here, under the same locks as the throughput profiles; the sort and
 	// the percentile math run after the unlocks below, so the read never
@@ -1414,7 +1593,10 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 		distributionSnapshots = append(distributionSnapshots, vaneMergedNodeSnapshot(state, now))
 	}
 	if a.exploration.enabled {
-		snapshot.Runtime.ExplorationSince = a.explorationSince
+		if !a.explorationSince.IsZero() {
+			since := a.explorationSince
+			snapshot.Runtime.ExplorationSince = &since
+		}
 		snapshot.Runtime.ExplorationScopes = make([]VaneDiagnosticExplorationScope, 0, vaneExplorationScopeCount)
 		for index, state := range a.explorationScopes {
 			transport := vaneExplorationScopeValues(index)
@@ -1444,13 +1626,39 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.CapabilityCache++
 		}
 	}
-	snapshot.Runtime.RacingBudgetStartedAt = a.racingRuntime.budget.startedAt
+	// Rollover before reading: a snapshot taken in a new budget hour must
+	// not report last hour's used bytes as this hour's spend just because
+	// no probe has reserved since the boundary (#270 item 24).
+	a.rolloverRaceBudgetLocked(now)
+	if !a.racingRuntime.budget.startedAt.IsZero() {
+		startedAt := a.racingRuntime.budget.startedAt
+		snapshot.Runtime.RacingBudgetStartedAt = &startedAt
+	}
+	snapshot.Runtime.InFlightRaces = len(a.racingRuntime.inFlightTargets)
 	snapshot.Runtime.RacingBudgetUsedBytes = a.racingRuntime.budget.used
 	snapshot.Runtime.RacingBudgetReservedBytes = a.racingRuntime.budget.reserved
 	snapshot.Runtime.RacingBudgetResets = a.racingRuntime.budgetResets
+	snapshot.Runtime.RacingCapacityUsedBytes = a.racingRuntime.budget.capacityUsed
+	snapshot.Runtime.RacingCapacityReservedBytes = a.racingRuntime.budget.capacityReserved
+	snapshot.Runtime.RacingReprobeUsedBytes = a.racingRuntime.budget.reprobeUsed
+	snapshot.Runtime.RacingReprobeReservedBytes = a.racingRuntime.budget.reprobeReserved
 	a.racingRuntime.mu.Unlock()
 	snapshot.Runtime.ActiveChurnStates = a.activeChurnStates(now)
+	members := a.GetProxies(false)
+	snapshot.Runtime.MemberCount = len(members)
+	for _, member := range members {
+		if member.AliveForTestUrl(a.testURL) {
+			snapshot.Runtime.AliveMembers++
+		}
+	}
+	snapshot.Runtime.Now = a.Now()
+	if snapshot.GrayFailure.Series == nil {
+		snapshot.GrayFailure.Series = []VaneDiagnosticGraySeries{}
+	}
 	snapshot.GrayFailure = a.gray.snapshot(snapshot.GrayFailure)
+	if snapshot.GrayFailure.Series == nil {
+		snapshot.GrayFailure.Series = []VaneDiagnosticGraySeries{}
+	}
 	if learningState != nil {
 		snapshot.LearningPersistence = learningState.status()
 	}
@@ -1632,7 +1840,7 @@ func (a *Vane) pickDecision(ctx context.Context, metadata *C.Metadata, transport
 func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, transport vaneTransport, touch, commit, claimHandoff bool) vanePickDecision {
 	proxies := a.GetProxies(touch)
 	if commit {
-		a.refreshNodeIdentities(proxies)
+		a.refreshNodeIdentitiesCurrent()
 	}
 	// disableUDP can no longer be folded into the compatible filter: the hash
 	// pool below must be transport-independent, so UDP-incompatible nodes stay
@@ -1666,7 +1874,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// with the writer. Non-family hosts take part too: their cap records are
 	// keyed (rawHost, member), isolated per host, and only a host with an
 	// actual settlement record ever reads one.
-	targetCapKey := vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
+	targetCapKey := vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(target), port: port}
 	if scoped, ok := a.targetScopeForKey(target, port); ok {
 		targetCapKey = scoped
 	}
@@ -1925,10 +2133,14 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	anchorCoolingAnywhere := false
 	if anchor.name != "" {
 		for _, candidate := range ranked {
-			if candidate.name == anchor.name {
-				identity := vaneProxyPersistentIdentity(candidate.proxy)
-				anchorCoolingAnywhere = a.candidateCoolingLocked(transport, anchor.name, identity, now, commit) ||
-					a.candidateCoolingLockedWithCleanup(anchor.name, identity, now, commit)
+			// ANCHOR-IDENTITY (#270 item 47): only the anchor's own
+			// incarnation can be "the anchor cooling". A same-name rebind is
+			// a different endpoint; its cooldown must not freeze the anchor
+			// slot, and with no anchor incarnation in the pool the anchor is
+			// free to move to this pick's winner below.
+			if anchor.matches(candidate.name, candidate.identity) {
+				anchorCoolingAnywhere = a.candidateCoolingLocked(transport, anchor.name, candidate.identity, now, commit) ||
+					a.candidateCoolingLockedWithCleanup(anchor.name, candidate.identity, now, commit)
 				break
 			}
 		}
@@ -1978,7 +2190,6 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				state := a.ensureProxyNodeLocked(selected, now)
 				a.pruneLocked(now, proxies)
 				a.learning.markDirtyLocked(now)
-				snapshot := state.snapshot(transport, now)
 				decision := vanePickDecision{proxy: selected, identity: state.identity, nodeEpoch: state.epoch, reportedAliveAtSelection: hasAlive, handoff: handoff}
 				a.learning.mu.Unlock()
 				a.mu.Unlock()
@@ -1998,7 +2209,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 					record.previousBPS = handoff.previousBPS
 				}
 				a.diagnostics.record(record)
-				a.recordPickScoredSnapshot("target-hint", transport, target, port, selected.Name(), snapshot)
+				a.recordPickScoredCandidate("target-hint", transport, target, port, allCandidates, selected)
 				return decision
 			}
 		}
@@ -2006,7 +2217,6 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			state := a.ensureProxyNodeLocked(hinted, now)
 			a.pruneLocked(now, proxies)
 			a.learning.markDirtyLocked(now)
-			snapshot := state.snapshot(transport, now)
 			decision := vanePickDecision{proxy: hinted, identity: state.identity, nodeEpoch: state.epoch, reportedAliveAtSelection: hasAlive, handoff: handoff}
 			a.learning.mu.Unlock()
 			a.mu.Unlock()
@@ -2025,7 +2235,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				record.previousBPS = handoff.previousBPS
 			}
 			a.diagnostics.record(record)
-			a.recordPickScoredSnapshot("hint", transport, target, port, hinted.Name(), snapshot)
+			a.recordPickScoredCandidate("hint", transport, target, port, allCandidates, hinted)
 			return decision
 		}
 	}
@@ -2039,11 +2249,10 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			state := a.ensureProxyNodeLocked(selected, now)
 			a.pruneLocked(now, proxies)
 			a.learning.markDirtyLocked(now)
-			snapshot := state.snapshot(transport, now)
 			decision := vanePickDecision{proxy: selected, identity: state.identity, nodeEpoch: state.epoch, reportedAliveAtSelection: hasAlive}
 			a.learning.mu.Unlock()
 			a.mu.Unlock()
-			a.recordPickScoredSnapshot("target-"+source, transport, target, port, selected.Name(), snapshot)
+			a.recordPickScoredCandidate("target-"+source, transport, target, port, allCandidates, selected)
 			return decision
 		}
 	}
@@ -2104,8 +2313,8 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// A target-scoped failure is a one-off bypass, not evidence that the
 		// transport's healthy global anchor should change for every target. An
 		// explicit exploration is an observation allocation, not an anchor vote.
-		if explorationSelection == nil && pinned == nil && (!anchorCoolingAnywhere || anchor.name == "" || chosen.name == anchor.name) {
-			a.anchors[anchorKey] = vaneAnchor{name: chosen.name}
+		if explorationSelection == nil && pinned == nil && (!anchorCoolingAnywhere || anchor.name == "" || anchor.matches(chosen.name, chosen.identity)) {
+			a.anchors[anchorKey] = vaneAnchor{name: chosen.name, identity: chosen.identity}
 		}
 		// STICKY-ANCHOR: sticky is per-target state and must not share the
 		// global anchor's cooling guard. Every handoff cools the node it
@@ -2140,15 +2349,29 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	return decision
 }
 
-// recordPickScoredSnapshot covers the sticky early returns that never reach the
-// ranking loop: without it a flow served from target memory logs nothing.
-func (a *Vane) recordPickScoredSnapshot(reason string, transport vaneTransport, target string, port uint16, name string, snapshot vaneMetricsSnapshot) {
-	parts := scoreVaneMetricsPartsWith(vaneScoringForLow(a.flow.lowThroughputBPS), snapshot)
-	a.diagnostics.record(vaneDiagnosticRecord{
-		kind: "pick-scored", reason: reason, target: target, port: port,
-		transport: transport.String(),
-		to:        name, scoreMicros: parts.total, scoreParts: parts.explain(),
-	})
+// recordPickScoredCandidate covers the early returns (target memory, hint,
+// UDP family exit) that bypass the final ranking choice: without it a flow
+// served from target memory logs nothing. It reports the candidate's own
+// ranking parts — the exact score pick ranked it by, probeHint and
+// target-cap folding included. Re-snapshotting the node state here scored
+// a different snapshot on the same scale: the fresh snapshot carries no
+// probeHint, so the diagnostic disagreed with the ranking score whenever
+// probe or target-cap evidence was in play (#270 item 9).
+func (a *Vane) recordPickScoredCandidate(reason string, transport vaneTransport, target string, port uint16, candidates []vaneRankedProxy, proxy C.Proxy) {
+	identity := vaneProxyPersistentIdentity(proxy)
+	for i := range candidates {
+		candidate := &candidates[i]
+		if candidate.name != proxy.Name() || candidate.identity != identity {
+			continue
+		}
+		a.diagnostics.record(vaneDiagnosticRecord{
+			kind: "pick-scored", reason: reason, target: target, port: port,
+			transport: transport.String(),
+			to:        candidate.name, scoreMicros: candidate.scoreMicros, scoreParts: candidate.parts.explain(),
+			throughputMissing: candidate.parts.throughputMissing,
+		})
+		return
+	}
 }
 
 // recordPickScored explains one committed pick: the winner, its weighted
@@ -2156,7 +2379,7 @@ func (a *Vane) recordPickScoredSnapshot(reason string, transport vaneTransport, 
 // probe overrode it. A pick that stays on the transport's global anchor is not
 // logged, so plain browsing stays quiet.
 func (a *Vane) recordPickScored(transport vaneTransport, target string, port uint16, chosen vaneRankedProxy, ranked []vaneRankedProxy, anchor vaneAnchor) {
-	if len(ranked) == 0 || (chosen.name == anchor.name) {
+	if len(ranked) == 0 || anchor.matches(chosen.name, chosen.identity) {
 		return
 	}
 	a.diagnostics.record(vaneDiagnosticRecord{
@@ -2781,7 +3004,7 @@ func (a *Vane) demoteProbeCapabilityLease(lease vaneMemberLease, observedBPS flo
 	// AGE-GUARD: a record older than the fresh TTL is no longer probe
 	// evidence for admission, so real traffic must not rewrite it (that
 	// would keep a stale claim alive under a demoted flag).
-	if ok && !rec.observedAt.IsZero() && now.Sub(rec.observedAt) > vaneRacingCapabilityTTL {
+	if ok && !rec.observedAt.IsZero() && (vaneFutureStamped(rec.observedAt, now) || now.Sub(rec.observedAt) > vaneRacingCapabilityTTL) {
 		return
 	}
 	if ok && rec.lowerBoundBPS > 2*observedBPS {
@@ -2807,40 +3030,47 @@ func vaneProxyPersistentIdentity(proxy C.Proxy) string {
 	return ""
 }
 
+// refreshNodeIdentitiesCurrent re-reads the live pool and installs its
+// identities. The pick path uses this instead of refreshing from the
+// snapshot it ranked: two concurrent picks could otherwise install in
+// snapshot order reversed, the older pool deleting the newer pool's node
+// state and resurrecting stale identities.
+func (a *Vane) refreshNodeIdentitiesCurrent() {
+	a.identityMu.Lock()
+	defer a.identityMu.Unlock()
+	a.installNodeIdentitiesLocked(a.GetProxies(false))
+}
+
 func (a *Vane) refreshNodeIdentities(proxies []C.Proxy) {
-	// Fast path: same pool, same identities (the steady state on every
-	// dial). The rebuild below allocates a map per pick to discover that
-	// nothing changed.
-	a.mu.Lock()
-	unchanged := len(a.nodeIdentities) == len(proxies)
-	if unchanged {
-		for _, proxy := range proxies {
-			if a.nodeIdentities[proxy.Name()] != vaneProxyPersistentIdentity(proxy) {
+	a.identityMu.Lock()
+	defer a.identityMu.Unlock()
+	a.installNodeIdentitiesLocked(proxies)
+}
+
+// installNodeIdentitiesLocked runs under identityMu. The steady state on
+// every dial is an unchanged pool: an element-wise compare against the
+// installed snapshot copy proves it in O(n) without holding a.mu (the old
+// fast path held a.mu for an O(n^2) duplicate-name scan on every dial).
+// Duplicate names are safe here because the snapshot is the exact list the
+// identity map was built from; the count check catches entries another
+// path added to or removed from the map since.
+func (a *Vane) installNodeIdentitiesLocked(proxies []C.Proxy) {
+	if len(proxies) == len(a.identitySnapshot) {
+		unchanged := true
+		for i, proxy := range proxies {
+			if proxy != a.identitySnapshot[i] || vaneProxyPersistentIdentity(proxy) != a.identityValues[i] {
 				unchanged = false
 				break
 			}
 		}
-	}
-	if unchanged {
-		// Duplicate names in proxies could mask a stale entry: equal
-		// lengths plus per-proxy matches do not prove the sets are equal.
-		for name := range a.nodeIdentities {
-			found := false
-			for _, proxy := range proxies {
-				if proxy.Name() == name {
-					found = true
-					break
-				}
-			}
-			if !found {
-				unchanged = false
-				break
+		if unchanged {
+			a.mu.Lock()
+			unchanged = len(a.nodeIdentities) == a.identityCount
+			a.mu.Unlock()
+			if unchanged {
+				return
 			}
 		}
-	}
-	a.mu.Unlock()
-	if unchanged {
-		return
 	}
 	identities := make(map[string]string, len(proxies))
 	for _, proxy := range proxies {
@@ -2862,6 +3092,12 @@ func (a *Vane) refreshNodeIdentities(proxies []C.Proxy) {
 		a.nodeIdentities[name] = identity
 	}
 	a.mu.Unlock()
+	a.identitySnapshot = append([]C.Proxy(nil), proxies...)
+	a.identityValues = make([]string, len(proxies))
+	for i, proxy := range proxies {
+		a.identityValues[i] = vaneProxyPersistentIdentity(proxy)
+	}
+	a.identityCount = len(identities)
 }
 
 func (a *Vane) ensureProxyNodeLocked(proxy C.Proxy, now time.Time) *vaneNodeState {

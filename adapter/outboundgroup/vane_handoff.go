@@ -46,7 +46,9 @@ func (a *Vane) registerHandoffLocked(token *vaneHandoffToken, expiresAt time.Tim
 		a.discardHandoffLocked(oldest.token, "state-limit")
 	}
 	a.pendingHandoffs[token.id] = &vanePendingHandoff{token: token, expiresAt: expiresAt, weak: weak}
-	a.watchdogOnce.Do(func() { go a.flowWatchdogLoop() })
+	// 16: go through startWatchdog so watchdogDone is published even when
+	// a handoff registration is what first starts the ticker.
+	a.startWatchdog()
 }
 
 func (a *Vane) pendingHandoffLocked(token *vaneHandoffToken) *vanePendingHandoff {
@@ -160,7 +162,7 @@ func (a *Vane) takePendingHandoffLocked(token *vaneHandoffToken) bool {
 	// would cool is fenced under a.learning.mu. A claimed weak handoff already
 	// charged it (weakCharged), so it is never owed twice.
 	if pending.weak && !pending.weakCharged {
-		a.recordWeakHandoffDebtLocked(pending.token.fromLease.name)
+		a.recordWeakHandoffDebtLocked(pending.token.fromLease.name, pending.token.fromLease.identity)
 	}
 	delete(a.pendingHandoffs, token.id)
 	if lease, ok := a.targetHandoffs[token.targetKey]; ok && lease.token == token {
@@ -173,17 +175,27 @@ func (a *Vane) takePendingHandoffLocked(token *vaneHandoffToken) bool {
 	return true
 }
 
+// vaneWeakHandoffDebtKey identifies the incarnation a weak-handoff debt is
+// owed by. The debt used to be keyed by name alone, so a provider rebind
+// between recording and materializing charged the full switch-away rest to
+// the new endpoint that happened to reuse the name (#270 item 46).
+type vaneWeakHandoffDebtKey struct {
+	name     string
+	identity string
+}
+
 // recordWeakHandoffDebtLocked notes that a weak commit's full switch-away rest
-// is still owed to name. Caller holds a.mu. Batched per node: apply charges one
-// switch debt for the node, never one per swept copy of the same name.
-func (a *Vane) recordWeakHandoffDebtLocked(name string) {
+// is still owed by the (name, identity) incarnation. Caller holds a.mu.
+// Batched per incarnation: apply charges one switch debt for it, never one
+// per swept copy of the same incarnation.
+func (a *Vane) recordWeakHandoffDebtLocked(name, identity string) {
 	if name == "" {
 		return
 	}
 	if a.weakHandoffDebts == nil {
-		a.weakHandoffDebts = make(map[string]int)
+		a.weakHandoffDebts = make(map[vaneWeakHandoffDebtKey]int)
 	}
-	a.weakHandoffDebts[name]++
+	a.weakHandoffDebts[vaneWeakHandoffDebtKey{name: name, identity: identity}]++
 }
 
 // applyWeakHandoffDebtsLocked materializes the deferred weak-handoff debts
@@ -196,8 +208,24 @@ func (a *Vane) applyWeakHandoffDebtsLocked() {
 		return
 	}
 	now := a.clock.Now()
-	for name := range a.weakHandoffDebts {
-		a.coolNodeLocked(name, now.Add(vaneSwitchAwayCooldown), true)
+	for debt := range a.weakHandoffDebts {
+		if debt.identity != "" {
+			// REBIND (#270 item 46): the rest is owed by the incarnation the
+			// weak commit left. If the name now belongs to a different
+			// endpoint — per the refreshed identity table, or per the live
+			// state row already rebound — cooling by name would bench the
+			// new incarnation for the old one's debt. The old incarnation
+			// is gone from the pool, so the debt is simply dropped. An
+			// empty debt identity keeps the name-wide charge, matching the
+			// group's identity-less convention.
+			if current := a.nodeIdentities[debt.name]; current != "" && current != debt.identity {
+				continue
+			}
+			if state := a.nodes[debt.name]; state != nil && state.identity != "" && state.identity != debt.identity {
+				continue
+			}
+		}
+		a.coolNodeLocked(debt.name, now.Add(vaneSwitchAwayCooldown), true)
 	}
 	a.weakHandoffDebts = nil
 }
@@ -270,6 +298,10 @@ func (a *Vane) cancelHandoff(token *vaneHandoffToken, reason string) {
 
 // A small response or idle keep-alive is not proof of transport failure.
 // Return an unmeasured claim to the same hint/lease for a bounded next attempt.
+// A close that never wrote payload is equally unmeasured — the request may
+// never have been sent — so it returns the claim the same bounded way instead
+// of cancelling the whole handoff; only a policy close (our own switch) or a
+// closed group cancels it.
 func (a *Vane) settleHandoffOnClose(token *vaneHandoffToken, observation vaneConnectionCloseObservation) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -277,7 +309,7 @@ func (a *Vane) settleHandoffOnClose(token *vaneHandoffToken, observation vaneCon
 	if pending == nil {
 		return
 	}
-	if a.closed || observation.PolicyClosed || !observation.WrotePayload {
+	if a.closed || observation.PolicyClosed {
 		if a.takePendingHandoffLocked(token) {
 			a.recordHandoffOutcome(token, "handoff-cancelled", "connection-closed")
 		}
@@ -302,24 +334,61 @@ func (a *Vane) settleHandoffOnClose(token *vaneHandoffToken, observation vaneCon
 // probes. Reports whether it submitted a recovery action, so the caller can
 // tell "the valve found no challenger" from "the valve rescued the flow" and
 // only escalate to a budgeted race in the former case.
+//
+// The one shot follows the long-stall claim/settle pattern: entering the
+// valve only claims it, and only a recovery commit that actually lands
+// spends it. A valve that found no challenger, a dropped action, or a
+// commit the ledger rejected releases the claim, so a later watchdog tick
+// can retry instead of the flow silently losing its only rescue.
 func (f *vaneFlow) recoverUnmeasuredHandoff(now time.Time) bool {
 	f.mu.Lock()
 	token := f.handoff
-	blocked := f.closed || f.aborted || f.handoffStallTried ||
+	blocked := f.closed || f.aborted || f.handoffStallTried || f.handoffStallClaim != 0 ||
 		backlogGraceActive(f.backloggedAt, now)
 	f.mu.Unlock()
 	if blocked || token == nil || f.group.switchMode != vaneSwitchLive || !f.group.handoffPending(token) {
 		return false
 	}
 	f.mu.Lock()
-	if f.handoff != token || f.closed || f.aborted || f.handoffStallTried {
+	if f.handoff != token || f.closed || f.aborted || f.handoffStallTried || f.handoffStallClaim != 0 {
 		f.mu.Unlock()
 		return false
 	}
-	f.handoffStallTried = true
+	f.handoffStallSeq++
+	if f.handoffStallSeq == 0 {
+		f.handoffStallSeq = 1
+	}
+	claim := f.handoffStallSeq
+	f.handoffStallClaim = claim
 	f.mu.Unlock()
+	submitted := f.reconnectValveSettle(true, func(committed bool) {
+		f.settleHandoffStall(claim, committed)
+	})
+	if !submitted {
+		f.settleHandoffStall(claim, false)
+		return false
+	}
 	f.group.recordHandoffOutcome(token, "stall-alive-escalated", "unmeasured-landing")
-	return f.reconnectValve(true)
+	return true
+}
+
+// settleHandoffStall records the outcome of the unmeasured-recovery claim.
+// Only a committed recovery spends the one shot; every other outcome
+// releases the claim it owns so a later tick may retry. A commit still
+// spends the shot even if an earlier dropped-action settle already released
+// the claim (the captured action can run after submitPolicyAction returned).
+func (f *vaneFlow) settleHandoffStall(claim uint64, committed bool) {
+	if f == nil || claim == 0 {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.handoffStallClaim == claim {
+		f.handoffStallClaim = 0
+	}
+	if committed {
+		f.handoffStallTried = true
+	}
 }
 
 // Taking the handle under f.mu makes old close/failure callbacks harmless after

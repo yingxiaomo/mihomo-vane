@@ -260,7 +260,7 @@ func TestVaneFamilyGEOIPParseScopeAndFailClosed(t *testing.T) {
 	rules, err := parseVaneFamilyRules([]string{"GEOIP,telegram"})
 	require.NoError(t, err)
 	require.Len(t, rules, 1)
-	require.Equal(t, "telegram", rules[0].scope(), "the category is the scope, shared with GEOSITE,telegram")
+	require.Equal(t, "geoip:telegram", rules[0].scope(), "the scope is namespaced by rule kind")
 
 	oldHome := C.Path.HomeDir()
 	C.SetHomeDir(t.TempDir())
@@ -281,5 +281,5 @@ func TestVaneIPTargetKeepsPerIPScopeWithoutGeoIP(t *testing.T) {
 	key := group.targetScopeKey("91.108.56.145", 443)
 	require.Empty(t, key.target, "without geoip data the IP target has no scope")
 	stateKey := group.flowStateKeyForTarget("91.108.56.145", 443)
-	require.Equal(t, "91.108.56.145", stateKey.targetScope, "the per-IP fallback lease is unchanged")
+	require.Equal(t, "host:91.108.56.145", stateKey.targetScope, "the per-IP fallback lease is namespaced as a host scope")
 }

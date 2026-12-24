@@ -159,7 +159,7 @@ func (a *Vane) flowStateKeyForTarget(target string, port uint16) vaneTargetKey {
 	if key, ok := a.targetScopeForKey(target, port); ok {
 		return key
 	}
-	return vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
+	return vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(target), port: port}
 }
 
 // vaneStickyTTL is how long a host stays on one exit after a pick.
@@ -179,7 +179,7 @@ const vaneStickySweepInterval = time.Minute
 // claims the host: every such TCP host gets its own 60s slot instead of sharing
 // one with unrelated sites. Family hosts share their family's slot (stickyKeyFor).
 func vaneStickyKeyFor(target string, port uint16) vaneTargetKey {
-	return vaneTargetKey{transport: vaneTransportTCP, targetScope: target, port: port}
+	return vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(target), port: port}
 }
 
 // stickyKeyFor scopes the sticky choice by the family rule set that claims the
@@ -230,10 +230,17 @@ func (a *Vane) rememberStickyLocked(target string, port uint16, name string, now
 	}
 	key := a.stickyKeyFor(target, port)
 	choice := a.stickiness[key]
-	if choice.name != name || choice.identity != identity {
-		// STICKY-RENEW: only a real change of exit renews the window. Renewing
-		// on every hit pinned the host forever — each new connection pushed
-		// expiresAt out another 60s, so a slow node was never re-evaluated.
+	if choice.name != name || choice.identity != identity || !choice.expiresAt.After(now) {
+		// STICKY-RENEW: only a real change of exit renews a live window.
+		// Renewing on every hit pinned the host forever — each new connection
+		// pushed expiresAt out another 60s, so a slow node was never
+		// re-evaluated. An EXPIRED window is different: when the same node
+		// wins again after expiry, this pick is a fresh decision and must
+		// start a fresh window. Without it the dead entry sat in the map
+		// until the next sweep (up to vaneStickySweepInterval later) while
+		// stickyChoiceLocked kept reporting no choice — a protection vacuum
+		// of up to ~60s after every expiry the incumbent survived (#270
+		// item 11).
 		choice.expiresAt = now.Add(vaneStickyTTL)
 	}
 	choice.name = name

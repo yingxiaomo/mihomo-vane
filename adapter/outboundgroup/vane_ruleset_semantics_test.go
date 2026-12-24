@@ -65,7 +65,7 @@ func TestVaneRuleSetSceneRuleRejectsLookalikeHost(t *testing.T) {
 	group.flow.ruleSets = nil
 	group.flow.geoSites = nil
 
-	require.Equal(t, providerName, group.targetScopeKey("media.example.com", 443).target,
+	require.Equal(t, "ruleset:"+providerName, group.targetScopeKey("media.example.com", 443).target,
 		"a subdomain inside the provider is gate-eligible with the provider name as scope")
 	require.Empty(t, group.targetScopeKey("example.com.evil.test", 443).target,
 		"a lookalike host must not open the gate")

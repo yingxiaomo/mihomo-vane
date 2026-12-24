@@ -23,7 +23,6 @@ const (
 	VaneLearningSchemaVersion      = 3
 	vaneLearningRegistryLimit      = 256
 	vaneLearningPersistInterval    = 30 * time.Second
-	vaneLearningFutureSkew         = 5 * time.Minute
 	vaneLearningMaximumJitterValue = 1e12 // raw milliseconds and squared milliseconds, not logs
 	vaneLearningPayloadLimit       = 2 * 1024 * 1024
 	// vaneLearningMaximumCounter bounds every durable sample counter
@@ -102,13 +101,13 @@ func (vaneCacheLearningStore) Save(key string, expectedToken, payload []byte) ([
 // VaneLearningPersistence describes the durable node-metric owner. It is
 // diagnostic only; reading it never loads, saves, prunes, or refreshes state.
 type VaneLearningPersistence struct {
-	Available         bool      `json:"available"`
-	RestoredNodes     int       `json:"restoredNodes"`
-	ActiveNodes       int       `json:"activeNodes"`
-	Revision          uint64    `json:"revision"`
-	PersistedRevision uint64    `json:"persistedRevision"`
-	LastSuccessAt     time.Time `json:"lastSuccessAt,omitempty"`
-	LastError         string    `json:"lastError,omitempty"`
+	Available         bool       `json:"available"`
+	RestoredNodes     int        `json:"restoredNodes"`
+	ActiveNodes       int        `json:"activeNodes"`
+	Revision          uint64     `json:"revision"`
+	PersistedRevision uint64     `json:"persistedRevision"`
+	LastSuccessAt     *time.Time `json:"lastSuccessAt,omitempty"`
+	LastError         string     `json:"lastError,omitempty"`
 }
 
 type vanePersistedDecayLayer struct {
@@ -698,7 +697,7 @@ func (s *vaneLearningState) restore(payload []byte) error {
 	// restoreNow with their own tolerances, so a genuinely bad field is still
 	// dropped.
 	restoreNow := now
-	if updatedAt.After(now.Add(vaneLearningFutureSkew)) {
+	if updatedAt.After(now.Add(vaneFutureStampTolerance)) {
 		rollback := updatedAt.Sub(now)
 		if rollback > vaneLearningMaxClockRollback {
 			rollback = vaneLearningMaxClockRollback
@@ -848,7 +847,7 @@ func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time
 }
 
 func (s *vaneLearningState) adoptRestoredNodeLocked(node vanePersistedNode, now time.Time, invalid *int) {
-	if node.Name == "" || len(node.Name) > 4096 || !vaneIdentityIsPersistent(node.Identity) || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneLearningFutureSkew)) {
+	if node.Name == "" || len(node.Name) > 4096 || !vaneIdentityIsPersistent(node.Identity) || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneFutureStampTolerance)) {
 		*invalid++
 		return
 	}
@@ -923,7 +922,7 @@ func vanePersistedTargetValid(target vanePersistedTarget, now time.Time) bool {
 		target.SuspectedStallCount >= 0 && target.SuspectedStallCount <= vaneLearningMaximumCounter &&
 		!(target.LossSamples == 0 && target.AttemptCount == 0) &&
 		!math.IsNaN(target.LossEMA) && !math.IsInf(target.LossEMA, 0) && target.LossEMA >= 0 && target.LossEMA <= 1 &&
-		!target.LastObservedAt.IsZero() && !target.LastObservedAt.After(now.Add(vaneLearningFutureSkew))
+		!target.LastObservedAt.IsZero() && !target.LastObservedAt.After(now.Add(vaneFutureStampTolerance))
 }
 
 func (s *vaneLearningState) adoptRestoredTargetLocked(target vanePersistedTarget, now time.Time, invalid *int) {
@@ -1183,7 +1182,7 @@ func restoreVaneDecayLayer(layer vanePersistedDecayLayer, now time.Time, maxAver
 	}
 	if layer.Weight <= 0 || layer.Weight > vaneLearningMaximumWeight || math.IsNaN(layer.Weight) || math.IsInf(layer.Weight, 0) ||
 		layer.Sum < 0 || math.IsNaN(layer.Sum) || math.IsInf(layer.Sum, 0) || layer.UpdatedAt.IsZero() ||
-		layer.UpdatedAt.After(now.Add(vaneLearningFutureSkew)) || layer.Sum/layer.Weight > maxAverage+vaneLearningAverageSlack {
+		layer.UpdatedAt.After(now.Add(vaneFutureStampTolerance)) || layer.Sum/layer.Weight > maxAverage+vaneLearningAverageSlack {
 		return vaneDecayLayer{}, false, true
 	}
 	return vaneDecayLayer{weight: layer.Weight, sum: layer.Sum, updatedAt: layer.UpdatedAt, valid: true}, true, false
@@ -1336,7 +1335,24 @@ func (s *vaneLearningState) seedTarget(transport vaneTransport, targetScope stri
 	defer s.mu.Unlock()
 	target, ok := s.targets[vaneLearningTargetKey(transport, targetScope, port, candidate, identity)]
 	if !ok {
-		return vanePersistedTarget{}, false
+		// Scope namespacing: rows persisted by older builds carry the bare
+		// value as the whole scope. Adopt such a row once for the first
+		// namespaced scope that asks — deleting it so a second rule kind
+		// with the same bare value cannot inherit the same record — and
+		// the next push writes it back under the namespaced scope. The
+		// schema is unchanged, so a downgrade still reads every row; it
+		// just sees the namespaced scopes as distinct buckets.
+		legacy, namespaced := vaneLegacyScopeValue(targetScope)
+		if !namespaced {
+			return vanePersistedTarget{}, false
+		}
+		legacyKey := vaneLearningTargetKey(transport, legacy, port, candidate, identity)
+		target, ok = s.targets[legacyKey]
+		if !ok {
+			return vanePersistedTarget{}, false
+		}
+		delete(s.targets, legacyKey)
+		s.markDirtyLocked(s.clock.Now().UTC())
 	}
 	// EXPIRE: the in-memory store ages too — a record pushed weeks ago and
 	// never refreshed must not seed a fresh live record.
@@ -1479,7 +1495,7 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 		// LastSeen. Anything else would be invalid on the next start.
 		if state != nil && vaneIdentityIsPersistent(state.identity) &&
 			state.name != "" && len(state.name) <= 4096 && len(state.identity) <= 4096 &&
-			!state.lastObservedAt.IsZero() && !state.lastObservedAt.After(now.Add(vaneLearningFutureSkew)) {
+			!state.lastObservedAt.IsZero() && !state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) {
 			candidates = append(candidates, vaneTruncateCandidate{key: key, at: state.lastObservedAt})
 		}
 	}
@@ -1770,13 +1786,17 @@ func (s *vaneLearningState) status() VaneLearningPersistence {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return VaneLearningPersistence{
+	status := VaneLearningPersistence{
 		Available:         s.available,
 		RestoredNodes:     s.restoredNodes,
 		ActiveNodes:       len(s.nodes),
 		Revision:          s.revision,
 		PersistedRevision: s.processedRevision,
-		LastSuccessAt:     s.lastSuccessAt,
 		LastError:         s.lastError,
 	}
+	if !s.lastSuccessAt.IsZero() {
+		lastSuccessAt := s.lastSuccessAt
+		status.LastSuccessAt = &lastSuccessAt
+	}
+	return status
 }

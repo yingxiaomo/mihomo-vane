@@ -128,10 +128,10 @@ func TestVanePRE_LogLineEscapesFields(t *testing.T) {
 func TestVanePRE_GeoScopeCaseAndNegativeCacheClear(t *testing.T) {
 	rule, err := parseVaneFamilyRule("GEOSITE,YouTube")
 	require.NoError(t, err)
-	require.Equal(t, "youtube", rule.scope())
+	require.Equal(t, "geosite:youtube", rule.scope())
 	rule, err = parseVaneFamilyRule("GEOIP,CN")
 	require.NoError(t, err)
-	require.Equal(t, "cn", rule.scope())
+	require.Equal(t, "geoip:cn", rule.scope())
 	category, ok, err := parseVaneGeoSiteEntry("GEOSITE,Telegram")
 	require.NoError(t, err)
 	require.True(t, ok)

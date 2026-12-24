@@ -154,7 +154,7 @@ func TestVaneFlowOldFlowCannotCoolDownSameNameReplacement(t *testing.T) {
 	provider.setProxies(newAlpha, beta)
 	readVaneLowWindows(t, conn, clock, 3)
 
-	key := vaneFlowKey{target: "googlevideo.com", port: 443}
+	key := vaneFlowKey{target: "domain-suffix:googlevideo.com", port: 443}
 	group.mu.Lock()
 	slowed := group.nodeCoolingLocked("alpha", clock.Now())
 	_, hinted := group.hints[key]
@@ -824,7 +824,7 @@ func TestVaneFlowHintExpiresAndOnlyAffectsAllowedDomain(t *testing.T) {
 	beta := newVaneTestProxy("beta", true, true)
 	group, _ := newVaneGroupForTest(clock, 10, time.Hour, alpha, beta)
 	configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
-	key := vaneFlowKey{target: "googlevideo.com", port: 443}
+	key := vaneFlowKey{target: "domain-suffix:googlevideo.com", port: 443}
 	group.hints[key] = vaneHint{candidate: "beta", expiresAt: clock.Now().Add(5 * time.Second)}
 
 	other := &C.Metadata{Host: "www.youtube.com", DstPort: 443, NetWork: C.TCP}
@@ -888,9 +888,9 @@ func TestVaneFlowRuleSetGate(t *testing.T) {
 		tunnel.UpdateRules(nil, nil, map[string]P.RuleProvider{"streaming": provider})
 		defer tunnel.UpdateRules(oldRules, nil, oldProviders)
 
-		require.Equal(t, vaneFlowKey{target: "plain.example", port: 443},
+		require.Equal(t, vaneFlowKey{target: "domain-suffix:plain.example", port: 443},
 			group.targetScopeKey("media.plain.example", 443), "plain domains keep priority")
-		require.Equal(t, vaneFlowKey{target: "streaming", port: 443},
+		require.Equal(t, vaneFlowKey{target: "ruleset:streaming", port: 443},
 			group.targetScopeKey("media.streaming-provider.test", 443), "the scope is the provider name")
 		require.Equal(t, vaneFlowKey{port: 443},
 			group.targetScopeKey("outside.test", 443), "hosts outside every entry stay out of the gate")
@@ -942,7 +942,7 @@ func TestVaneFlowGeoSiteGate(t *testing.T) {
 
 		// No GeoSite database in the sandbox: the geosite entries never match,
 		// quietly, and plain domains keep working.
-		require.Equal(t, vaneFlowKey{target: "plain.example", port: 443},
+		require.Equal(t, vaneFlowKey{target: "domain-suffix:plain.example", port: 443},
 			group.targetScopeKey("media.plain.example", 443))
 		require.Equal(t, vaneFlowKey{port: 443},
 			group.targetScopeKey("api.telegram.org", 443))
@@ -1002,7 +1002,7 @@ func TestVaneUntargetedFlowHasStateScope(t *testing.T) {
 	flow := newVaneFlow(group, "alpha", md)
 	require.NotNil(t, flow)
 	require.False(t, flow.targetScoped)
-	require.Equal(t, "api.example.com", flow.targetStateKey.targetScope)
+	require.Equal(t, "host:api.example.com", flow.targetStateKey.targetScope)
 	flow.releaseActiveFlowCount()
 }
 

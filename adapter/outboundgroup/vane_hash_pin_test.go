@@ -398,7 +398,7 @@ func TestVaneHashPinConfigValidation(t *testing.T) {
 	pinnedGroup, err := parse([]string{"GEOSITE,youtube"})
 	require.NoError(t, err)
 	require.Len(t, pinnedGroup.hashRules, 1)
-	require.Equal(t, "youtube", pinnedGroup.hashRules[0].scope())
+	require.Equal(t, "geosite:youtube", pinnedGroup.hashRules[0].scope())
 }
 
 // HASH-09: TCP and UDP share one pool, so QUIC cannot leave on another IP.
