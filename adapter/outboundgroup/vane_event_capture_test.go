@@ -1,6 +1,9 @@
 package outboundgroup
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 // The diagnostics event ring is gone; tests install a sink at group
 // construction and count records afterwards, which is what the ring used to
@@ -18,6 +21,8 @@ type vaneRecordedEvent struct {
 	Port          uint16
 	Occurrences   int
 	LowWindows    int
+	TotalBytes    int64
+	Age           time.Duration
 }
 
 var vaneRecorded = struct {
@@ -46,6 +51,8 @@ func installVaneEventRecorder(group *Vane) {
 			Port:          record.port,
 			Occurrences:   record.occurrences,
 			LowWindows:    record.lowWindows,
+			TotalBytes:    record.totalBytes,
+			Age:           record.age,
 		})
 		vaneRecorded.Unlock()
 	}

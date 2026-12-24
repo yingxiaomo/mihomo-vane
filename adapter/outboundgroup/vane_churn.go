@@ -105,7 +105,12 @@ func (a *Vane) observeChurnClose(candidate, identity string, metadata *C.Metadat
 		return
 	}
 
-	if !observation.WrotePayload {
+	// A policy close is our own switch tearing the connection down, not the
+	// application giving up on a short connection: gray excludes it
+	// (vaneGrayCloseExclusion) and churn must not count it either.
+	if observation.PolicyClosed {
+		reason = "policy-close"
+	} else if !observation.WrotePayload {
 		reason = "no-positive-write"
 	} else if observation.Age <= 0 || observation.Age >= vaneChurnMaxLifetime {
 		reason = "lifetime-outside-window"

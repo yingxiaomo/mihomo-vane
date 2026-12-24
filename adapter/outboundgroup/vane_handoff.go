@@ -270,6 +270,10 @@ func (a *Vane) cancelHandoff(token *vaneHandoffToken, reason string) {
 
 // A small response or idle keep-alive is not proof of transport failure.
 // Return an unmeasured claim to the same hint/lease for a bounded next attempt.
+// A close that never wrote payload is equally unmeasured — the request may
+// never have been sent — so it returns the claim the same bounded way instead
+// of cancelling the whole handoff; only a policy close (our own switch) or a
+// closed group cancels it.
 func (a *Vane) settleHandoffOnClose(token *vaneHandoffToken, observation vaneConnectionCloseObservation) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -277,7 +281,7 @@ func (a *Vane) settleHandoffOnClose(token *vaneHandoffToken, observation vaneCon
 	if pending == nil {
 		return
 	}
-	if a.closed || observation.PolicyClosed || !observation.WrotePayload {
+	if a.closed || observation.PolicyClosed {
 		if a.takePendingHandoffLocked(token) {
 			a.recordHandoffOutcome(token, "handoff-cancelled", "connection-closed")
 		}
@@ -302,24 +306,61 @@ func (a *Vane) settleHandoffOnClose(token *vaneHandoffToken, observation vaneCon
 // probes. Reports whether it submitted a recovery action, so the caller can
 // tell "the valve found no challenger" from "the valve rescued the flow" and
 // only escalate to a budgeted race in the former case.
+//
+// The one shot follows the long-stall claim/settle pattern: entering the
+// valve only claims it, and only a recovery commit that actually lands
+// spends it. A valve that found no challenger, a dropped action, or a
+// commit the ledger rejected releases the claim, so a later watchdog tick
+// can retry instead of the flow silently losing its only rescue.
 func (f *vaneFlow) recoverUnmeasuredHandoff(now time.Time) bool {
 	f.mu.Lock()
 	token := f.handoff
-	blocked := f.closed || f.aborted || f.handoffStallTried ||
+	blocked := f.closed || f.aborted || f.handoffStallTried || f.handoffStallClaim != 0 ||
 		backlogGraceActive(f.backloggedAt, now)
 	f.mu.Unlock()
 	if blocked || token == nil || f.group.switchMode != vaneSwitchLive || !f.group.handoffPending(token) {
 		return false
 	}
 	f.mu.Lock()
-	if f.handoff != token || f.closed || f.aborted || f.handoffStallTried {
+	if f.handoff != token || f.closed || f.aborted || f.handoffStallTried || f.handoffStallClaim != 0 {
 		f.mu.Unlock()
 		return false
 	}
-	f.handoffStallTried = true
+	f.handoffStallSeq++
+	if f.handoffStallSeq == 0 {
+		f.handoffStallSeq = 1
+	}
+	claim := f.handoffStallSeq
+	f.handoffStallClaim = claim
 	f.mu.Unlock()
+	submitted := f.reconnectValveSettle(true, func(committed bool) {
+		f.settleHandoffStall(claim, committed)
+	})
+	if !submitted {
+		f.settleHandoffStall(claim, false)
+		return false
+	}
 	f.group.recordHandoffOutcome(token, "stall-alive-escalated", "unmeasured-landing")
-	return f.reconnectValve(true)
+	return true
+}
+
+// settleHandoffStall records the outcome of the unmeasured-recovery claim.
+// Only a committed recovery spends the one shot; every other outcome
+// releases the claim it owns so a later tick may retry. A commit still
+// spends the shot even if an earlier dropped-action settle already released
+// the claim (the captured action can run after submitPolicyAction returned).
+func (f *vaneFlow) settleHandoffStall(claim uint64, committed bool) {
+	if f == nil || claim == 0 {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.handoffStallClaim == claim {
+		f.handoffStallClaim = 0
+	}
+	if committed {
+		f.handoffStallTried = true
+	}
 }
 
 // Taking the handle under f.mu makes old close/failure callbacks harmless after

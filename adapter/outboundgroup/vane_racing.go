@@ -875,6 +875,13 @@ func (a *Vane) snapshotRaceCandidates(request vaneRaceRequest) ([]vaneRaceCandid
 		a.mu.Unlock()
 		return nil, "stale-generation"
 	}
+	// WEAK-HANDOFF-DEBT: materialize any deferred weak-handoff debt before
+	// ranking race candidates, or the race could probe and crown the
+	// unrested old node until the next pick or watchdog tick applied it.
+	// Live only: an observe-mode race never steers shared state.
+	if a.switchMode == vaneSwitchLive {
+		a.applyWeakHandoffDebtsLocked()
+	}
 	// CENSUS: the race's cap fail-open must match pick's pool, not the probe
 	// challenger subset filtered below (#306 P2-1). A capped winner is only
 	// legitimate when every healthy candidate (current included) is capped.

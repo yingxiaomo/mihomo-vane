@@ -1065,7 +1065,7 @@ func (a *Vane) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 			activeFlow.setBacklogFunc(observed.pendingBacklog)
 			// LAST-READ: the watchdog ages a silent window on the last byte
 			// that arrived, not on the last qualified sample.
-			activeFlow.setLastReadFunc(observed.lastReadTime)
+			activeFlow.setLastReadFunc(observed.lastReadStats)
 			// §E: the switched-to flow counts empty windows on its own
 			// connection; other connections on the same hint never arm it.
 			observed.setOnEmptyWindow(activeFlow.noteEmptyWindow)
