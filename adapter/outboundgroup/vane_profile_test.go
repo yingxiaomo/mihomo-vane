@@ -186,7 +186,7 @@ func TestVaneThroughputProfilePersistence(t *testing.T) {
 		require.Equal(t, 50*1_000_000.0, p10)
 
 		future := &vanePersistedProfile{Ring: []vanePersistedProfileRingSample{
-			{BPS: 1, At: now.Add(2 * vaneLearningFutureSkew)},
+			{BPS: 1, At: now.Add(2 * vaneFutureStampTolerance)},
 			{BPS: 2, At: time.Time{}},
 			{BPS: -3, At: now},
 			{BPS: math.NaN(), At: now},

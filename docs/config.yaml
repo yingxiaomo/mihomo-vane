@@ -1817,17 +1817,34 @@ proxy-groups:
   #                   # 两种策略给出的一致性时长不同(前者永久、后者 10 分钟),
   #                   # 取舍见 PR #3133。
 
-  # vane 按实测吞吐、延迟、丢包与失败证据选择节点。
-  # 仅使用在线证据；collect-events 是独立观察能力，默认关闭。
+  # vane 按实测吞吐、延迟、丢包与失败证据选择节点，慢流可切换到更快节点。
+  # 未知键会直接报错（fail-fast），写错键名不会静默按默认值运行。
   - name: "vane-auto"
     type: vane
     proxies:
       - ss1
       - ss2
       - vmess1
-    # collect-events: true
     url: "https://cp.cloudflare.com/generate_204"
     interval: 300
+    # vane: true            # 总开关，默认 true；false 为 shadow（只判断不切换）
+    # families:             # 流量族规则，命中同一族的流量共享选路记忆
+    #   - "GEOSITE,youtube"
+    # hash-rules:           # 哈希固定出口的规则（如同一站点固定一个出口 IP）
+    #   - "DOMAIN-SUFFIX,example.com"
+    # switch-margin: 0.5    # 切换分差门槛（0-10，默认 0.5，越大越粘）
+    # target-cooldown: 30   # 目标冷却秒数（默认 30）
+    # state-ttl: 86400      # 节点状态保留秒数（默认 86400）
+    # max-states: 1024      # 保留的节点状态上限（默认 1024）
+    # exploration: false    # 探索未测节点（默认关）
+    # exploration-interval: 32 # 每 N 次选择探索一次（默认 32，需先开 exploration）
+    # gray-failure-observation: false # 灰度失败观察（默认关）
+    # reconnect: false      # 慢流重连切换（默认关）
+    # reconnect-domains:    # 允许重连切换的域名/GEOSITE 列表
+    #   - "GEOSITE,youtube"
+    # demand-bps: 1M        # 需求速率下限（默认 1M，支持 10M 这类写法）
+    # low-throughput-bps: 5M # 慢速判定线（默认 5M，同时是评分曲线下锚点）
+    # racing-url: "https://speed.cloudflare.com/__down?bytes=33554432" # 竞速测速地址（默认即此）
 
   # select 用户自行选择节点
   - name: Proxy

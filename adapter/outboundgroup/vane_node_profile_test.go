@@ -279,7 +279,9 @@ func TestVaneProfileCostCurves(t *testing.T) {
 	// neutral, not the worst — it must not trip the log at zero.
 	require.InDelta(t, 0.5, vaneDurationCost(0, 10, 300), 1e-9)
 	require.InDelta(t, 0.5, vaneDurationCost(-5, 10, 300), 1e-9)
-	require.InDelta(t, 0.5, vaneDurationCost(5, 10, 10), 1e-9) // bad <= good guard
+	require.InDelta(t, 0.5, vaneDurationCost(5, 10, 10), 1e-9)   // bad <= good guard
+	require.InDelta(t, 0.5, vaneDurationCost(5, 0, 300), 1e-9)   // good <= 0 guard
+	require.InDelta(t, 0.5, vaneDurationCost(5, -10, 300), 1e-9) // good < 0 guard
 
 	// DownloadTotal: neutral at/below 1 MiB, best at/over 100 MiB, and smooth
 	// across the old 1 MiB cliff (log10(1 MiB) ≈ 6.02). Measuring a little
