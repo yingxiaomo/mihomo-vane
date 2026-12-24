@@ -90,9 +90,12 @@ func TestVaneRestoreCapsCounters(t *testing.T) {
 	require.True(t, invalidDurations, "a duration count above the ceiling is corruption")
 	require.Zero(t, durations.durationCount)
 
-	var switchAway vaneNodeState
-	_, invalidSwitch := restoreVaneProfile(&switchAway, vanePersistedNode{
+	// The debt restores on its own stamp in restoreVaneNode (#313 PR-E
+	// 28/85), no longer inside the counters group.
+	switchAway, _, invalidSwitch := restoreVaneNode(vanePersistedNode{
+		Name: "alpha", Identity: "test:alpha", LastSeen: now,
 		SuccessCount: 1, CountersAt: now, SwitchAway: int64(vaneLearningMaximumCounterInt()) + 1,
+		SwitchAwayAt: now,
 	}, now)
 	require.True(t, invalidSwitch, "a switch-away debt above the ceiling is corruption")
 	require.Zero(t, switchAway.switchAway)

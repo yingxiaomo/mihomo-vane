@@ -307,8 +307,14 @@ func vaneTargetFailureStale(now, at time.Time) bool {
 	return !at.IsZero() && now.Sub(at) >= vaneProfileAgeReset
 }
 
+// clearTargetFailureLocked drops the live record and its learning mirror
+// (#313 PR-E 39). Deleting only the live row left the persisted loss/stall
+// verdict for seedStateFromLearning to resurrect on the next observation,
+// undoing the improved verdict that cleared it. Caller holds a.mu and
+// a.learning.mu.
 func (a *Vane) clearTargetFailureLocked(key vaneTargetKey, member vaneMemberLease) {
 	delete(a.targetFailures, vaneTargetFailureKey{target: key, member: member})
+	a.learning.deleteTargetLocked(key.transport, key.targetScope, key.port, member.name, member.identity, a.clock.Now())
 }
 
 // feedLoss folds one cumulative loss sample into the EMA. The first sample
@@ -836,6 +842,11 @@ func (a *Vane) commitTargetHandoff(plan vaneReconnectPlan) string {
 		token:       token,
 		weakTrigger: plan.weakTrigger,
 	}
+	// The insert above is the one target-state write that never pruned
+	// (#313 PR-E 38): at the cap it left targetHandoffs sitting at
+	// limit+1 until some unrelated path pruned. Prune now; the over-cap
+	// length opens the prune gate, and the new lease is the newest.
+	a.pruneTargetStateLocked(now)
 	a.noteSwitchLocked(plan.targetKey, budgetKeyForTarget(plan.target, plan.port), plan.challenger, now)
 	// A new commit may have superseded a prior weak handoff for this target,
 	// recording its old-node debt above; materialize it now while both locks
@@ -968,7 +979,7 @@ func (a *Vane) settleTargetHandoff(token *vaneHandoffToken, member vaneMemberLea
 		}
 		state.capBPS = sample.BitsPerSecond
 		state.capAt = now
-		state.capSamples = prevCapSamples + 1
+		state.capSamples = vaneSaturatingAddInt64(prevCapSamples, 1)
 		state.lastObservedAt = now
 		a.targetFailures[capKey] = state
 	}

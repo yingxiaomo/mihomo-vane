@@ -29,35 +29,41 @@ func (s *vaneTCPStats) rtt() (time.Duration, bool) {
 	return time.Duration(s.rttMicros) * time.Microsecond, true
 }
 
-// lossCounters returns the raw denominator and numerator behind lossRate:
-// segments first, bytes as the fallback, so a node-level cumulative ratio
-// stays consistent with the per-socket one.
+// lossCounters returns the raw denominator and numerator behind lossRate,
+// in bytes (#313 PR-E 37). TCP_INFO's segment counters are uint32 and wrap
+// on a long-lived socket (~4B segments), while bytes_sent/bytes_retrans
+// are uint64; and booking segments from one socket and bytes from another
+// into the same cumulative pool mixed units in one ratio. Bytes are the
+// canonical unit; segments remain only for a kernel that reports no byte
+// counters, scaled by a typical MSS so the pool stays one unit.
 func (s *vaneTCPStats) lossCounters() (uint64, uint64) {
 	if s == nil {
 		return 0, 0
 	}
-	if s.segsOut > 0 {
-		return s.segsOut, s.retransSegs
+	if s.bytesSent > 0 {
+		return s.bytesSent, s.bytesRetrans
 	}
-	return s.bytesSent, s.bytesRetrans
+	return s.segsOut * vaneTCPSegmentBytes, s.retransSegs * vaneTCPSegmentBytes
 }
 
-// lossRate returns the socket's cumulative retransmission ratio. Segments are
-// the primary denominator; the byte ratio is the fallback when the kernel did
-// not report segment counts. ok is false when nothing was ever sent: a socket
-// without evidence cannot claim a loss rate. A nil stats pointer means the
-// read was unsupported, never "no loss".
+// vaneTCPSegmentBytes is the nominal MSS used to express segment-only
+// counters in the byte unit.
+const vaneTCPSegmentBytes = 1460
+
+// lossRate returns the socket's cumulative retransmission ratio, byte-based
+// for the same wrap/unit reasons as lossCounters. ok is false when nothing
+// was ever sent: a socket without evidence cannot claim a loss rate. A nil
+// stats pointer means the read was unsupported, never "no loss".
 func (s *vaneTCPStats) lossRate() (float64, bool) {
-	if s == nil {
+	sent, retrans := s.lossCounters()
+	if sent == 0 {
 		return 0, false
 	}
-	if s.segsOut > 0 {
-		return float64(s.retransSegs) / float64(s.segsOut), true
+	rate := float64(retrans) / float64(sent)
+	if rate > 1 {
+		rate = 1
 	}
-	if s.bytesSent > 0 {
-		return float64(s.bytesRetrans) / float64(s.bytesSent), true
-	}
-	return 0, false
+	return rate, true
 }
 
 // vaneLossMinWindowSegments is how many NEW segments must arrive inside one
@@ -82,6 +88,18 @@ func (s *vaneTCPStats) windowLossRateSince(prev *vaneTCPStats) (float64, bool) {
 	if s == nil || prev == nil {
 		return 0, false
 	}
+	// Byte deltas first (#313 PR-E 37): the uint32 segment counters wrap
+	// mid-window on a long-lived socket and the delta read as a reset.
+	if s.bytesSent > 0 && prev.bytesSent > 0 {
+		if s.bytesSent < prev.bytesSent || s.bytesRetrans < prev.bytesRetrans {
+			return 0, false
+		}
+		if delta := s.bytesSent - prev.bytesSent; delta < vaneLossMinWindowBytes {
+			return 0, false
+		} else {
+			return clampVaneLossRate(float64(s.bytesRetrans-prev.bytesRetrans) / float64(delta)), true
+		}
+	}
 	if s.segsOut > 0 && prev.segsOut > 0 {
 		if s.segsOut < prev.segsOut || s.retransSegs < prev.retransSegs {
 			return 0, false
@@ -89,17 +107,20 @@ func (s *vaneTCPStats) windowLossRateSince(prev *vaneTCPStats) (float64, bool) {
 		if delta := s.segsOut - prev.segsOut; delta < vaneLossMinWindowSegments {
 			return 0, false
 		} else {
-			return float64(s.retransSegs-prev.retransSegs) / float64(delta), true
+			return clampVaneLossRate(float64(s.retransSegs-prev.retransSegs) / float64(delta)), true
 		}
 	}
-	if s.bytesSent < prev.bytesSent || s.bytesRetrans < prev.bytesRetrans {
-		return 0, false
+	return 0, false
+}
+
+func clampVaneLossRate(rate float64) float64 {
+	if rate > 1 {
+		return 1
 	}
-	if delta := s.bytesSent - prev.bytesSent; delta < vaneLossMinWindowBytes {
-		return 0, false
-	} else {
-		return float64(s.bytesRetrans-prev.bytesRetrans) / float64(delta), true
+	if rate < 0 {
+		return 0
 	}
+	return rate
 }
 
 // vaneTCPUnwrapDepth bounds the wrapper walk so a malicious or buggy wrapper

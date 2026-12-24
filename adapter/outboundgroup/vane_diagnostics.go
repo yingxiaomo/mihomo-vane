@@ -305,28 +305,45 @@ const vaneLogDedupWindow = 30 * time.Second
 
 // vaneLogLine is the fixed field order: kind, target, from, to, bps, reason,
 // lowWindows, then the B.4 metrics. Fixed so `grep '[vane]' | cut` works.
+// vaneLogField renders one string field value (#313 PR-E 32/71): node and
+// target names come from provider/config text and may contain spaces,
+// quotes or newlines, which would break the fixed key=value shape (and
+// forge extra log lines). A value that needs it is strconv-quoted; plain
+// values stay bare so existing grep/cut habits keep working.
+func vaneLogField(value string) string {
+	if strings.ContainsAny(value, " \t\r\n=\"") {
+		return strconv.Quote(value)
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return strconv.Quote(value)
+		}
+	}
+	return value
+}
+
 func vaneLogLine(record vaneDiagnosticRecord) string {
-	fields := []string{"[vane]", "kind=" + record.kind}
+	fields := []string{"[vane]", "kind=" + vaneLogField(record.kind)}
 	if record.target != "" {
-		fields = append(fields, "target="+record.target)
+		fields = append(fields, "target="+vaneLogField(record.target))
 	}
 	if record.port != 0 {
 		fields = append(fields, "port="+strconv.Itoa(int(record.port)))
 	}
 	if record.from != "" {
-		fields = append(fields, "from="+record.from)
+		fields = append(fields, "from="+vaneLogField(record.from))
 	}
 	if record.to != "" {
-		fields = append(fields, "to="+record.to)
+		fields = append(fields, "to="+vaneLogField(record.to))
 	}
 	if record.bps > 0 {
 		fields = append(fields, "bps="+strconv.FormatFloat(record.bps, 'f', 0, 64))
 	}
 	if record.reason != "" {
-		fields = append(fields, "reason="+record.reason)
+		fields = append(fields, "reason="+vaneLogField(record.reason))
 	}
 	if record.lowSignal != "" {
-		fields = append(fields, "signal="+record.lowSignal)
+		fields = append(fields, "signal="+vaneLogField(record.lowSignal))
 	}
 	if record.latencyMillis > 0 {
 		fields = append(fields, "latencyMs="+strconv.FormatInt(record.latencyMillis, 10))
@@ -344,7 +361,7 @@ func vaneLogLine(record vaneDiagnosticRecord) string {
 		fields = append(fields, "best="+strconv.FormatFloat(float64(record.bestMicros)/1_000_000, 'f', 2, 64))
 	}
 	if record.scoreParts != "" {
-		fields = append(fields, "parts="+record.scoreParts)
+		fields = append(fields, "parts="+record.scoreParts) // internally generated numeric subfields, never config text
 	}
 	return strings.Join(fields, " ")
 }

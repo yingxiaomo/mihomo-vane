@@ -377,3 +377,52 @@ func TestVaneStatePruneEvictsOldestMetaStamp(t *testing.T) {
 		return nil
 	}))
 }
+
+// #313 PR-E 62: a lease meta stamp far in the future is corrupt, not
+// newest — it must not pin its entry against retention eviction forever.
+func TestVaneStateFutureLeaseStampEvictsFirst(t *testing.T) {
+	db, err := bbolt.Open(t.TempDir()+"/cache.db", 0o600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	token := make([]byte, vaneStateTokenSize)
+	require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
+		data, createErr := tx.CreateBucketIfNotExists(bucketVaneState)
+		if createErr != nil {
+			return createErr
+		}
+		meta, createErr := tx.CreateBucketIfNotExists(bucketVaneStateMeta)
+		if createErr != nil {
+			return createErr
+		}
+		for i := 0; i < vaneStateEntryLimit; i++ {
+			key := []byte(fmt.Sprintf("entry-%03d", i))
+			if err := data.Put(key, []byte("{}")); err != nil {
+				return err
+			}
+			lease, err := encodeVaneStateLease(token, time.Now().Add(-time.Hour))
+			if err != nil {
+				return err
+			}
+			if err := meta.Put(key, lease); err != nil {
+				return err
+			}
+		}
+		if err := data.Put([]byte("future"), []byte("{}")); err != nil {
+			return err
+		}
+		lease, err := encodeVaneStateLease(token, time.Now().Add(100*365*24*time.Hour))
+		if err != nil {
+			return err
+		}
+		if err := meta.Put([]byte("future"), lease); err != nil {
+			return err
+		}
+		return pruneVaneStateBuckets(data, meta, []byte("entry-000"))
+	}))
+	require.NoError(t, db.View(func(tx *bbolt.Tx) error {
+		require.Nil(t, tx.Bucket(bucketVaneState).Get([]byte("future")),
+			"the future-stamped entry evicts before honestly stamped ones")
+		require.Equal(t, vaneStateEntryLimit, tx.Bucket(bucketVaneState).Stats().KeyN)
+		return nil
+	}))
+}

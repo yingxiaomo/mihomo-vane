@@ -26,10 +26,15 @@ import (
 
 const (
 	// 10-point scale: 0.5 here equals the old 0.05 cost margin.
-	vaneDefaultSwitchMargin  = 0.5
-	vaneDefaultCooldown      = 30 * time.Second
-	vaneDefaultStateTTL      = 24 * time.Hour
-	vaneDefaultMaxStates     = 1024
+	vaneDefaultSwitchMargin = 0.5
+	vaneDefaultCooldown     = 30 * time.Second
+	vaneDefaultStateTTL     = 24 * time.Hour
+	vaneDefaultMaxStates    = 1024
+	// vaneMaximumMaxStates bounds max-states (#313 PR-E 34/58): each state
+	// is a full node profile, and the 2 MiB payload cannot persist more
+	// than a few thousand anyway. 16x the default leaves real headroom
+	// while keeping a typo from parking unbounded profiles in memory.
+	vaneMaximumMaxStates     = 16384
 	vaneDefaultMaxCooldowns  = 4096
 	vaneMaximumConfigSeconds = int((365 * 24 * time.Hour) / time.Second)
 )
@@ -108,6 +113,13 @@ type vaneNodeState struct {
 	// without it serving a full term (SWITCH-SCORE). Unlike cooldown, which
 	// expires, this is a reputation that good service erodes.
 	switchAway int
+	// switchAwayAt is the debt's own stamp (#313 PR-E 28/85): the 7-day
+	// window runs from the last switch away, not from lastObservedAt,
+	// which ensure/observe restamp on every pick and would keep an old
+	// debt alive for as long as the node is merely seen. Zero with a
+	// positive debt is a legacy/hand-built row and falls back to
+	// lastObservedAt until the next switch stamps it.
+	switchAwayAt time.Time
 	// cooldown is the single node-level penalty of the simplified kernel (v3).
 	// It replaces slowCooldowns and the per-target reconnects: when a
 	// flow is switched away from this node, the node rests for at least
@@ -160,25 +172,20 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 	// starting fresh — the same restamping bug recordMaxRate already fixed
 	// for the peak.
 	if !s.profileFresh(now, s.countersAt) {
-		// AGE-RESET: the counters are expired evidence. The switch-away debt was
-		// earned against those same counters, so it expires with them (#306
-		// P2-13): keeping it would let the first fresh sample inherit the old
-		// strikes. A zero countersAt is a brand-new record with no age yet — the
-		// debt there belongs to a live switch, so keep it. But a row whose only
-		// stamp is lastObservedAt (a pure-cooling row: countersAt zero) must age
-		// that debt too — otherwise the first sample after >7 days inherits the
-		// old strikes (#306 P2-13 review).
 		s.successCount, s.failureCount = 0, 0
-		if !s.countersAt.IsZero() || (!s.lastObservedAt.IsZero() && !vaneFreshness(s.lastObservedAt, now)) {
-			s.switchAway = 0
-		}
 	}
+	// The debt ages on its own stamp (#313 PR-E 28/85), independent of the
+	// counters and of lastObservedAt restamps.
+	s.expireSwitchAway(now)
 	if success {
 		s.successCount = vaneSaturatingAdd(s.successCount, 1)
 		// SWITCH-SCORE: a node that serves pays its debt back one step at a
 		// time, so a single bad minute does not label it forever.
 		if s.switchAway > 0 {
 			s.switchAway--
+			if s.switchAway == 0 {
+				s.switchAwayAt = time.Time{}
+			}
 		}
 	} else {
 		s.failureCount = vaneSaturatingAdd(s.failureCount, 1)
@@ -193,13 +200,43 @@ func (s *vaneNodeState) recordSample(now time.Time, success bool) {
 // may still hold the previous identity's state, and its debt must not count
 // against the new endpoint (#258).
 func (a *Vane) switchAwayOfLocked(name, identity string, now time.Time) int {
-	// AGE (#306 P2-13): the debt is reputation with the same 7-day window as the
-	// counters it was earned against. A lastObservedAt older than the window is
-	// expired evidence, so the read path must not score it as a live strike.
-	if state := a.nodes[name]; state != nil && state.identity == identity && vaneFreshness(state.lastObservedAt, now) {
-		return state.switchAway
+	// AGE (#313 PR-E 28/85): the debt is reputation with a 7-day window from
+	// its own stamp; lastObservedAt restamps must not renew it.
+	if state := a.nodes[name]; state != nil && state.identity == identity {
+		return state.switchAwayDebt(now)
 	}
 	return 0
+}
+
+// switchAwayStamp is the instant the debt's age runs from: its own stamp, or
+// lastObservedAt for a legacy row that predates the stamp.
+func (s *vaneNodeState) switchAwayStamp() time.Time {
+	if !s.switchAwayAt.IsZero() {
+		return s.switchAwayAt
+	}
+	return s.lastObservedAt
+}
+
+// switchAwayDebt reads the debt without mutating: expired reads as zero.
+func (s *vaneNodeState) switchAwayDebt(now time.Time) int {
+	if s == nil || s.switchAway <= 0 {
+		return 0
+	}
+	// An undated debt (no stamp, no lastObservedAt) cannot be shown old;
+	// live writers always stamp, so this is a hand-built row only.
+	if stamp := s.switchAwayStamp(); !stamp.IsZero() && !vaneFreshness(stamp, now) {
+		return 0
+	}
+	return s.switchAway
+}
+
+// expireSwitchAway clears an expired debt in place before a writer restamps
+// anything, so the stale strikes cannot ride along with fresh evidence.
+func (s *vaneNodeState) expireSwitchAway(now time.Time) {
+	if s != nil && s.switchAwayDebt(now) == 0 && s.switchAway > 0 {
+		s.switchAway = 0
+		s.switchAwayAt = time.Time{}
+	}
 }
 
 func (s *vaneNodeState) recordMaxRate(now time.Time, bitsPerSecond float64) {
@@ -287,6 +324,22 @@ func vaneSaturatingAddInt(current, delta int) int {
 	return current + delta
 }
 
+// vaneMaximumTotalDuration caps the booked connection-duration total
+// (#313 PR-E 57): 1e12 ms (~31 years) is the same ceiling restore enforces,
+// far above any 7-day window's real total, and keeps the live accumulator
+// and its persisted millisecond form far from int64 overflow.
+const vaneMaximumTotalDuration = time.Duration(vaneLearningMaximumCounter) * time.Millisecond
+
+func vaneSaturatingAddDuration(current, delta time.Duration) time.Duration {
+	if delta <= 0 {
+		return current
+	}
+	if current >= vaneMaximumTotalDuration || delta >= vaneMaximumTotalDuration-current {
+		return vaneMaximumTotalDuration
+	}
+	return current + delta
+}
+
 // cumulLossRate is the node's decayed TCP retransmission ratio. ok is false
 // when nothing was ever sent: no evidence, never "zero loss".
 func (s *vaneNodeState) cumulLossRate(now time.Time) (float64, bool) {
@@ -340,6 +393,12 @@ func (s *vaneNodeState) snapshot(transport vaneTransport, now time.Time) vaneMet
 	return snapshot
 }
 
+// vaneCumulConfidenceBytes is the byte volume at which the cumulative loss
+// ratio earns full confidence (#313 PR-E 37): the old 1000-segment scale at a
+// typical 1460-byte MSS. The counters are bytes now (see vaneTCPStats), so
+// the scale moves with the unit instead of saturating on the first socket.
+const vaneCumulConfidenceBytes = 1000 * 1460
+
 func (s *vaneNodeState) lossEstimate(now time.Time) vaneMetricEstimate {
 	rate, ok := s.cumulLossRate(now)
 	if !ok {
@@ -348,7 +407,7 @@ func (s *vaneNodeState) lossEstimate(now time.Time) vaneMetricEstimate {
 	return vaneMetricEstimate{
 		value:      rate,
 		evidence:   float64(s.cumulSent),
-		confidence: vaneClamp(float64(s.cumulSent)/1000, 0, 1),
+		confidence: vaneClamp(float64(s.cumulSent)/vaneCumulConfidenceBytes, 0, 1),
 		valid:      true,
 	}
 }
@@ -603,8 +662,8 @@ func NewVane(option GroupCommonOption, vaneOption VaneOption, emptyFallback C.Pr
 	if vaneOption.MaxStates != nil {
 		maxStates = *vaneOption.MaxStates
 	}
-	if maxStates < 0 {
-		return nil, fmt.Errorf("max-states must not be negative")
+	if maxStates < 0 || maxStates > vaneMaximumMaxStates {
+		return nil, fmt.Errorf("max-states must be between 0 and %d", vaneMaximumMaxStates)
 	}
 	exploration, err := newVaneExplorationConfig(vaneOption.Exploration, vaneOption.ExplorationInterval)
 	if err != nil {
@@ -1278,14 +1337,21 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.ActiveTargetPreferences++
 		}
 	}
-	for _, failure := range a.targetFailures {
+	for key, failure := range a.targetFailures {
+		// Runtime tallies judge the same freshness and membership the
+		// selection reads do (#313 PR-E 30): a stale record or a member a
+		// provider reload replaced is not a live target, however long the
+		// map still holds it.
+		if !a.memberLeaseCurrentLocked(key.member) {
+			continue
+		}
 		if failure.blockUntil.After(now) {
 			snapshot.Runtime.ActiveTargetCooldowns++
 		}
-		if failure.lossSamples > 0 {
+		if failure.lossSamples > 0 && !vaneTargetFailureStale(now, failure.lastObservedAt) {
 			snapshot.Runtime.LossTargets++
 		}
-		if failure.attemptCount > 0 {
+		if failure.attemptCount > 0 && !vaneTargetFailureStale(now, failure.lastObservedAt) {
 			snapshot.Runtime.StallTargets++
 		}
 		// Step 3 guard-rail tallies: pure reads of the same records.
@@ -1296,7 +1362,7 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 			snapshot.Runtime.StallFrequentTargets++
 		}
 		// §A: per-target capability observation tallies (record-only).
-		if failure.capSamples > 0 {
+		if failure.capSamples > 0 && vaneEvidenceFresh(failure.capAt, now, vaneTargetEvidenceTTL) {
 			snapshot.Runtime.TargetCapabilities++
 			snapshot.Runtime.TargetCapabilitySamples += failure.capSamples
 		}
@@ -1374,7 +1440,7 @@ func (a *Vane) VaneDiagnostics() VaneDiagnosticsSnapshot {
 	}
 	a.racingRuntime.mu.Lock()
 	for _, capability := range a.racingRuntime.capabilities {
-		if !capability.observedAt.IsZero() && now.Sub(capability.observedAt) <= vaneRacingCapabilityTTL {
+		if vaneEvidenceFresh(capability.observedAt, now, vaneRacingCapabilityTTL) {
 			snapshot.Runtime.CapabilityCache++
 		}
 	}
@@ -2646,7 +2712,7 @@ func (a *Vane) recordCloseProfileIdentity(candidate, identity string, nodeEpoch 
 			state.totalDuration, state.durationCount, state.downloadTotal = 0, 0, 0
 		}
 		if observation.Age >= time.Second {
-			state.totalDuration += observation.Age
+			state.totalDuration = vaneSaturatingAddDuration(state.totalDuration, observation.Age)
 			state.durationCount = vaneSaturatingAdd(state.durationCount, 1)
 			state.totalsAt = now
 		}
@@ -2819,11 +2885,9 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
 		}
-		// AGE (#311 review blocker): restamping lastObservedAt must not revive
-		// debt whose evidence is already outside the 7-day window.
-		if !vaneFreshness(state.lastObservedAt, now) {
-			state.switchAway = 0
-		}
+		// AGE (#313 PR-E 28/85): restamping lastObservedAt must not revive
+		// debt whose own stamp is already outside the 7-day window.
+		state.expireSwitchAway(now)
 		state.lastObservedAt = now
 		a.ensureNodeControlLocked(name, now)
 		return state
@@ -2841,14 +2905,12 @@ func (a *Vane) ensureNodeIdentityEpochLocked(name, identity string, expectedEpoc
 		}
 		state = &vaneNodeState{name: name, identity: identity, epoch: epoch, lastObservedAt: now}
 		a.learning.nodes[key] = state
+		a.learning.pruneNodeEpochsLocked()
 	} else {
 		if expectedEpoch != 0 && state.epoch != expectedEpoch {
 			return nil
 		}
-		// AGE (#311 review blocker): same window as the bound-row branch above.
-		if !vaneFreshness(state.lastObservedAt, now) {
-			state.switchAway = 0
-		}
+		state.expireSwitchAway(now)
 		state.lastObservedAt = now
 	}
 	// PERSIST (#306 P2-12 review): creating a durable learning row, advancing
@@ -2879,6 +2941,7 @@ func (a *Vane) deleteLearningNodeLocked(key string, state *vaneNodeState) {
 		epoch = 1
 	}
 	a.learning.nodeEpochs[key] = epoch
+	a.learning.pruneNodeEpochsLocked()
 	if state != nil && a.nodes[state.name] == state {
 		delete(a.nodes, state.name)
 		delete(a.nodeControls, state.name)

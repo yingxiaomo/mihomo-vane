@@ -43,8 +43,9 @@ func seedLatencyCapNodes(t *testing.T, group *Vane, clock *vaneConnTestClock, al
 		a.latencyMs, a.latencySamples, a.latencyAt = alphaLatency, 10, alphaAt
 	}
 	b.latencyMs, b.latencySamples, b.latencyAt = betaLatency, 10, now
-	a.cumulSent, a.cumulRetrans, a.cumulAt = 2000, 0, now
-	b.cumulSent, b.cumulRetrans, b.cumulAt = 2000, 100, now
+	// Cumulative counters are bytes (#313 PR-E 37): 2000 segments' worth.
+	a.cumulSent, a.cumulRetrans, a.cumulAt = 2000*vaneTCPSegmentBytes, 0, now
+	b.cumulSent, b.cumulRetrans, b.cumulAt = 2000*vaneTCPSegmentBytes, 100*vaneTCPSegmentBytes, now
 }
 
 // LATENCY-CAP-01: the slower node is dropped even though it wins on loss.

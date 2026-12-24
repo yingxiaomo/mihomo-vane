@@ -256,7 +256,10 @@ func parseVaneGeoSiteEntry(entry string) (string, bool, error) {
 	if category == "" || strings.Contains(category, ",") {
 		return "", false, fmt.Errorf("invalid family geosite entry %q", entry)
 	}
-	return category, true, nil
+	// The geodata loader lowercases the category (#313 PR-E 33), so the
+	// scope and the negative-cache key must too, or GEOSITE,YouTube and
+	// GEOSITE,youtube split one family into two scopes.
+	return strings.ToLower(category), true, nil
 }
 
 func newVaneFlowConfig(option VaneOption) (vaneFlowConfig, error) {
@@ -2643,18 +2646,15 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 		// that restore would reject and no proxy could ever match.
 		identity = a.learningNodeIdentityByNameLocked(name)
 	}
-	// AGE BEFORE REFRESH (#306 P2-13 review): the path below advances
-	// lastObservedAt, and a stale debt read back after that refresh would look
-	// fresh. Discard it first so a >7-day-old strike neither lengthens this rest
-	// nor survives into the persisted row.
-	if state != nil && !vaneFreshness(state.lastObservedAt, now) {
-		state.switchAway = 0
+	// AGE BEFORE REFRESH (#313 PR-E 28/85): discard a debt past its own
+	// 7-day stamp first so a stale strike neither lengthens this rest nor
+	// survives into the persisted row.
+	if state != nil {
+		state.expireSwitchAway(now)
 	}
 	if state == nil && identity != "" {
-		// A durable row can exist without a live a.nodes binding; age it before
-		// ensureNodeIdentityEpochLocked restamps its lastObservedAt.
-		if prior := a.learning.nodes[vaneLearningNodeKey(name, identity)]; prior != nil && !vaneFreshness(prior.lastObservedAt, now) {
-			prior.switchAway = 0
+		if prior := a.learning.nodes[vaneLearningNodeKey(name, identity)]; prior != nil {
+			prior.expireSwitchAway(now)
 		}
 	}
 	if state == nil {
@@ -2706,6 +2706,7 @@ func (a *Vane) coolNodeLocked(name string, until time.Time, switched bool) {
 		// next restore would drop the node's whole counter group as corrupt
 		// (#304).
 		state.switchAway = vaneSaturatingAddInt(state.switchAway, 1)
+		state.switchAwayAt = now
 	}
 	base := until.Sub(now)
 	if base > 0 && switched {
@@ -2747,15 +2748,15 @@ func (a *Vane) adoptCooledOrphanLocked(name, identity string, orphan *vaneNodeSt
 		}
 		durable = &vaneNodeState{name: name, identity: identity, epoch: epoch}
 		a.learning.nodes[key] = durable
+		a.learning.pruneNodeEpochsLocked()
 	}
-	// AGE (#311 review blocker): the durable target row may be an old row whose
-	// debt already expired by the 7-day window. Age it before merging the fresh
-	// orphan's debt, or the old strikes are resurrected and stack on top of it.
-	if !vaneFreshness(durable.lastObservedAt, now) {
-		durable.switchAway = 0
-	}
+	// AGE (#313 PR-E 28/85): age both debts on their own stamps before
+	// merging, or expired strikes are resurrected and stack.
+	durable.expireSwitchAway(now)
+	orphan.expireSwitchAway(now)
 	if orphan.switchAway > durable.switchAway {
 		durable.switchAway = orphan.switchAway
+		durable.switchAwayAt = orphan.switchAwayStamp()
 	}
 	if orphan.cooldown.After(durable.cooldown) {
 		durable.cooldown = orphan.cooldown
@@ -3472,6 +3473,7 @@ func (a *Vane) targetScopeKey(target string, port uint16) vaneFlowKey {
 			noteVaneGeoRuleLoadFailure(vaneRuleGeoSite, category)
 			continue
 		}
+		clearVaneGeoRuleLoadFailure(vaneRuleGeoSite, category)
 		if matcher.ApplyDomain(host) {
 			return vaneFlowKey{target: category, port: port}
 		}
