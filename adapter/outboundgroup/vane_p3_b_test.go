@@ -372,7 +372,10 @@ func TestVaneP3B_LivenessMapLimitEnforcedWhenAllFresh(t *testing.T) {
 		a.racingRuntime = newVaneRacingRuntime()
 		for i := 0; i <= vaneLivenessStateLimit; i++ {
 			a.recordLiveness(fmt.Sprintf("node-%02d", i), "id", "a.example", 443, true)
-			clock.Advance(time.Second)
+			// Small steps keep every entry inside the trust window even
+			// at the 256-entry limit, so eviction (not the expiry sweep)
+			// is what bounds the map.
+			clock.Advance(100 * time.Millisecond)
 		}
 		require.Len(t, a.racingRuntime.liveness, vaneLivenessStateLimit)
 		_, oldest := a.racingRuntime.liveness[vaneLivenessKey{name: "node-00", identity: "id", target: "a.example", port: 443}]

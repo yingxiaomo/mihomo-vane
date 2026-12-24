@@ -33,8 +33,17 @@ const (
 	vaneLivenessTrustMax = 2 * time.Minute
 	// vaneLivenessStateLimit bounds the per-target verdict table: one entry per
 	// (node, identity, target host, target port), so the budget is shared
-	// across every target a node is checked against.
-	vaneLivenessStateLimit = 64
+	// across every target a node is checked against. 256 entries of a few
+	// dozen bytes is trivial memory; at 64 a pool of dozens of nodes times
+	// a handful of targets thrashed the table and re-handshook constantly
+	// (#270 item 81).
+	vaneLivenessStateLimit = 256
+	// vaneCapacityFailCooldown is the per-node pause after an invalid
+	// capacity probe (#270 item 80). One minute matches the paced
+	// backoff floor: long enough that a dead node is not re-dialed by
+	// every low flow, short enough that a recovered node is re-measured
+	// within the same low episode's neighborhood.
+	vaneCapacityFailCooldown = time.Minute
 	// vaneLivenessPendingLimit bounds the pending-handshake table, like
 	// vaneLivenessStateLimit bounds the verdict table. Over the limit expired
 	// marks are swept first, then the oldest claims are evicted, so the table
@@ -223,8 +232,18 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	a.racingRuntime.mu.Lock()
 	state, cached := a.racingRuntime.liveness[cacheKey]
 	a.racingRuntime.mu.Unlock()
-	if cached && !state.at.IsZero() && now.Sub(state.at) < state.trust {
+	if cached && !state.at.IsZero() && !vaneFutureStamped(state.at, now) && now.Sub(state.at) < state.trust {
 		return !state.ok, true
+	}
+	// Resolve the proxy before claiming a pending mark or a tick slot: a
+	// node that left the pool (or whose name was rebound) cannot be
+	// measured, and recording that as a verified "dead" verdict occupied
+	// the slot and convicted the key for the trust window (#270 item
+	// 27/53). Unverified, like having no checker: silence is judged on
+	// its own, without markPathDead.
+	proxy := a.proxyForNode(f.candidate, f.identity)
+	if proxy == nil {
+		return true, false
 	}
 	// DEDUP-FIRST: if a handshake for this key is already in flight, do not
 	// claim one of the tick's scarce slots for a duplicate — that would let a
@@ -236,7 +255,7 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	// of ownership: a late handshake whose mark was replaced must neither
 	// record its verdict nor delete the new owner's mark.
 	a.racingRuntime.mu.Lock()
-	if claim, pending := a.racingRuntime.livenessPending[cacheKey]; pending && now.Sub(claim.claimedAt) < vaneLivenessPendingTTL {
+	if claim, pending := a.racingRuntime.livenessPending[cacheKey]; pending && !vaneFutureStamped(claim.claimedAt, now) && now.Sub(claim.claimedAt) < vaneLivenessPendingTTL {
 		a.racingRuntime.mu.Unlock()
 		return false, false
 	}
@@ -263,7 +282,6 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	a.racingRuntime.mu.Lock()
 	a.sweepLivenessPendingLocked(now, token)
 	a.racingRuntime.mu.Unlock()
-	proxy := a.proxyForNode(f.candidate, f.identity)
 	// ASYNC-HANDSHAKE: run the handshake in the background so a peer that never
 	// answers cannot hold the watchdog worker (and therefore the whole tick)
 	// for the full vaneLivenessTimeout. The worker waits only vaneLivenessSyncWait
@@ -273,7 +291,7 @@ func (a *Vane) nodePathDead(f *vaneFlow, now time.Time) (dead, verified bool) {
 	go func() {
 		hctx, cancel := context.WithTimeout(a.racingRuntime.ctx, vaneLivenessTimeout)
 		defer cancel()
-		alive := proxy != nil && a.racing.liveness(hctx, proxy, f.target, f.port)
+		alive := a.racing.liveness(hctx, proxy, f.target, f.port)
 		// OWNERSHIP + VERDICT: one critical section. A handshake that still
 		// holds the pending mark clears it and writes its verdict without
 		// dropping racingRuntime.mu, so no new claim can slip in between the
@@ -319,7 +337,7 @@ func (a *Vane) sweepLivenessPendingLocked(now time.Time, protectToken uint64) {
 		if claim.token == protectToken {
 			continue
 		}
-		if now.Sub(claim.claimedAt) >= vaneLivenessPendingTTL {
+		if vaneFutureStamped(claim.claimedAt, now) || now.Sub(claim.claimedAt) >= vaneLivenessPendingTTL {
 			delete(a.racingRuntime.livenessPending, key)
 		}
 	}
@@ -372,27 +390,33 @@ func (a *Vane) recordLivenessLocked(name, identity, target string, port uint16, 
 	a.racingRuntime.liveness[key] = state
 	if len(a.racingRuntime.liveness) > vaneLivenessStateLimit {
 		for node, stale := range a.racingRuntime.liveness {
-			if now.Sub(stale.at) >= vaneLivenessTrustMax {
+			if vaneFutureStamped(stale.at, now) || now.Sub(stale.at) >= vaneLivenessTrustMax {
 				delete(a.racingRuntime.liveness, node)
 			}
 		}
 		// The sweep above only drops entries no verdict can still vouch
 		// for. When every entry is fresh it deletes nothing, so the map
 		// would grow past the limit without bound — the limit is a bound,
-		// not a suggestion. Evict oldest first until it holds again;
-		// ties break on the key, so the choice is deterministic and does
-		// not depend on map iteration order.
+		// not a suggestion. Evict the verdict with the least trust
+		// remaining first (#270 item 81): oldest-first could drop a
+		// long-trust alive verdict seconds after it was earned while a
+		// nearly-expired dead verdict stayed. Remaining trust is
+		// at+trust; ties break on age, then the key, so the choice is
+		// deterministic and does not depend on map iteration order.
 		for len(a.racingRuntime.liveness) > vaneLivenessStateLimit {
-			var oldestKey vaneLivenessKey
-			var oldestAt time.Time
+			var victimKey vaneLivenessKey
+			var victimExpiry time.Time
+			var victimAt time.Time
 			first := true
 			for node, entry := range a.racingRuntime.liveness {
-				if first || entry.at.Before(oldestAt) ||
-					(entry.at.Equal(oldestAt) && vaneLivenessKeyLess(node, oldestKey)) {
-					oldestKey, oldestAt, first = node, entry.at, false
+				expiry := entry.at.Add(entry.trust)
+				if first || expiry.Before(victimExpiry) ||
+					(expiry.Equal(victimExpiry) && (entry.at.Before(victimAt) ||
+						(entry.at.Equal(victimAt) && vaneLivenessKeyLess(node, victimKey)))) {
+					victimKey, victimExpiry, victimAt, first = node, expiry, entry.at, false
 				}
 			}
-			delete(a.racingRuntime.liveness, oldestKey)
+			delete(a.racingRuntime.liveness, victimKey)
 		}
 	}
 }
@@ -447,6 +471,17 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 	windowBPS := sample.BitsPerSecond
 	if refBPS <= 0 {
 		refBPS = windowBPS
+	}
+	// Per-node failure cooldown (#270 item 80): a node whose capacity
+	// probe just failed to measure is not re-dialed by the next low
+	// flow. The verdict gates below are per-flow, so without this a
+	// dead node with many flows paid a probe per flow.
+	failKey := vaneCapNameIdentity{name: f.candidate, identity: f.identity}
+	a.racingRuntime.mu.Lock()
+	failAt, cooling := a.racingRuntime.capacityFailAt[failKey]
+	a.racingRuntime.mu.Unlock()
+	if cooling && !vaneFutureStamped(failAt, now) && now.Sub(failAt) < vaneCapacityFailCooldown {
+		return
 	}
 	f.mu.Lock()
 	if f.verifying || f.limitedVerdictActiveLocked(now) || f.closed || f.aborted || f.pacedVerifiedLocked(now) || f.pacedVouchHoldsLocked(sample.BitsPerSecond) {
@@ -510,8 +545,15 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 				go func() { probeDone <- a.racing.capacity(ctx, proxy, a.racing.url, ticket.bytes) }()
 				select {
 				case result := <-probeDone:
-					a.settleCapacityBudget(ticket, result.bytes)
+					a.settleCapacityBudget(ticket, vaneProbeChargeBytes(ticket, result))
 					outcome.bps = result.lowerBoundBPS
+					outcome.bytes = result.bytes
+					if outcome.bytes > ticket.bytes {
+						outcome.bytes = ticket.bytes
+					}
+					if outcome.bytes < 0 {
+						outcome.bytes = 0
+					}
 					if result.valid {
 						outcome.measured = true
 						outcome.paced = result.lowerBoundBPS >= vanePacedHeadroom*refBPS
@@ -527,6 +569,20 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 					a.abandonReservations([]vaneBudgetTicket{ticket})
 					outcome.reason = "probe-abandoned"
 				}
+				if outcome.reason == "probe-invalid" || outcome.reason == "probe-abandoned" {
+					a.racingRuntime.mu.Lock()
+					if a.racingRuntime.capacityFailAt == nil {
+						a.racingRuntime.capacityFailAt = make(map[vaneCapNameIdentity]time.Time)
+					}
+					now := a.clock.Now()
+					for key, at := range a.racingRuntime.capacityFailAt {
+						if vaneFutureStamped(at, now) || now.Sub(at) >= vaneCapacityFailCooldown {
+							delete(a.racingRuntime.capacityFailAt, key)
+						}
+					}
+					a.racingRuntime.capacityFailAt[failKey] = now
+					a.racingRuntime.mu.Unlock()
+				}
 			}
 		}
 		applied := f.applyCapacityVerdict(a.clock.Now(), outcome, epoch)
@@ -541,7 +597,7 @@ func (a *Vane) verifyFlowCapacity(f *vaneFlow, sample vaneThroughputObservation,
 		}
 		a.diagnostics.record(vaneDiagnosticRecord{
 			kind: "capacity-check", reason: reason, target: f.target, bucket: f.targetKey.target,
-			port: f.port, from: f.candidate, bps: outcome.bps,
+			port: f.port, from: f.candidate, bps: outcome.bps, totalBytes: outcome.bytes,
 		})
 	}()
 }
@@ -559,6 +615,8 @@ type vaneCapacityOutcome struct {
 	bps       float64
 	reason    string
 	windowBPS float64
+	// bytes is the settled (clamped) probe byte count for diagnostics.
+	bytes int64
 }
 
 // applyCapacityVerdict books one capacity check and reports whether the
@@ -655,7 +713,7 @@ func (f *vaneFlow) pacedVerifiedLocked(now time.Time) bool {
 	if backoff > vanePacedBackoffMax {
 		backoff = vanePacedBackoffMax
 	}
-	return now.Sub(f.pacedAt) < backoff
+	return !vaneFutureStamped(f.pacedAt, now) && now.Sub(f.pacedAt) < backoff
 }
 
 // pacedVouchHoldsLocked reports whether a paced vouch still describes this
@@ -695,7 +753,7 @@ func (f *vaneFlow) resetCapacityVerdictLocked() {
 // clear limitedAt, so without the TTL the node would be judged limited forever
 // and switched on every round even after it recovered.
 func (f *vaneFlow) limitedVerdictActiveLocked(now time.Time) bool {
-	return !f.limitedAt.IsZero() && now.Sub(f.limitedAt) < vaneLimitedVerdictTTL
+	return !f.limitedAt.IsZero() && !vaneFutureStamped(f.limitedAt, now) && now.Sub(f.limitedAt) < vaneLimitedVerdictTTL
 }
 
 // markPathDead records that the node failed the liveness handshake: a switch
