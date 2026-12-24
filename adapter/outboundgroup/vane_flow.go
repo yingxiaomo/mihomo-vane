@@ -2749,13 +2749,19 @@ func (a *Vane) nodeCoolingLocked(name string, now time.Time) bool {
 // incarnation they are gating. A cooldown recorded on the endpoint a provider
 // rebind replaced must not park the new one (pick's
 // candidateCoolingLockedWithCleanup is identity-checked; these commit-side
-// gates were not). An empty identity keeps the name-wide read.
+// gates were not). An empty identity keeps the name-wide read, and an
+// identity-less state row — a rest recorded before the node's identity was
+// known — cools by name for every incarnation until adoptCooledOrphanLocked
+// merges it. That is the same reading pick's cooldownUntilLockedWithCleanup
+// and candidateCoolingLockedWithCleanup already used; this gate required an
+// exact identity match, so the commit side could switch onto a node pick
+// considered cooling (#270 item 49).
 func (a *Vane) nodeCoolingForIdentityLocked(name, identity string, now time.Time) bool {
 	if identity == "" {
 		return a.nodeCoolingLocked(name, now)
 	}
 	state := a.nodes[name]
-	return state != nil && state.identity == identity && state.cooldown.After(now)
+	return state != nil && (state.identity == "" || state.identity == identity) && state.cooldown.After(now)
 }
 
 // sharedStateWritableLocked reports whether this group may still write node

@@ -22,8 +22,8 @@ func (b *vaneBandwidth) UnmarshalText(text []byte) error {
 	if err != nil {
 		return err
 	}
-	// The cast truncates the fractional bit/s from the float parse; a bps config
-	// value is an integer count, so this is intentional (#258).
+	// parseVaneBandwidth rejects any value that is not a whole bit/s count,
+	// so the cast never silently truncates a fraction away (#270 item 13).
 	*b = vaneBandwidth(parsed)
 	return nil
 }
@@ -65,5 +65,16 @@ func parseVaneBandwidth(text string) (float64, error) {
 	if math.IsNaN(bits) || math.IsInf(bits, 0) || bits >= 9223372036854775808.0 {
 		return 0, fmt.Errorf("bandwidth value %q overflows the maximum", text)
 	}
-	return bits, nil
+	// A bit/s count is a whole number. A bare fraction ("0.5", presumably a
+	// forgotten suffix) used to truncate to 0 in the int64 cast, silently
+	// switching the demand/low trigger off instead of failing the config
+	// load (#270 item 13). Reject anything that is not a whole bit/s count;
+	// the tolerance only absorbs float64 rounding in the suffix product, so
+	// legitimate forms ("10000000", "1.5M", "0.5K", "1.500000E+09") parse
+	// exactly as before.
+	rounded := math.Round(bits)
+	if math.Abs(bits-rounded) > math.Max(1e-9, bits*1e-12) {
+		return 0, fmt.Errorf("invalid bandwidth value %q: must be a whole number of bit/s (use a K/M/G suffix for fractions, e.g. \"0.5M\")", text)
+	}
+	return rounded, nil
 }

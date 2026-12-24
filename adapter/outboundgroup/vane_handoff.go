@@ -162,7 +162,7 @@ func (a *Vane) takePendingHandoffLocked(token *vaneHandoffToken) bool {
 	// would cool is fenced under a.learning.mu. A claimed weak handoff already
 	// charged it (weakCharged), so it is never owed twice.
 	if pending.weak && !pending.weakCharged {
-		a.recordWeakHandoffDebtLocked(pending.token.fromLease.name)
+		a.recordWeakHandoffDebtLocked(pending.token.fromLease.name, pending.token.fromLease.identity)
 	}
 	delete(a.pendingHandoffs, token.id)
 	if lease, ok := a.targetHandoffs[token.targetKey]; ok && lease.token == token {
@@ -175,17 +175,27 @@ func (a *Vane) takePendingHandoffLocked(token *vaneHandoffToken) bool {
 	return true
 }
 
+// vaneWeakHandoffDebtKey identifies the incarnation a weak-handoff debt is
+// owed by. The debt used to be keyed by name alone, so a provider rebind
+// between recording and materializing charged the full switch-away rest to
+// the new endpoint that happened to reuse the name (#270 item 46).
+type vaneWeakHandoffDebtKey struct {
+	name     string
+	identity string
+}
+
 // recordWeakHandoffDebtLocked notes that a weak commit's full switch-away rest
-// is still owed to name. Caller holds a.mu. Batched per node: apply charges one
-// switch debt for the node, never one per swept copy of the same name.
-func (a *Vane) recordWeakHandoffDebtLocked(name string) {
+// is still owed by the (name, identity) incarnation. Caller holds a.mu.
+// Batched per incarnation: apply charges one switch debt for it, never one
+// per swept copy of the same incarnation.
+func (a *Vane) recordWeakHandoffDebtLocked(name, identity string) {
 	if name == "" {
 		return
 	}
 	if a.weakHandoffDebts == nil {
-		a.weakHandoffDebts = make(map[string]int)
+		a.weakHandoffDebts = make(map[vaneWeakHandoffDebtKey]int)
 	}
-	a.weakHandoffDebts[name]++
+	a.weakHandoffDebts[vaneWeakHandoffDebtKey{name: name, identity: identity}]++
 }
 
 // applyWeakHandoffDebtsLocked materializes the deferred weak-handoff debts
@@ -198,8 +208,24 @@ func (a *Vane) applyWeakHandoffDebtsLocked() {
 		return
 	}
 	now := a.clock.Now()
-	for name := range a.weakHandoffDebts {
-		a.coolNodeLocked(name, now.Add(vaneSwitchAwayCooldown), true)
+	for debt := range a.weakHandoffDebts {
+		if debt.identity != "" {
+			// REBIND (#270 item 46): the rest is owed by the incarnation the
+			// weak commit left. If the name now belongs to a different
+			// endpoint — per the refreshed identity table, or per the live
+			// state row already rebound — cooling by name would bench the
+			// new incarnation for the old one's debt. The old incarnation
+			// is gone from the pool, so the debt is simply dropped. An
+			// empty debt identity keeps the name-wide charge, matching the
+			// group's identity-less convention.
+			if current := a.nodeIdentities[debt.name]; current != "" && current != debt.identity {
+				continue
+			}
+			if state := a.nodes[debt.name]; state != nil && state.identity != "" && state.identity != debt.identity {
+				continue
+			}
+		}
+		a.coolNodeLocked(debt.name, now.Add(vaneSwitchAwayCooldown), true)
 	}
 	a.weakHandoffDebts = nil
 }

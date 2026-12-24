@@ -86,8 +86,9 @@ func TestVanePickScoredRecorded(t *testing.T) {
 	require.Len(t, got, 1, "an unchanged untargeted anchor must not re-log")
 }
 
-// SCORE-EXPLAIN-04: the sticky early returns (target/hint) never reach
-// the ranking loop, so they report through the snapshot helper instead.
+// SCORE-EXPLAIN-04: the early returns (target/hint) bypass the final
+// ranking choice, so they report the candidate's ranking parts instead —
+// the same score pick ranked it by, probeHint included (#270 item 9).
 func TestVanePickScoredSnapshotRecord(t *testing.T) {
 	clock := newVaneConnTestClock()
 	alpha := newVaneTestProxy("alpha", true, true)
@@ -99,13 +100,20 @@ func TestVanePickScoredSnapshotRecord(t *testing.T) {
 	snapshot := vaneMetricsSnapshot{
 		throughput: vaneMetricEstimate{value: 12_000_000, confidence: 1, valid: true},
 	}
+	parts := scoreVaneMetricsPartsWith(vaneScoringFlat(), snapshot)
+	candidates := []vaneRankedProxy{{
+		proxy:              alpha,
+		vaneCandidateScore: vaneCandidateScore{name: "alpha", scoreMicros: parts.total},
+		identity:           alpha.identity,
+		parts:              parts,
+	}}
 
-	group.recordPickScoredSnapshot("hint", vaneTransportTCP, "rr1---sn-x.googlevideo.com", 443, "alpha", snapshot)
+	group.recordPickScoredCandidate("hint", vaneTransportTCP, "rr1---sn-x.googlevideo.com", 443, candidates, alpha)
 	require.Len(t, got, 1)
 	require.Equal(t, "pick-scored", got[0].kind)
 	require.Equal(t, "hint", got[0].reason)
 	require.Equal(t, "alpha", got[0].to)
-	require.Greater(t, got[0].scoreMicros, int64(0))
+	require.Equal(t, parts.total, got[0].scoreMicros)
 	require.Contains(t, got[0].scoreParts, "tp=")
 }
 

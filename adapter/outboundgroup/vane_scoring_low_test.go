@@ -219,9 +219,19 @@ func TestVaneScoringForLowProductionWiring(t *testing.T) {
 					snapshot vaneMetricsSnapshot
 				}{{"beta", seeded.beta}, {"gamma", seeded.gamma}} {
 					records = records[:0]
-					seeded.group.recordPickScoredSnapshot(
+					// The early-return diagnostic reports the ranking parts
+					// (#270 item 9), which pick scored on the configured low
+					// curve; build the candidate the way ranking would.
+					proxy := newVaneTestProxy(candidate.name, true, true)
+					parts := expectedParts(tc, candidate.snapshot)
+					seeded.group.recordPickScoredCandidate(
 						"wiring", vaneTransportTCP, seeded.metadata.Host, seeded.metadata.DstPort,
-						candidate.name, candidate.snapshot,
+						[]vaneRankedProxy{{
+							proxy:              proxy,
+							vaneCandidateScore: vaneCandidateScore{name: candidate.name, scoreMicros: parts.total},
+							identity:           proxy.identity,
+							parts:              parts,
+						}}, proxy,
 					)
 					require.Len(t, records, 1)
 					record := records[0]
