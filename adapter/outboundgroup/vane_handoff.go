@@ -46,7 +46,9 @@ func (a *Vane) registerHandoffLocked(token *vaneHandoffToken, expiresAt time.Tim
 		a.discardHandoffLocked(oldest.token, "state-limit")
 	}
 	a.pendingHandoffs[token.id] = &vanePendingHandoff{token: token, expiresAt: expiresAt, weak: weak}
-	a.watchdogOnce.Do(func() { go a.flowWatchdogLoop() })
+	// 16: go through startWatchdog so watchdogDone is published even when
+	// a handoff registration is what first starts the ticker.
+	a.startWatchdog()
 }
 
 func (a *Vane) pendingHandoffLocked(token *vaneHandoffToken) *vanePendingHandoff {

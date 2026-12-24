@@ -218,6 +218,9 @@ type vaneObservedConn struct {
 	// (SHADOW-OBSERVE-001).
 	shadowObserve bool
 	pendingAction vanePolicyAction
+	// pendingActionAt stamps when pendingAction was queued, so drain can
+	// refuse to execute a plan whose evidence has gone stale (54).
+	pendingActionAt time.Time
 }
 
 type vanePolicyAction func() bool
@@ -742,11 +745,7 @@ func (c *vaneObservedConn) observeRead(now time.Time, count int64, delivered boo
 				if vaneActionIsImmediate(observation) {
 					c.requestAbort(action)
 				} else {
-					c.mu.Lock()
-					if c.pendingAction == nil {
-						c.pendingAction = action
-					}
-					c.mu.Unlock()
+					c.queuePendingAction(action)
 				}
 			}
 		}
@@ -788,21 +787,51 @@ func (c *vaneObservedConn) submitPolicyAction(action vanePolicyAction, delivered
 		c.requestAbort(action)
 		return
 	}
-	c.mu.Lock()
-	if c.pendingAction == nil {
-		c.pendingAction = action
+	c.queuePendingAction(action)
+}
+
+// vanePendingActionTTL bounds how long a queued policy action may sit
+// before its evidence is too stale to act on. A queued action normally
+// drains on the next Read/Write; one still queued after several windows
+// describes a flow state that no longer exists, and the execute-time
+// rechecks cannot see recoveries observe() never sampled (54).
+const vanePendingActionTTL = 30 * time.Second
+
+// queuePendingAction parks action until the next Read/Write drains it.
+// Newest wins (17): a later plan rests on fresher windows than the one it
+// replaces, so keeping only the first silently discarded the better
+// evidence. The replaced action never runs; a long-stall claim it carried
+// is still released by the race's done callback, and the drop is logged
+// rather than silent (54).
+func (c *vaneObservedConn) queuePendingAction(action vanePolicyAction) {
+	if action == nil {
+		return
 	}
+	c.mu.Lock()
+	replaced := c.pendingAction != nil
+	c.pendingAction = action
+	c.pendingActionAt = c.clock.Now()
 	c.mu.Unlock()
+	if replaced {
+		log.Debugln("Vane: queued policy action replaced by a newer plan")
+	}
 }
 
 func (c *vaneObservedConn) drainPendingAbort() {
 	c.mu.Lock()
 	action := c.pendingAction
+	queuedAt := c.pendingActionAt
 	c.pendingAction = nil
+	c.pendingActionAt = time.Time{}
 	c.mu.Unlock()
-	if action != nil {
-		c.requestAbort(action)
+	if action == nil {
+		return
 	}
+	if !queuedAt.IsZero() && c.clock.Now().Sub(queuedAt) > vanePendingActionTTL {
+		log.Debugln("Vane: queued policy action dropped as stale (queued %s ago)", c.clock.Now().Sub(queuedAt))
+		return
+	}
+	c.requestAbort(action)
 }
 
 // resolveTCPInfoLocked resolves the raw TCP socket once and caches it. The
@@ -869,7 +898,11 @@ func (c *vaneObservedConn) requestAbort(action vanePolicyAction) {
 	}
 	c.lifecycleMu.Lock()
 	if c.lifecycle != vaneConnectionOpen {
+		// 54: the action is dropped because the connection is already
+		// closing/deciding; log it instead of discarding silently.
+		lifecycle := c.lifecycle
 		c.lifecycleMu.Unlock()
+		log.Debugln("Vane: policy action dropped, connection lifecycle=%d", lifecycle)
 		return
 	}
 	c.lifecycle = vaneConnectionPolicyDeciding
