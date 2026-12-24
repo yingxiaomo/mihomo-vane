@@ -261,7 +261,13 @@ func pruneVaneStateBuckets(data, meta *bbolt.Bucket, protectedKey []byte) error 
 				continue
 			}
 			if _, leaseUpdatedAt, valid := decodeVaneStateLease(value); valid {
-				entry.updatedAt = leaseUpdatedAt
+				// A stamp far in the future is corrupt, not newest
+				// (#313 PR-E 62): trusting it would pin the entry
+				// against eviction forever. It evicts first, like a
+				// legacy row with no stamp.
+				if !leaseUpdatedAt.After(time.Now().Add(5 * time.Minute)) {
+					entry.updatedAt = leaseUpdatedAt
+				}
 			}
 			entriesByKey[name] = entry
 		}

@@ -69,8 +69,10 @@ func TestVaneCumulativeLossSurvivesPersist(t *testing.T) {
 	require.InDelta(t, 0.08, rate, 1e-9)
 }
 
-// METRIC-CUMUL-01 support: the raw counters behind a socket's loss ratio fall
-// back to bytes when the kernel reports no segment counts.
+// METRIC-CUMUL-01 support: the raw counters behind a socket's loss ratio
+// are bytes (#313 PR-E 37 — segment counters are uint32 and wrap, and
+// mixing units in the cumulative pool distorted the ratio); segment-only
+// counters scale into the byte unit.
 func TestVaneTCPStatsLossCounters(t *testing.T) {
 	var missing *vaneTCPStats
 	sent, retrans := missing.lossCounters()
@@ -79,8 +81,13 @@ func TestVaneTCPStatsLossCounters(t *testing.T) {
 
 	segments := &vaneTCPStats{segsOut: 100, retransSegs: 5, bytesSent: 1_000, bytesRetrans: 50}
 	sent, retrans = segments.lossCounters()
-	require.Equal(t, uint64(100), sent)
-	require.Equal(t, uint64(5), retrans)
+	require.Equal(t, uint64(1_000), sent, "bytes win when both are reported")
+	require.Equal(t, uint64(50), retrans)
+
+	segmentsOnly := &vaneTCPStats{segsOut: 100, retransSegs: 5}
+	sent, retrans = segmentsOnly.lossCounters()
+	require.Equal(t, uint64(100*vaneTCPSegmentBytes), sent)
+	require.Equal(t, uint64(5*vaneTCPSegmentBytes), retrans)
 
 	bytesOnly := &vaneTCPStats{bytesSent: 1_000, bytesRetrans: 50}
 	sent, retrans = bytesOnly.lossCounters()

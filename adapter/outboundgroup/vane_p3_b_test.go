@@ -278,23 +278,22 @@ func TestVaneP3B_SwitchAwaySurvivesRestart(t *testing.T) {
 	})
 
 	t.Run("stale debt is dropped with its counters", func(t *testing.T) {
-		state := &vaneNodeState{}
-		valid, invalid := restoreVaneProfile(state, vanePersistedNode{
-			Name: "alpha", Identity: "test:alpha",
+		// Pre-stamp row: the debt ages from CountersAt (#313 PR-E 28/85).
+		state, valid, invalid := restoreVaneNode(vanePersistedNode{
+			Name: "alpha", Identity: "test:alpha", LastSeen: now,
 			SuccessCount: 5, FailureCount: 1, CountersAt: now.Add(-8 * 24 * time.Hour),
 			SwitchAway: 3,
 		}, now)
 		require.False(t, invalid)
 		require.False(t, valid, "stale counters are no evidence at all")
-		require.Zero(t, state.switchAway, "a debt older than the profile window must not come back")
+		require.Nil(t, state, "a debt older than the profile window must not come back")
 	})
 
 	t.Run("negative debt is invalid", func(t *testing.T) {
-		state := &vaneNodeState{}
-		_, invalid := restoreVaneProfile(state, vanePersistedNode{
-			Name: "alpha", Identity: "test:alpha",
+		state, _, invalid := restoreVaneNode(vanePersistedNode{
+			Name: "alpha", Identity: "test:alpha", LastSeen: now,
 			SuccessCount: 5, FailureCount: 1, CountersAt: now.Add(-time.Hour),
-			SwitchAway: -1,
+			SwitchAway: -1, SwitchAwayAt: now,
 		}, now)
 		require.True(t, invalid, "the store never writes a negative debt")
 		require.Zero(t, state.switchAway)

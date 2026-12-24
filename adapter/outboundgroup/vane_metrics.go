@@ -43,19 +43,22 @@ const vaneGeoRuleRetryInterval = time.Minute
 var vaneGeoRuleLoadFailedUntil sync.Map
 
 func vaneGeoRuleLoadSuppressed(kind vaneRuleKind, value string) bool {
-	until, ok := vaneGeoRuleLoadFailedUntil.Load(vaneRuleNameKey{kind, value})
+	until, ok := vaneGeoRuleLoadFailedUntil.Load(vaneRuleNameKey{kind, strings.ToLower(value)})
 	return ok && time.Now().Before(until.(time.Time))
 }
 
 func noteVaneGeoRuleLoadFailure(kind vaneRuleKind, value string) {
-	vaneGeoRuleLoadFailedUntil.Store(vaneRuleNameKey{kind, value}, time.Now().Add(vaneGeoRuleRetryInterval))
+	vaneGeoRuleLoadFailedUntil.Store(vaneRuleNameKey{kind, strings.ToLower(value)}, time.Now().Add(vaneGeoRuleRetryInterval))
 }
 
 // clearVaneGeoRuleLoadFailure drops the negative entry after a successful
 // load, so a config reload that fixes the database revives the rule at once
 // instead of waiting out the retry interval.
 func clearVaneGeoRuleLoadFailure(kind vaneRuleKind, value string) {
-	vaneGeoRuleLoadFailedUntil.Delete(vaneRuleNameKey{kind, value})
+	key := vaneRuleNameKey{kind, strings.ToLower(value)}
+	if _, ok := vaneGeoRuleLoadFailedUntil.Load(key); ok {
+		vaneGeoRuleLoadFailedUntil.Delete(key)
+	}
 }
 
 // warnVaneUnresolvableRuleOnce logs the first time a configured name cannot
@@ -313,10 +316,12 @@ func parseVaneRulePayload(typeText, payloadText string) (vaneFamilyRule, error) 
 		rule.kind = vaneRuleRuleSet
 		rule.value = payload
 	case "GEOSITE":
-		// The category is stored verbatim; `!` negation and `@attr` suffixes
-		// are the geodata loader's own syntax, parsed there — not here.
+		// `!` negation and `@attr` suffixes are the geodata loader's own
+		// syntax, parsed there — not here. The loader lowercases the whole
+		// category, so store it lowercased (#313 PR-E 33): the scope and
+		// negative-cache key then agree across config casings.
 		rule.kind = vaneRuleGeoSite
-		rule.value = payload
+		rule.value = strings.ToLower(payload)
 	case "GEOIP":
 		// AUDIT-2026-11-28 follow-up: Telegram MTProto dials hardcoded IPs
 		// with no SNI, so domain-only families left every IP flow without
@@ -325,7 +330,7 @@ func parseVaneRulePayload(typeText, payloadText string) (vaneFamilyRule, error) 
 		// lazily at match time (missing database = "no match", never an
 		// error), like every geodata path.
 		rule.kind = vaneRuleGeoIP
-		rule.value = payload
+		rule.value = strings.ToLower(payload)
 	case "DST-PORT":
 		rule.kind = vaneRuleDstPort
 		ranges, err := parseVaneUintRanges(payload, math.MaxUint16)
@@ -541,6 +546,10 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 			warnVaneUnresolvableRuleOnce(r.kind, r.value, err.Error())
 			return false
 		}
+		// A success after the retry interval must clear the negative entry
+		// (#313 PR-E 33), or a later transient failure is suppressed by a
+		// stamp that predates the recovery.
+		clearVaneGeoRuleLoadFailure(r.kind, r.value)
 		return matcher.Match(metadata.DstIP)
 	case vaneRuleDomain:
 		host, valid := normalizeVaneDomain(metadata.RuleHost())
@@ -591,6 +600,7 @@ func (r vaneFamilyRule) matches(metadata *C.Metadata) bool {
 			warnVaneUnresolvableRuleOnce(r.kind, r.value, err.Error())
 			return false
 		}
+		clearVaneGeoRuleLoadFailure(r.kind, r.value)
 		return matcher.ApplyDomain(host)
 	default:
 		return false

@@ -161,10 +161,9 @@ func TestVane306Int64CountersSurviveNarrowArchDecode(t *testing.T) {
 	// And a valid 64-bit debt below the durable ceiling still restores instead
 	// of being rejected as a whole row.
 	now := newVaneConnTestClock().Now().UTC()
-	var state vaneNodeState
-	_, invalid := restoreVaneProfile(&state, vanePersistedNode{
-		Name: "alpha", Identity: "test:alpha",
-		SuccessCount: 1, CountersAt: now, SwitchAway: 5000000000,
+	state, _, invalid := restoreVaneNode(vanePersistedNode{
+		Name: "alpha", Identity: "test:alpha", LastSeen: now,
+		SuccessCount: 1, CountersAt: now, SwitchAway: 5000000000, SwitchAwayAt: now,
 	}, now)
 	require.False(t, invalid)
 	require.Equal(t, vaneCounterToInt(5000000000), state.switchAway)
@@ -587,9 +586,9 @@ func TestVane306StaleEvidenceDoesNotRevive(t *testing.T) {
 	require.Zero(t, cleared.lossEMA)
 	group.mu.Unlock()
 
-	// Node counters and the debt age out together: an 8-day-old counters row
-	// must not keep its strikes when the next sample arrives.
-	node := &vaneNodeState{name: "alpha", identity: "test:alpha", successCount: 9, failureCount: 2, countersAt: stale, switchAway: 5}
+	// Stale counters restart, and a debt past its own stamp (#313 PR-E
+	// 28/85) does not survive the sample either.
+	node := &vaneNodeState{name: "alpha", identity: "test:alpha", successCount: 9, failureCount: 2, countersAt: stale, switchAway: 5, switchAwayAt: stale}
 	node.recordSample(now, true)
 	require.Equal(t, uint64(1), node.successCount, "stale counters restart at the new sample")
 	require.Zero(t, node.switchAway, "the stale debt does not survive the sample")

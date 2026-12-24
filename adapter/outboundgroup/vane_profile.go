@@ -50,7 +50,8 @@ type vaneThroughputProfile struct {
 // hourly bucket. NaN, Inf and non-positive samples are rejected outright:
 // they enter none of the three statistics.
 func (p *vaneThroughputProfile) observe(now time.Time, bitsPerSecond float64) {
-	if math.IsNaN(bitsPerSecond) || math.IsInf(bitsPerSecond, 0) || bitsPerSecond <= 0 {
+	if math.IsNaN(bitsPerSecond) || math.IsInf(bitsPerSecond, 0) || bitsPerSecond <= 0 ||
+		bitsPerSecond > vaneLearningMaximumRateBPS {
 		return
 	}
 	p.ring[p.ringAt] = vaneThroughputProfileSample{bps: bitsPerSecond, at: now}
@@ -96,7 +97,7 @@ func (p *vaneThroughputProfile) percentile10Samples(now time.Time) (float64, int
 	samples := make([]float64, 0, p.ringLen)
 	for index := 0; index < p.ringLen; index++ {
 		idx := (p.ringAt - p.ringLen + index + vaneThroughputProfileRingSize) % vaneThroughputProfileRingSize
-		if p.ring[idx].at.Before(windowStart) {
+		if p.ring[idx].at.Before(windowStart) || p.ring[idx].at.After(now.Add(vaneFutureStampTolerance)) {
 			continue
 		}
 		samples = append(samples, p.ring[idx].bps)
@@ -130,7 +131,7 @@ func (p *vaneThroughputProfile) percentile10Samples(now time.Time) (float64, int
 
 // peak reads the rolling peak. A peak older than 24h reads as nonexistent.
 func (p *vaneThroughputProfile) peak(now time.Time) (float64, bool) {
-	if p.peakAt.IsZero() || now.Sub(p.peakAt) > vaneThroughputProfilePeakWindow {
+	if !vaneEvidenceFresh(p.peakAt, now, vaneThroughputProfilePeakWindow) {
 		return 0, false
 	}
 	return p.peakBPS, true
@@ -203,8 +204,13 @@ func restoreVaneThroughputProfile(persisted *vanePersistedProfile, now time.Time
 		return p
 	}
 	for _, sample := range persisted.Ring {
+		// Same ceilings and windows the reads apply (#313 PR-E 29/59): an
+		// uncapped BPS or an already-expired sample restored verbatim
+		// would sit in the ring until the next persist and skew the
+		// percentile the moment its stamp looked fresh again.
 		if math.IsNaN(sample.BPS) || math.IsInf(sample.BPS, 0) || sample.BPS <= 0 ||
-			sample.At.IsZero() || sample.At.After(now.Add(vaneFutureStampTolerance)) {
+			sample.BPS > vaneLearningMaximumRateBPS ||
+			!vaneEvidenceFresh(sample.At, now, vaneThroughputProfileRingWindow) {
 			continue
 		}
 		p.ring[p.ringAt] = vaneThroughputProfileSample{bps: sample.BPS, at: sample.At}
@@ -213,13 +219,15 @@ func restoreVaneThroughputProfile(persisted *vanePersistedProfile, now time.Time
 			p.ringLen++
 		}
 	}
-	if !math.IsNaN(persisted.PeakBPS) && !math.IsInf(persisted.PeakBPS, 0) && persisted.PeakBPS > 0 && !persisted.PeakAt.IsZero() {
+	if !math.IsNaN(persisted.PeakBPS) && !math.IsInf(persisted.PeakBPS, 0) && persisted.PeakBPS > 0 &&
+		persisted.PeakBPS <= vaneLearningMaximumRateBPS &&
+		vaneEvidenceFresh(persisted.PeakAt, now, vaneThroughputProfilePeakWindow) {
 		p.peakBPS = persisted.PeakBPS
 		p.peakAt = persisted.PeakAt
 	}
 	for index := 0; index < vaneThroughputProfileBucketCount; index++ {
 		ema, samples := persisted.BucketEMA[index], persisted.BucketN[index]
-		if math.IsNaN(ema) || math.IsInf(ema, 0) || ema <= 0 || samples <= 0 || samples > vaneLearningMaximumCounter {
+		if math.IsNaN(ema) || math.IsInf(ema, 0) || ema <= 0 || ema > vaneLearningMaximumRateBPS || samples <= 0 || samples > vaneLearningMaximumCounter {
 			continue
 		}
 		halved := samples / 2

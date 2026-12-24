@@ -162,7 +162,11 @@ type vanePersistedNode struct {
 	// must not erase it, or a chronic offender comes back clean.
 	// int64 (#306 P2-11): the durable counter is int64-encoded; a 32-bit build
 	// must not truncate a legal 64-bit value on decode.
-	SwitchAway      int64     `json:"switchAway,omitempty"`
+	SwitchAway int64 `json:"switchAway,omitempty"`
+	// SwitchAwayAt is the debt's own stamp (#313 PR-E 28/85). Rows written
+	// before it existed restore the debt against CountersAt/LastSeen once
+	// and then carry the stamp forward.
+	SwitchAwayAt    time.Time `json:"switchAwayAt,omitempty"`
 	MaxDownloadRate float64   `json:"maxDownloadRate,omitempty"`
 	MaxRateAt       time.Time `json:"maxRateAt,omitempty"`
 	TotalDuration   int64     `json:"totalDurationMs,omitempty"`
@@ -642,14 +646,16 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		s.writeBlocked = true
 		return fmt.Errorf("%w: unsupported node-state schema %d", errVaneStateUnusable, schemaVersion)
 	}
-	if schemaVersion < VaneLearningSchemaVersion {
+	legacySchema := schemaVersion < VaneLearningSchemaVersion
+	if legacySchema {
 		// Older schemas only ever added fields (v1 carried name/identity/
 		// lastSeen/tcp/udp; everything since is additive and omitempty), so the
 		// streaming decode populates every field this build reads. Adopt the row
 		// and let the owner rewrite it at the current schema instead of freezing
-		// it read-only forever (#273).
+		// it read-only forever (#273). schemaRewrite is armed only once the
+		// group header check below passes (#313 PR-E 36): a row that
+		// belongs to another group must never be overwritten by this one.
 		s.schemaMigratedFrom = int(schemaVersion)
-		s.schemaRewrite = true
 	}
 	// The schema decision is final; only now may group/updatedAt be bound to
 	// their real types. A future schema with different types never reaches this
@@ -661,7 +667,16 @@ func (s *vaneLearningState) restore(payload []byte) error {
 		}
 	}
 	if group != s.group {
+		// A row naming another group is never this group's to overwrite
+		// (#313 PR-E 36). A legacy row with no group at all sits at this
+		// group's storage key and may still self-heal by rewrite.
+		if legacySchema && group == "" {
+			s.schemaRewrite = true
+		}
 		return fmt.Errorf("%w: node-state group mismatch", errVaneStateUnusable)
+	}
+	if legacySchema {
+		s.schemaRewrite = true
 	}
 	var updatedAt time.Time
 	if len(peek.UpdatedAt) > 0 && string(peek.UpdatedAt) != "null" {
@@ -699,6 +714,12 @@ func (s *vaneLearningState) restore(payload []byte) error {
 	// 2 MB row can park tens of thousands of nodes/targets in memory and turn
 	// the first over-cap pushTarget into a long O(n²) trim under a.mu and
 	// learning.mu.
+	if invalidNodes > 0 || invalidTargets > 0 {
+		// Self-heal (#313 PR-E 35): the adopted set is clean, so rewrite
+		// the row without the invalid entries instead of re-reporting
+		// them on every start until unrelated traffic dirties the state.
+		s.schemaRewrite = true
+	}
 	s.truncateRestoredLocked()
 	// The durable revision is diagnostic metadata, not a cross-process CAS
 	// sequence. A fresh writer lease starts its own bounded local sequence.
@@ -826,7 +847,7 @@ func (s *vaneLearningState) restoreNodesStreamLocked(dec *json.Decoder, now time
 }
 
 func (s *vaneLearningState) adoptRestoredNodeLocked(node vanePersistedNode, now time.Time, invalid *int) {
-	if node.Name == "" || len(node.Name) > 4096 || node.Identity == "" || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneFutureStampTolerance)) {
+	if node.Name == "" || len(node.Name) > 4096 || !vaneIdentityIsPersistent(node.Identity) || len(node.Identity) > 4096 || node.LastSeen.IsZero() || node.LastSeen.After(now.Add(vaneFutureStampTolerance)) {
 		*invalid++
 		return
 	}
@@ -885,21 +906,27 @@ func (s *vaneLearningState) restoreTargetsStreamLocked(dec *json.Decoder, now ti
 	return nil
 }
 
+// vanePersistedTargetValid is the one domain check for a persisted target
+// (#313 PR-E 61): restore, pushTarget and the snapshot all apply it, so a
+// record one path writes is never a record another path calls invalid.
+// Freshness is the caller's separate check. The three telemetry counters
+// share the durable-counter ceiling with the node counters: a MaxInt64 row
+// would seed a live record that wraps negative on its next increment and
+// distorts the stall ratio (#304).
+func vanePersistedTargetValid(target vanePersistedTarget, now time.Time) bool {
+	return target.TargetScope != "" && len(target.TargetScope) <= 4096 &&
+		target.Candidate != "" && len(target.Candidate) <= 4096 &&
+		vaneIdentityIsPersistent(target.Identity) && len(target.Identity) <= 4096 &&
+		target.LossSamples >= 0 && target.LossSamples <= vaneLearningMaximumCounter &&
+		target.AttemptCount >= 0 && target.AttemptCount <= vaneLearningMaximumCounter &&
+		target.SuspectedStallCount >= 0 && target.SuspectedStallCount <= vaneLearningMaximumCounter &&
+		!(target.LossSamples == 0 && target.AttemptCount == 0) &&
+		!math.IsNaN(target.LossEMA) && !math.IsInf(target.LossEMA, 0) && target.LossEMA >= 0 && target.LossEMA <= 1 &&
+		!target.LastObservedAt.IsZero() && !target.LastObservedAt.After(now.Add(vaneFutureStampTolerance))
+}
+
 func (s *vaneLearningState) adoptRestoredTargetLocked(target vanePersistedTarget, now time.Time, invalid *int) {
-	if target.TargetScope == "" || len(target.TargetScope) > 4096 ||
-		target.Candidate == "" || len(target.Candidate) > 4096 ||
-		target.Identity == "" || len(target.Identity) > 4096 ||
-		// The three telemetry counters share the durable-counter ceiling with
-		// the node counters: a MaxInt64 row would seed a live record that
-		// wraps negative on its next increment and distorts the stall ratio
-		// (#304). Out of domain counts as corruption: the whole row is
-		// dropped, the same way an out-of-domain mean is.
-		target.LossSamples < 0 || target.LossSamples > vaneLearningMaximumCounter ||
-		target.AttemptCount < 0 || target.AttemptCount > vaneLearningMaximumCounter ||
-		target.SuspectedStallCount < 0 || target.SuspectedStallCount > vaneLearningMaximumCounter ||
-		target.LossSamples == 0 && target.AttemptCount == 0 ||
-		math.IsNaN(target.LossEMA) || math.IsInf(target.LossEMA, 0) || target.LossEMA < 0 || target.LossEMA > 1 ||
-		target.LastObservedAt.IsZero() || target.LastObservedAt.After(now.Add(vaneFutureStampTolerance)) {
+	if !vanePersistedTargetValid(target, now) {
 		*invalid++
 		return
 	}
@@ -922,11 +949,41 @@ func (s *vaneLearningState) adoptRestoredTargetLocked(target vanePersistedTarget
 }
 
 func (s *vaneLearningState) restoredNodeLimit() int {
+	// max-states 0 means retain nothing on every path (#313 PR-E 86/61):
+	// restore must not resurrect a thousand rows the snapshot would then
+	// refuse to write back. A positive cap keeps the deferred bound —
+	// at least the default — until membership is known (pruneLocked
+	// applies the configured cap once providers expose the members).
+	if s.maxStates <= 0 {
+		return 0
+	}
 	nodeLimit := s.maxStates
 	if nodeLimit < vaneDefaultMaxStates {
 		nodeLimit = vaneDefaultMaxStates
 	}
 	return nodeLimit
+}
+
+// pruneNodeEpochsLocked bounds the epoch tombstone table (#313 PR-E 34/58).
+// deleteLearningNodeLocked keeps an incremented epoch per deleted key to
+// fence delayed callbacks, but identity churn otherwise grows the map for
+// the process lifetime. Live nodes keep their epoch; tombstones beyond
+// twice the state cap (at least the default) are dropped. A callback older
+// than that many deletions can then rebind a recreated row — it would have
+// to outlive thousands of incarnations, and bounded memory wins.
+func (s *vaneLearningState) pruneNodeEpochsLocked() {
+	limit := 2 * s.maxStates
+	if limit < vaneDefaultMaxStates {
+		limit = vaneDefaultMaxStates
+	}
+	for key := range s.nodeEpochs {
+		if len(s.nodeEpochs) <= limit {
+			return
+		}
+		if s.nodes[key] == nil {
+			delete(s.nodeEpochs, key)
+		}
+	}
 }
 
 func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, bool, bool) {
@@ -963,28 +1020,31 @@ func restoreVaneNode(node vanePersistedNode, now time.Time) (*vaneNodeState, boo
 		}
 	}
 	profileValid, profileInvalid := restoreVaneProfile(state, node, now)
-	// P2-12: a node that was only ever cooled (never served a scored sample) has
-	// no EMA/profile metrics, but it does have a switch-away debt stamped by a
-	// fresh LastSeen. Keep that reputation across a restart instead of dropping
-	// the row — otherwise the cooldown verdict a live cool wrote to the learning
-	// store is forgotten on the next start.
-	//
-	// P2-13: once a counters sample exists (CountersAt non-zero) the debt is
-	// evidence earned against those counters and ages out with them. A fresh
-	// LastSeen from cooling must not revive a debt whose CountersAt is older
-	// than the 7-day window; restoreVaneProfile already owns restoring the debt
-	// when CountersAt itself is fresh.
-	if node.CountersAt.IsZero() && node.SwitchAway != 0 && vaneFreshness(node.LastSeen, now) {
-		switch {
-		case node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter:
-			// Field-level invalid: do not discard a row that still carries other
-			// valid profile metrics.
-			profileInvalid = true
-		case state.switchAway == 0:
-			state.switchAway = vaneCounterToInt(node.SwitchAway)
+	// The debt restores on its own stamp (#313 PR-E 28/85), not on
+	// CountersAt or LastSeen freshness: a fresh counters sample must not
+	// revive an old debt, and a stale counters group must not erase a
+	// fresh one. A pre-stamp row falls back to CountersAt (or LastSeen
+	// for a pure-cooling row) once, then carries the stamp forward.
+	if node.SwitchAway != 0 {
+		stamp := node.SwitchAwayAt
+		if stamp.IsZero() {
+			stamp = node.CountersAt
+			if stamp.IsZero() {
+				stamp = node.LastSeen
+			}
+		}
+		if vaneFreshness(stamp, now) {
+			if node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter {
+				// Field-level invalid: do not discard a row that still
+				// carries other valid profile metrics.
+				profileInvalid = true
+			} else {
+				state.switchAway = vaneCounterToInt(node.SwitchAway)
+				state.switchAwayAt = stamp
+			}
 		}
 	}
-	debtValid := node.CountersAt.IsZero() && state.switchAway > 0 && vaneFreshness(node.LastSeen, now)
+	debtValid := state.switchAway > 0
 	// A node whose only surviving reputation is the cumulative TCP loss pair
 	// (cumulSent/cumulRetrans) is still a node we know something about. The
 	// struct comment promises "a restart must not erase a node's reputation",
@@ -1012,15 +1072,6 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 			invalid = true
 		default:
 			state.successCount, state.failureCount, state.countersAt = node.SuccessCount, node.FailureCount, node.CountersAt
-			// SWITCH-SCORE: the debt is restored with the counters it was
-			// earned against, so a stale debt cannot outlive its evidence.
-			// A negative debt is out of domain (the store never writes one):
-			// the node is flagged invalid and the debt is dropped, not kept.
-			if node.SwitchAway < 0 || node.SwitchAway > vaneLearningMaximumCounter {
-				invalid = true
-			} else {
-				state.switchAway = vaneCounterToInt(node.SwitchAway)
-			}
 		}
 	}
 	if fresh(node.MaxRateAt) {
@@ -1052,13 +1103,13 @@ func restoreVaneProfile(state *vaneNodeState, node vanePersistedNode, now time.T
 	}
 	if fresh(node.TotalsAt) {
 		switch {
-		case node.TotalDuration < 0 || node.DurationCount > vaneLearningMaximumCounter:
+		case node.TotalDuration < 0 || node.TotalDuration > vaneLearningMaximumCounter || node.DurationCount > vaneLearningMaximumCounter:
+			// The millisecond total shares the counter ceiling (#313 PR-E
+			// 57): the old cap sat at the int64 overflow boundary, so one
+			// live increment after restore wrapped the total negative.
 			invalid = true
 		default:
-			// AUDIT-2026-11-28: cap the milliseconds before the time.Duration
-			// multiply — an int64 ms value above ~9.2e12 (292 years) overflowed
-			// into a negative duration and cost the node its duration score.
-			if node.TotalDuration > 0 && node.DurationCount > 0 && node.TotalDuration <= int64(math.MaxInt64)/int64(time.Millisecond) {
+			if node.TotalDuration > 0 && node.DurationCount > 0 {
 				state.totalDuration = time.Duration(node.TotalDuration) * time.Millisecond
 				state.durationCount = node.DurationCount
 			}
@@ -1192,7 +1243,7 @@ func (s *vaneLearningState) pushTarget(target vanePersistedTarget, now time.Time
 // cannot have been bumped between the check and the write.
 func (s *vaneLearningState) pushTargetLocked(target vanePersistedTarget, now time.Time) {
 	transport, transportOK := parseVaneTransport(target.Transport)
-	if !transportOK {
+	if !transportOK || !vanePersistedTargetValid(target, now) {
 		return
 	}
 	s.targets[vaneLearningTargetKey(transport, target.TargetScope, target.Port, target.Candidate, target.Identity)] = target
@@ -1259,6 +1310,17 @@ func (s *vaneLearningState) trimTargetsScanLocked(count int) {
 			return
 		}
 		delete(s.targets, oldestKey)
+	}
+}
+
+// deleteTargetLocked drops one mirrored target record (#313 PR-E 39): a
+// cleared live failure must not leave the learning copy behind for the next
+// observation to seed the cleared loss/stall verdict back from.
+func (s *vaneLearningState) deleteTargetLocked(transport vaneTransport, targetScope string, port uint16, candidate, identity string, now time.Time) {
+	key := vaneLearningTargetKey(transport, targetScope, port, candidate, identity)
+	if _, ok := s.targets[key]; ok {
+		delete(s.targets, key)
+		s.markDirtyLocked(now.UTC())
 	}
 }
 
@@ -1428,7 +1490,12 @@ func (s *vaneLearningState) trimRestoredTargetsLocked(limit int) {
 func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 	candidates := make([]vaneTruncateCandidate, 0, len(s.nodes))
 	for key, state := range s.nodes {
-		if state != nil && vaneIdentityIsPersistent(state.identity) {
+		// The snapshot writes only what restore would adopt (#313 PR-E
+		// 61): persistent identity, bounded name/identity, a usable
+		// LastSeen. Anything else would be invalid on the next start.
+		if state != nil && vaneIdentityIsPersistent(state.identity) &&
+			state.name != "" && len(state.name) <= 4096 && len(state.identity) <= 4096 &&
+			!state.lastObservedAt.IsZero() && !state.lastObservedAt.After(now.Add(vaneFutureStampTolerance)) {
 			candidates = append(candidates, vaneTruncateCandidate{key: key, at: state.lastObservedAt})
 		}
 	}
@@ -1436,6 +1503,12 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 	nodes := make([]vanePersistedNode, 0, len(candidates))
 	for _, candidate := range candidates {
 		state := s.nodes[candidate.key]
+		// An expired debt is written as no debt (#313 PR-E 28/85/35), not
+		// carried forward for restore to drop every restart.
+		switchAway, switchAwayAt := int64(state.switchAwayDebt(now)), state.switchAwayStamp()
+		if switchAway == 0 {
+			switchAwayAt = time.Time{}
+		}
 		nodes = append(nodes, vanePersistedNode{
 			Name:            state.name,
 			Identity:        state.identity,
@@ -1447,7 +1520,8 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 			SuccessCount:    state.successCount,
 			FailureCount:    state.failureCount,
 			CountersAt:      state.countersAt,
-			SwitchAway:      int64(state.switchAway),
+			SwitchAway:      switchAway,
+			SwitchAwayAt:    switchAwayAt,
 			MaxDownloadRate: state.maxDownloadRate,
 			MaxRateAt:       state.maxRateAt,
 			TotalDuration:   int64(state.totalDuration / time.Millisecond),
@@ -1461,8 +1535,15 @@ func (s *vaneLearningState) snapshotLocked(now time.Time) vaneLearningSnapshot {
 		})
 	}
 	targetPairs := make([]vaneTruncateCandidate, 0, len(s.targets))
-	for key, target := range s.targets {
-		targetPairs = append(targetPairs, vaneTruncateCandidate{key: key, at: target.LastObservedAt})
+	if s.maxStates > 0 {
+		for key, target := range s.targets {
+			// Expired or out-of-domain targets are not re-persisted
+			// (#313 PR-E 35/61), and max-states 0 retains nothing —
+			// targets included.
+			if vanePersistedTargetValid(target, now) && vaneTargetFailureFresh(now, target.LastObservedAt) {
+				targetPairs = append(targetPairs, vaneTruncateCandidate{key: key, at: target.LastObservedAt})
+			}
+		}
 	}
 	targetPairs = truncateLocked(targetPairs, vaneLearningTargetLimit)
 	targets := make([]vanePersistedTarget, 0, len(targetPairs))
@@ -1625,6 +1706,13 @@ func (s *vaneLearningState) flush() error {
 	}
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
+	// Flush converges on the revision at entry (#313 PR-E 87): traffic
+	// that keeps dirtying the state during the wait must not extend the
+	// flush forever. Revisions past the target stay for the normal
+	// persist path, re-armed on the way out below.
+	s.mu.Lock()
+	target := s.revision
+	s.mu.Unlock()
 	for {
 		s.mu.Lock()
 		if s.writeBlocked {
@@ -1645,8 +1733,19 @@ func (s *vaneLearningState) flush() error {
 			s.persistTimer.Stop()
 			s.persistTimer = nil
 		}
-		if s.processedRevision >= s.revision && s.pending.revision == 0 && !s.persistRunning {
+		if s.schemaRewrite {
+			// A legacy/invalid row cleans itself on flush too, not only
+			// when the registry owner schedules the rewrite (#313 PR-E 35).
+			s.scheduleLegacySchemaRewriteLocked(s.clock.Now().UTC())
+			if s.revision > target {
+				target = s.revision
+			}
+		}
+		if s.processedRevision >= target && s.pending.revision == 0 && !s.persistRunning {
 			s.retiring = false
+			if s.revision > s.processedRevision && s.store != nil && !s.writeBlocked {
+				s.queuePersistenceLocked(s.clock.Now().UTC(), false)
+			}
 			s.mu.Unlock()
 			return nil
 		}
@@ -1668,9 +1767,12 @@ func (s *vaneLearningState) flush() error {
 			s.mu.Unlock()
 			return err
 		}
-		caughtUp := s.processedRevision >= s.revision
+		caughtUp := s.processedRevision >= target
 		if caughtUp {
 			s.retiring = false
+			if s.revision > s.processedRevision && s.store != nil && !s.writeBlocked {
+				s.queuePersistenceLocked(s.clock.Now().UTC(), false)
+			}
 			s.mu.Unlock()
 			return nil
 		}
