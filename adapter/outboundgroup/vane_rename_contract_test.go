@@ -31,7 +31,7 @@ func TestVaneRenamePublicContract(t *testing.T) {
 			require.NoError(t, err)
 			defer group.Close()
 			require.Equal(t, "Vane", group.Type().String())
-			require.Equal(t, C.AdapterType(37), group.Type())
+			require.Equal(t, C.AdapterType(38), group.Type())
 			payload, err := group.MarshalJSON()
 			require.NoError(t, err)
 			var document map[string]any
