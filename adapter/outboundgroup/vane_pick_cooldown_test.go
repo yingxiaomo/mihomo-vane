@@ -75,12 +75,71 @@ func TestVanePickCooldownTargetBackoff(t *testing.T) {
 				require.False(t, pinned, "rescue must agree with pick on the current pin")
 			}
 			require.NotEqual(t, first, pick())
+			if !tc.pin && !tc.hint {
+				require.Equal(t, first, group.anchors[vaneAnchorKey{transport: tc.transport}].name,
+					"a temporary target bypass must preserve the transport anchor")
+			}
 			clock.Advance(failure.blockUntil.Sub(clock.Now()))
 			if tc.pin || tc.hint {
 				require.Equal(t, first, pick(), "restore the original choice at expiry")
 			}
 		})
 	}
+}
+
+func TestVanePickCooldownStickyExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transport vaneTransport
+	}{
+		{"TCP", vaneTransportTCP},
+		{"UDP", vaneTransportUDP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group, clock, nodes := newVaneHashPinGroup(t, "alpha", "beta")
+			configureVaneSwitchForTest(t, group, vaneSwitchLive)
+			md := vaneHashMetadata("video.example")
+			if tc.transport == vaneTransportUDP {
+				md.NetWork = C.UDP
+			}
+			pick := func(commit bool) string { return group.pick(md, tc.transport, false, commit).Name() }
+			// Make beta sticky even though alpha wins the score tie.
+			require.Equal(t, "alpha", pick(false))
+			nodes["alpha"].alive = false
+			require.Equal(t, "beta", pick(true))
+			nodes["alpha"].alive = true
+			require.Equal(t, "beta", pick(false))
+			key := group.flowStateKeyForTarget(md.Host, md.DstPort)
+			group.mu.Lock()
+			member := group.memberLeaseLocked("beta", nodes["beta"].identity)
+			failure := group.recordTargetFailureLocked(key, member, clock.Now())
+			group.mu.Unlock()
+			// A committed bypass would legitimately replace the sticky choice.
+			clock.Advance(failure.blockUntil.Sub(clock.Now()) - time.Nanosecond)
+			require.Equal(t, "alpha", pick(false))
+			clock.Advance(time.Nanosecond)
+			require.Equal(t, "beta", pick(true))
+		})
+	}
+}
+
+func TestVanePickCooldownGroupIsolation(t *testing.T) {
+	a, clock, nodes := newVaneHashPinGroup(t, "alpha", "beta")
+	b, _ := newVaneGroupForTest(clock, 10, time.Hour, nodes["alpha"], nodes["beta"])
+	t.Cleanup(func() { dropVaneRecordedEvents(b) })
+	t.Cleanup(func() { _ = b.Close() })
+	md := vaneHashMetadata("rr1.googlevideo.com")
+	for _, group := range []*Vane{a, b} {
+		configureVaneFlowForTest(t, group, "DOMAIN-SUFFIX,googlevideo.com")
+		configureVaneSwitchForTest(t, group, vaneSwitchLive)
+		require.Equal(t, "alpha", group.pick(md, vaneTransportTCP, false, true).Name())
+	}
+	key := a.flowStateKeyForTarget(md.Host, md.DstPort)
+	a.mu.Lock()
+	a.recordTargetFailureLocked(key, a.memberLeaseLocked("alpha", nodes["alpha"].identity), clock.Now())
+	a.mu.Unlock()
+	require.Equal(t, "beta", a.pick(md, vaneTransportTCP, false, true).Name())
+	require.Equal(t, "alpha", b.pick(md, vaneTransportTCP, false, true).Name(), "groups sharing proxies must not share target backoff")
 }
 
 func TestVanePickCooldownAllBlocked(t *testing.T) {

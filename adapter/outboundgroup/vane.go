@@ -2124,8 +2124,11 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			// slot, and with no anchor incarnation in the pool the anchor is
 			// free to move to this pick's winner below.
 			if anchor.matches(candidate.name, candidate.identity) {
+				// Keep the cross-host dial guard. The ranked deadline also
+				// covers node rests and this target's backoff, so a temporary
+				// bypass cannot replace the transport-wide anchor.
 				anchorCoolingAnywhere = a.candidateCoolingLocked(transport, anchor.name, candidate.identity, now, commit) ||
-					a.candidateCoolingLockedWithCleanup(anchor.name, candidate.identity, now, commit)
+					candidate.cooldownUntil.After(now)
 				break
 			}
 		}
