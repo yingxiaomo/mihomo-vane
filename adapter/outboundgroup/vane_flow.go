@@ -3718,7 +3718,6 @@ func (a *Vane) takeHintLocked(target string, port uint16, candidates []vaneRanke
 	// valve commit there closed the flow, cooled the node and spent budget,
 	// yet the reconnect never saw the challenger or claimed its handoff.
 	key := a.flowKeyForTarget(target, port)
-	a.pruneHandoffsLocked(now)
 	hint, ok := a.hints[key]
 	if !ok {
 		return nil, nil

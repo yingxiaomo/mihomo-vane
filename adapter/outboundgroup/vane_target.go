@@ -609,12 +609,6 @@ func (a *Vane) takeTargetSelectionLocked(key vaneTargetKey, target string, candi
 	if a.switchMode != vaneSwitchLive {
 		return nil, nil, ""
 	}
-	a.pruneHandoffsLocked(now)
-	// IDLE-SOCKET: materialize any weak-handoff debt recorded by an expiry or
-	// discard just above, so the old node is benched before this pick ranks
-	// candidates. The production caller (pickInternalDecision) holds both a.mu
-	// and a.learning.mu.
-	a.applyWeakHandoffDebtsLocked()
 	// Keep target memory across temporary health, RTT and cooldown exclusions.
 	// The complete candidate snapshot distinguishes those from removed members.
 	find := func(member vaneMemberLease) (C.Proxy, bool) {
