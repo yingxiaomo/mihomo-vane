@@ -1874,10 +1874,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// with the writer. Non-family hosts take part too: their cap records are
 	// keyed (rawHost, member), isolated per host, and only a host with an
 	// actual settlement record ever reads one.
-	targetCapKey := vaneTargetKey{transport: vaneTransportTCP, targetScope: vaneHostScope(target), port: port}
-	if scoped, ok := a.targetScopeForKey(target, port); ok {
-		targetCapKey = scoped
-	}
+	targetKey := a.flowStateKeyForTarget(target, port)
 
 	// PROBE-EVIDENCE-PICK: snapshot before a.mu — racingRuntime.mu must never
 	// be nested inside it (see snapshotFreshCapabilities).
@@ -1905,14 +1902,11 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		// errVaneStaleGroup instead of dialing EmptyFallback (P2-14).
 		return vanePickDecision{proxy: a.EmptyFallback(), fence: fence}
 	}
-	// WEAK-HANDOFF-DEBT: a weak commit's old-node rest was recorded by an
-	// a.mu-only discard (cancel, close-settle, supersede) and is only
-	// materialized inside the target-memory branch below, so a pinned or
-	// UDP pick — which never reaches that branch — would re-select the
-	// unrested node until the next watchdog tick. Apply the debt here,
-	// before ranking, on every committing live pick. Read-only picks never
-	// steer shared state, and observe mode never steers at all.
+	// Expiry can itself charge a weak handoff's old node. Sweep before
+	// applying deferred rests so every live pick (including pins and UDP)
+	// ranks the same pool it would see after a watchdog tick.
 	if commit && a.switchMode == vaneSwitchLive {
+		a.pruneHandoffsLocked(now)
 		a.applyWeakHandoffDebtsLocked()
 	}
 	scoring := vaneScoringForLow(a.flow.lowThroughputBPS)
@@ -2018,13 +2012,14 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 		//
 		// Key alignment with the settle writer: settleTargetHandoff writes
 		// capKey = {target: token.targetKey} (the flow's target-state key,
-		// same targetCapKey built above) and member = token.toLease (with
+		// same targetKey built above) and member = token.toLease (with
 		// the epoch current at settlement). Match by name+identity and the
 		// current epoch first, then fall back to the zero-epoch lease — that
 		// branch only reaches records historically written with epoch 0,
 		// since a real settlement always carries the epoch from its write
 		// time.
-		if targetCapKey.targetScope != "" {
+		member := a.memberLeaseLocked(proxy.Name(), identity)
+		if targetKey.targetScope != "" {
 			// The settle writer recorded member = token.toLease with the
 			// epoch current at settlement; match that exact incarnation
 			// first (the normal path — epochs only advance on a
@@ -2032,12 +2027,10 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			// window). A promotion voids the exact-incarnation match, so
 			// fall back to the zero-epoch lease for records written before
 			// the lease concept carried epochs.
-			member := a.memberLeaseLocked(proxy.Name(), identity)
-			lease := member
-			capBPS, fresh := a.targetCapabilityLocked(targetCapKey, lease, now)
+			capBPS, fresh := a.targetCapabilityLocked(targetKey, member, now)
 			if !fresh {
-				lease = vaneMemberLease{name: proxy.Name(), identity: identity, epoch: 0}
-				capBPS, fresh = a.targetCapabilityLocked(targetCapKey, lease, now)
+				lease := vaneMemberLease{name: proxy.Name(), identity: identity}
+				capBPS, fresh = a.targetCapabilityLocked(targetKey, lease, now)
 			}
 			if fresh {
 				// targetCapabilityLocked already gates the record on fresh
@@ -2057,15 +2050,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 				snapshot.probeHint = vaneMetricEstimate{value: logBPS, evidence: 1, confidence: 1, valid: true}
 			}
 		}
-		key := vaneCooldownKey{transport: transport, target: target, port: port, candidate: proxy.Name(), identity: identity}
-		until := a.cooldownUntilLocked(key, now, commit)
-		// NODE-COOLDOWN-UDP: a switch-away or slow-landing cooldown rests the
-		// node, not one transport. A UDP pick that ignored it went straight
-		// back to the node TCP had just left, and rewrote the family's shared
-		// sticky slot to it on every alternate pick.
-		if flowUntil := a.cooldownUntilLockedWithCleanup(target, port, proxy.Name(), vaneProxyPersistentIdentity(proxy), now, commit); flowUntil.After(until) {
-			until = flowUntil
-		}
+		until := a.pickCooldownUntilLocked(transport, target, targetKey, member, now, commit)
 		parts := scoreVaneMetricsPartsWith(scoring, snapshot)
 		// Computed before the literal: a candidate that goes to `capped` must
 		// carry hardCapped into the pool too, otherwise the pin would happily
@@ -2139,8 +2124,11 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 			// slot, and with no anchor incarnation in the pool the anchor is
 			// free to move to this pick's winner below.
 			if anchor.matches(candidate.name, candidate.identity) {
+				// Keep the cross-host dial guard. The ranked deadline also
+				// covers node rests and this target's backoff, so a temporary
+				// bypass cannot replace the transport-wide anchor.
 				anchorCoolingAnywhere = a.candidateCoolingLocked(transport, anchor.name, candidate.identity, now, commit) ||
-					a.candidateCoolingLockedWithCleanup(anchor.name, candidate.identity, now, commit)
+					candidate.cooldownUntil.After(now)
 				break
 			}
 		}
@@ -2185,7 +2173,7 @@ func (a *Vane) pickInternalDecision(ctx context.Context, metadata *C.Metadata, t
 	// has not pinned this scope; otherwise the flow path would silently
 	// override the pin on every reconnect inside the pinned rule set.
 	if pinned == nil && commit && transport == vaneTransportTCP {
-		if targetKey := a.flowStateKeyForTarget(target, port); targetKey.targetScope != "" {
+		if targetKey.targetScope != "" {
 			if selected, handoff, source := a.takeTargetSelectionLocked(targetKey, target, allCandidates, capFallback, now, claimHandoff); selected != nil {
 				state := a.ensureProxyNodeLocked(selected, now)
 				a.pruneLocked(now, proxies)
@@ -2391,6 +2379,21 @@ func (a *Vane) recordPickScored(transport vaneTransport, target string, port uin
 	})
 }
 
+// Dial failures are host- and transport-specific. Node rests and target
+// backoff apply across transports. Use the latest deadline for each member
+// so the all-cooling fallback picks the first one fully available again.
+func (a *Vane) pickCooldownUntilLocked(transport vaneTransport, target string, key vaneTargetKey, member vaneMemberLease, now time.Time, cleanup bool) time.Time {
+	dial := vaneCooldownKey{transport: transport, target: target, port: key.port, candidate: member.name, identity: member.identity}
+	until := a.cooldownUntilLocked(dial, now, cleanup)
+	if rest := a.cooldownUntilLockedWithCleanup(target, key.port, member.name, member.identity, now, cleanup); rest.After(until) {
+		until = rest
+	}
+	if backoff, blocked := a.targetMemberBlockedLocked(key, member, now); blocked && backoff.After(until) {
+		until = backoff
+	}
+	return until
+}
+
 func (a *Vane) cooldownUntilLocked(key vaneCooldownKey, now time.Time, cleanup bool) time.Time {
 	until := a.cooldowns[key]
 	var legacy vaneCooldownKey
@@ -2547,6 +2550,7 @@ func (a *Vane) hashPinnedCurrentLocked(target string, port uint16, current strin
 		alive[i] = proxy.AliveForTestUrl(a.testURL)
 		hasAlive = hasAlive || alive[i]
 	}
+	targetKey := a.flowStateKeyForTarget(target, port)
 	candidates := make([]vaneRankedProxy, 0, len(proxies))
 	for i, proxy := range proxies {
 		if hasAlive && !alive[i] {
@@ -2556,11 +2560,8 @@ func (a *Vane) hashPinnedCurrentLocked(target string, port uint16, current strin
 		// SNAPSHOT-UNIFY: same identity-checked read (with learning fallback)
 		// pick uses, so a learning-only node is visible here too.
 		snapshot := a.vaneSnapshotForLocked(proxy.Name(), identity, now)
-		key := vaneCooldownKey{transport: vaneTransportTCP, target: target, port: port, candidate: proxy.Name(), identity: identity}
-		until := a.cooldownUntilLocked(key, now, false)
-		if flowUntil := a.cooldownUntilLockedWithCleanup(target, port, proxy.Name(), identity, now, false); flowUntil.After(until) {
-			until = flowUntil
-		}
+		member := a.memberLeaseLocked(proxy.Name(), identity)
+		until := a.pickCooldownUntilLocked(vaneTransportTCP, target, targetKey, member, now, false)
 		candidates = append(candidates, vaneRankedProxy{
 			proxy:              proxy,
 			vaneCandidateScore: vaneCandidateScore{name: proxy.Name()},
